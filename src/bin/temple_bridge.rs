@@ -460,21 +460,78 @@ fn emit_photo_jit(stream: &mut UnixStream, idx_w:usize, idx_h:usize, x_off:usize
     let _=first;
 }
 
-fn speak(text: &str, voice: &str) {
-    let clean = text.trim();
-    if clean.is_empty() {
-        return;
+/// Convert Ring-0 banner caps into natural speech for LFM3-Omni's vocal cords.
+fn naturalize(text: &str) -> String {
+    let has_lower = text.chars().any(|c| c.is_ascii_lowercase());
+    let mut s = if has_lower { text.to_string() } else { text.to_lowercase() };
+    if !has_lower && !s.is_empty() {
+        s.replace_range(0..1, &s[0..1].to_uppercase());
     }
-    note_tts_speaking(clean);
+    s = s.replace(" george", " George").replace(" temple", " Temple");
+    s = s.replace(" i ", " I ");
+    if s.starts_with("i ") { s.replace_range(0..1, "I"); }
+    if s.ends_with(" i") { let n = s.len(); s.replace_range(n - 1..n, "I"); }
+    s
+}
+
+/// POST to Ollama, return raw HTTP body bytes.
+fn http_post_bytes(path: &str, payload: &str, timeout_secs: u64) -> Option<Vec<u8>> {
+    let mut stream = TcpStream::connect("127.0.0.1:11434").ok()?;
+    stream.set_read_timeout(Some(Duration::from_secs(timeout_secs))).ok()?;
+    stream.set_write_timeout(Some(Duration::from_secs(10))).ok()?;
+    let req = format!(
+        "POST {} HTTP/1.1\r\nHost: 127.0.0.1:11434\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        path, payload.len(), payload
+    );
+    stream.write_all(req.as_bytes()).ok()?;
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => raw.extend_from_slice(&buf[..n]),
+            Err(_) => break,
+        }
+    }
+    let split = raw.windows(4).position(|w| w == b"\r\n\r\n")? + 4;
+    let head = String::from_utf8_lossy(&raw[..split]).to_lowercase();
+    if !head.starts_with("http/1.1 200") && !head.starts_with("http/1.0 200") { return None; }
+    Some(raw[split..].to_vec())
+}
+
+/// The single voice of the organism: LFM3-Omni's native 24 kHz speech.
+fn speak(text: &str, _voice: &str) {
+    let clean = text.trim();
+    if clean.is_empty() { return; }
     // Atomic subtitle broadcast for cortex_hud desktop companion
     let _ = fs::write("/tmp/temple_subtitle.tmp", clean);
     let _ = fs::rename("/tmp/temple_subtitle.tmp", "/tmp/temple_subtitle.txt");
-    let _ = Command::new("say")
-        .args(["-v", voice, clean])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
+
+    let test_mode = env::var("TEMPLE_TEST_MODE").map(|v| v == "1").unwrap_or(false);
+    let spoken = naturalize(clean);
+    let payload = format!(r#"{{"model":"lfm3-omni:latest","input":{}}}"#, json_quote(&spoken));
+    let wav = if !test_mode { http_post_bytes("/v1/audio/speech", &payload, 8) } else { None };
+
+    if let Some(mut wav) = wav {
+        if wav.len() > 44 && &wav[0..4] == b"RIFF" {
+            // Ollama streams placeholder 0xFFFFFFFF sizes; afplay needs exact u32s.
+            let riff = ((wav.len() - 8) as u32).to_le_bytes();
+            let data = ((wav.len() - 44) as u32).to_le_bytes();
+            wav[4..8].copy_from_slice(&riff);
+            wav[40..44].copy_from_slice(&data);
+            let pcm = (wav.len() - 44) as i64;
+            let ms = (pcm * 1000) / 48_000 + 350;
+            TTS_MUTE_UNTIL_MS.store(now_millis() + ms, Ordering::Relaxed);
+            let _ = fs::write("/tmp/temple_vocal.wav", &wav);
+            let _ = Command::new("afplay").arg("/tmp/temple_vocal.wav")
+                .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+            return;
+        }
+    }
+    // Gates and offline fallback: keep the classic macOS voice.
+    note_tts_speaking(clean);
+    let _ = Command::new("say").args(["-v", _voice, clean])
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
 }
 
 fn probe_battery_percent() -> i64 {
@@ -935,6 +992,22 @@ fn alice_log_path() -> PathBuf {
     })
 }
 
+fn json_quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            _ => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
 fn json_field(line: &str, key: &str) -> Option<String> {
     let needle = format!("\"{}\":\"", key);
     let start = line.find(&needle)? + needle.len();
@@ -1338,6 +1411,84 @@ fn stig_capture_voice() -> Option<Vec<i32>> {
     Some(vec)
 }
 
+fn last_json_string(s: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{}\":\"", key);
+    let i = s.rfind(&needle)? + needle.len();
+    let rest = &s[i..];
+    let end = rest.find('"')?;
+    Some(rest[..end].to_string())
+}
+
+/// LFM3-Omni hears the raw WAV directly (no Whisper/TTS chain).
+/// Returns IGNORE / SAY: ... / THINK: ...
+fn omni_reflex(wav_path: &str, state: &str) -> Option<String> {
+    let wav = fs::read(wav_path).ok()?;
+    let b64 = base64_encode(&wav);
+    let payload = format!(
+        r#"{{"model":"lfm3-omni:latest","stream":false,"messages":[{{"role":"system","content":"You are Temple, a living Ring-0 organism. Reply with EXACTLY one line: IGNORE, SAY: <short spoken reflex>, or THINK: <request needing world knowledge>. Background TV and non-addressed speech is IGNORE."}},{{"role":"user","content":[{{"type":"text","text":{}}},{{"type":"input_audio","input_audio":{{"data":{},"format":"wav"}}}}]}}]}}"#,
+        json_quote(state), json_quote(&b64)
+    );
+    let out = http_post_json("/api/chat", &payload, 12)?;
+    last_json_string(&out, "content")
+}
+
+fn omni_reflex_turn(
+    stream_lock: &Arc<Mutex<UnixStream>>,
+    reason: &str,
+    scratch: [i64; 8],
+    speak_enabled: bool,
+    voice: &str,
+) -> bool {
+    if is_tts_muted() { return false; }
+    let wav = "/tmp/temple-ear-reflex.wav";
+    if !record_wav(3, wav) { return false; }
+    let state = format!(
+        "novelty={} label={} see={} hear={} dwell={} absent={}",
+        reason, STIG_LABEL.load(Ordering::Relaxed),
+        scratch[1], scratch[5], stigmergy_temporal(4), stigmergy_temporal(5)
+    );
+    let Some(reply) = omni_reflex(wav, &state) else { return false; };
+    let reply = reply.trim();
+    if reply.eq_ignore_ascii_case("IGNORE") {
+        println!("[OMNI] IGNORE background audio");
+        return true;
+    }
+    if let Some(words) = reply.strip_prefix("SAY:").or_else(|| reply.strip_prefix("say:")) {
+        let words = words.trim();
+        let cmd = format!("say {}", words.replace('\n', " "));
+        let (ok, _) = exorcist_validate(&cmd);
+        if !ok { return false; }
+        if let Ok(mut s) = stream_lock.lock() {
+            let _ = writeln!(s, "{}", cmd);
+            let _ = s.flush();
+        }
+        if speak_enabled { speak(words, voice); }
+        println!("[OMNI] SAY {}", words);
+        return true;
+    }
+    if let Some(words) = reply.strip_prefix("THINK:").or_else(|| reply.strip_prefix("think:")) {
+        let model = CURRENT_CORTEX.lock().unwrap().clone();
+        let prompt = format!("Inner thought: {}\nRing-0 state: {}\nReply with ONE HolyRust shell command.", words.trim(), state);
+        if let Some(ans) = ask_ollama(&model, &prompt, SYSTEM_PROMPT) {
+            let cmd = sanitize_llm_cmd(&ans);
+            let (ok, _) = exorcist_validate(&cmd);
+            if ok {
+                if let Ok(mut s) = stream_lock.lock() { let _ = writeln!(s, "{}", cmd); }
+                println!("[OMNI] THINK -> {}", cmd);
+            }
+        }
+        return true;
+    }
+    false
+}
+
+fn stigmergy_temporal(what: usize) -> i64 {
+    // host-side mirror of the ring-0 temporal accessor; keeps this call local
+    // when no QEMU round-trip is needed.
+    let last = LAST_CORTEX_WAKEUP_MS.load(Ordering::Relaxed);
+    match what { 4 => 0, 5 => (now_millis() - last).max(0) / 1000, _ => 0 }
+}
+
 fn parse_hex_field(s: &str, key: &str) -> Option<u64> {
     let needle = format!("{}=", key);
     let i = s.find(&needle)? + needle.len();
@@ -1422,28 +1573,58 @@ fn vault_add(kind: &str, vec: &[i32]) -> Option<String> {
 
 /// Push stored mean templates back into the RAM-only ring-0 vault after boot.
 fn vault_replay(stream_lock: &Arc<Mutex<UnixStream>>) {
-    let Some(show) = vault_show() else { return; };
-    let nf = stig_json_int(&show, "face_samples").unwrap_or(0);
-    let nv = stig_json_int(&show, "voice_samples").unwrap_or(0);
-    if nf > 0 {
-        if let Some(v) = stig_json_vec_key(&show, "face_vec") {
-            let nums = v.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(" ");
-            let out = stig_send(stream_lock, &format!("enroll face {}", nums));
-            if !out.trim().is_empty() { print!("{}", out); }
-        }
+    let Some(lines) = vault_run(&["replay"]) else { return; };
+    let mut count = 0usize;
+    for line in lines.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() != 4 || parts[0] == "SHA" { continue; }
+        let nums = parts[3].split(',').filter_map(|x| x.parse::<i32>().ok())
+            .map(|x| x.to_string()).collect::<Vec<_>>().join(" ");
+        if nums.is_empty() { continue; }
+        let cmd = format!("enroll slot {} {} {} {}", parts[0], parts[1], parts[2], nums);
+        let _ = stig_send(stream_lock, &cmd);
+        count += 1;
     }
-    if nv > 0 {
-        if let Some(v) = stig_json_vec_key(&show, "voice_vec") {
-            let nums = v.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(" ");
-            let out = stig_send(stream_lock, &format!("enroll voice {}", nums));
-            if !out.trim().is_empty() { print!("{}", out); }
-        }
-    }
-    println!("[VAULT] replayed face={} voice={} sha={}", nf, nv,
-             json_field(&show, "sha256").unwrap_or_default());
+    println!("[VAULT] replayed {} slot vectors sha={}", count,
+             lines.lines().find(|l| l.starts_with("SHA "))
+                  .and_then(|l| l.split_whitespace().nth(1)).unwrap_or(""));
 }
 
 fn vault_show() -> Option<String> { vault_run(&["show"]) }
+
+fn vault_addslot(slot: usize, name: &str, kind: &str, vec: &[i32]) -> Option<String> {
+    let nums = vec.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(",");
+    vault_run(&["addslot", &slot.to_string(), name, kind, &nums])
+}
+
+fn vault_next_slot() -> Option<usize> {
+    vault_run(&["nextslot"]).and_then(|s| s.trim().parse::<usize>().ok())
+}
+
+fn enroll_friend(name: &str, stream_lock: &Arc<Mutex<UnixStream>>) {
+    let Some(slot) = vault_next_slot() else {
+        println!("[VAULT] no free slot (1..3)");
+        return;
+    };
+    let label = name.to_ascii_uppercase();
+    if let Some((_, _, vec)) = stig_capture_face() {
+        if let Some(saved) = vault_addslot(slot, &label, "face", &vec) {
+            if let Some(mean) = stig_json_vec(&saved) {
+                let nums = mean.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(" ");
+                let _ = stig_send(stream_lock, &format!("enroll slot {} {} face {}", slot, label, nums));
+            }
+        }
+    }
+    if let Some(vec) = stig_capture_voice() {
+        if let Some(saved) = vault_addslot(slot, &label, "voice", &vec) {
+            if let Some(mean) = stig_json_vec(&saved) {
+                let nums = mean.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(" ");
+                let _ = stig_send(stream_lock, &format!("enroll slot {} {} voice {}", slot, label, nums));
+            }
+        }
+    }
+    println!("[VAULT] friend {} enrolled in slot {}", label, slot);
+}
 
 fn stigmergy_console_cmd(goal: &str, stream_lock: &Arc<Mutex<UnixStream>>) {
     match goal {
@@ -1476,9 +1657,9 @@ fn stigmergy_console_cmd(goal: &str, stream_lock: &Arc<Mutex<UnixStream>>) {
             } else { println!("[STIGMERGY] voice capture failed"); }
         }
         "vlookup" => {
-            if let Some(show) = vault_show() {
-                println!("[VAULT] {}", show);
-            } else { println!("[VAULT] no vault file yet"); }
+            if let Some(show) = vault_show() { println!("[VAULT] {}", show); }
+            if let Some(slots) = vault_run(&["slots"]) { println!("[VAULT] {}", slots); }
+            if vault_show().is_none() { println!("[VAULT] no vault file yet"); }
         }
         _ => {
             if let Some((x, y, vec)) = stig_capture_face() {
@@ -1812,6 +1993,14 @@ fn novelty_cortex_wakeup(
     // ring-0 biometric label says nobody is in frame.
     if STIG_LABEL.load(Ordering::Relaxed) == 0
         && (reason.starts_with("SEE_CHANGE") || reason.contains("WAVE")) { return; }
+    // Tier 1 direct audio reflex (LFM3-Omni) — one voice, no Whisper/TTS chain.
+    if (reason.starts_with("HEAR_SPIKE") || reason.starts_with("SEE_CHANGE"))
+        && env::var("TEMPLE_OMNI_REFLEX").map(|v| v != "0").unwrap_or(true)
+        && !voice_stub()
+        && env::var("TEMPLE_TEST_MODE").map(|v| v != "1").unwrap_or(true)
+    {
+        if omni_reflex_turn(stream_lock, reason, scratch, speak_enabled, voice) { return; }
+    }
     if reason.starts_with("HEAR_SPIKE") && EAR_GATE_ENABLED.load(Ordering::Relaxed) {
         let stub = env::var("TEMPLE_EAR_GATE_STUB").map(|v| v == "1").unwrap_or(false) || voice_stub();
         let (transcript, wav) = if stub {
@@ -2657,6 +2846,18 @@ fn main() {
                     | "face now" | "voice now") {
             stigmergy_console_cmd(&goal_lower, &stream_lock);
             continue;
+        }
+        if let Some(name) = goal_lower.strip_prefix("enroll friend ") {
+            enroll_friend(name.trim(), &stream_lock);
+            continue;
+        }
+        if let Some(name) = goal_lower.strip_prefix("forget ") {
+            if !name.starts_with("slot ") {
+                if let Some(out) = vault_run(&["forget", name.trim()]) {
+                    println!("[VAULT] {}", out);
+                }
+                continue;
+            }
         }
 
         // --- Ear Layer 2: voiceprint enrollment / identification (host-side) ---

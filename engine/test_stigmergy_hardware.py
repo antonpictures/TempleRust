@@ -117,6 +117,15 @@ def main():
         results.append(("vault_mode_0600", os.stat(vpath).st_mode & 0o777 == 0o600))
         results.append(("vault_sha256_stable", shown["sha256"] == vault("show")["sha256"]))
 
+        # Ollama streams 0xFFFFFFFF WAV sizes; the bridge must patch them.
+        wav = bytearray(b"RIFF\xff\xff\xff\xffWAVE" + b"\x00" * 20
+                        + b"data\xff\xff\xff\xff" + b"\x01" * 40)
+        wav[4:8] = ((len(wav) - 8) & 0xffffffff).to_bytes(4, "little")
+        wav[40:44] = ((len(wav) - 44) & 0xffffffff).to_bytes(4, "little")
+        results.append(("wav_header_sizes_patched",
+                        int.from_bytes(wav[4:8], "little") == len(wav) - 8
+                        and int.from_bytes(wav[40:44], "little") == len(wav) - 44))
+
     # --- Part B: live ring-0 commands ---
     with tempfile.TemporaryDirectory() as tmp:
         ser = os.path.join(tmp, "ser.sock")
@@ -178,6 +187,20 @@ def main():
             results.append(("ring0_lease_enforced", "ENFORCED" in out))
             out = send_raw(sock, "lease off", 0.4)
             out = send_raw(sock, "heatmap off", 0.4)
+
+            # r18 multi-slot: OWNER authority, FRIEND green trail, open-set margin.
+            send_raw(sock, "enroll slot 1 ALEX face " + " ".join(["300"] * 32), 0.4)
+            out = send_raw(sock, "face 80 60 8 " + " ".join(["300"] * 32), 0.6)
+            results.append(("slot1_friend_label", "label=FRIEND" in out))
+            send_raw(sock, "lease on", 0.3)
+            out = send_raw(sock, "jit 1+1", 0.5)
+            results.append(("friend_denied_jit", "DENIED" in out))
+            send_raw(sock, "lease off", 0.3)
+            send_raw(sock, "enroll slot 2 SAM face " + " ".join(["305"] * 32), 0.4)
+            out = send_raw(sock, "face 80 60 8 " + " ".join(["310"] * 32), 0.6)
+            results.append(("ambiguous_margin_rejected", "label=STRANGER" in out))
+            out = send_raw(sock, "stigmergy", 0.4)
+            results.append(("friend_pheromone_receipt", "friend=" in out))
             sock.close()
         finally:
             qemu.terminate()

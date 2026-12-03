@@ -55,7 +55,7 @@ Build artifacts (`target/`), the TempleOS ISO (`iso/`), the extracted filesystem
 | `drivers/mod.rs` | Drivers module root |
 | `drivers/ata.rs` | Bare-metal ATA PIO driver, LBA28 READ SECTORS |
 | `rtc.rs` | Ring-0 wall clock via MC146818 CMOS ports `0x70`/`0x71`: `YYYY-MM-DD HH:MM:SS`, epoch seconds, `host(12,...)` temporal accessor |
-| `stigmergy.rs` | Ring-0 biometric pheromone arena: 32-dim face + 26-dim variance-normalized voice, 16x12x4 evaporating spatial field, 60 FPS chemical heatmap painter, `host(11,chem,cell)` JIT accessor, cross-modal spoof scars, and a pheromone lease that gates Ring-0 self-modification |
+| `stigmergy.rs` | Ring-0 biometric arena: 4 identity slots (OWNER + 3 friends), open-set margin matching, 16x12x5 evaporating field with `CHEM_FRIEND` green trails, spatial kinematics, CMOS temporal state, 60 FPS heatmap painter, `host(11/12,...)` JIT accessors, and a pheromone lease gating Ring-0 self-modification |
 
 ## Binaries — `src/bin/` (4 files)
 

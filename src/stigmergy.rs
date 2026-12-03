@@ -13,12 +13,30 @@ use crate::serial;
 pub const GRID_W: usize = 16;
 pub const GRID_H: usize = 12;
 pub const CELLS: usize = GRID_W * GRID_H;
-pub const CHEM: usize = 4;
+pub const CHEM: usize = 5;
 
 pub const CHEM_OWNER: usize = 0;
 pub const CHEM_STRANGER: usize = 1;
 pub const CHEM_VOICE: usize = 2;
 pub const CHEM_SPOOF: usize = 3;
+pub const CHEM_FRIEND: usize = 4;
+
+pub const MAX_SLOTS: usize = 4;
+pub const LABEL_FRIEND: u8 = 3;
+
+#[derive(Clone, Copy)]
+pub struct BioSlot {
+    pub enrolled: u8,
+    pub authority: u8,
+    pub name: [u8; 12],
+    pub face: [i16; FACE_DIM],
+    pub voice: [i16; VOICE_DIM],
+}
+
+pub const EMPTY_SLOT: BioSlot = BioSlot {
+    enrolled: 0, authority: 0, name: [0; 12],
+    face: [0; FACE_DIM], voice: [0; VOICE_DIM],
+};
 
 pub const FACE_DIM: usize = 32;
 pub const VOICE_DIM: usize = 26;
@@ -32,10 +50,13 @@ pub const MAX_STRANGER_DIST: i32 = 8000;
 pub const DEPOSIT: i32 = 1600;
 
 static mut FIELD: [[i32; CHEM]; CELLS] = [[0; CHEM]; CELLS];
-static mut FACE_TEMPLATE: [i16; FACE_DIM] = [0; FACE_DIM];
-static mut VOICE_TEMPLATE: [i16; VOICE_DIM] = [0; VOICE_DIM];
-static mut FACE_ENROLLED: bool = false;
-static mut VOICE_ENROLLED: bool = false;
+static mut SLOTS: [BioSlot; MAX_SLOTS] = [EMPTY_SLOT; MAX_SLOTS];
+static mut KIN_PREV_X: i32 = -1;
+static mut KIN_PREV_Y: i32 = -1;
+static mut KIN_PREV_AREA: i32 = -1;
+static mut KIN_VX: i32 = 0;
+static mut KIN_VY: i32 = 0;
+static mut KIN_DZ: i32 = 0;
 static mut LAST_FACE_DIST: i32 = -1;
 static mut LAST_VOICE_DIST: i32 = -1;
 static mut LAST_LABEL: u8 = 0; // 0 unknown, 1 owner, 2 stranger
@@ -101,36 +122,103 @@ fn read_vec<const N: usize>(bytes: &[u8], pos: &mut usize, out: &mut [i16; N]) -
     true
 }
 
-fn l1<const N: usize>(a: &[i16; N], b: &[i16; N]) -> i32 {
+fn l1(a: &[i16], b: &[i16]) -> i32 {
     let mut d = 0i32;
-    for i in 0..N {
+    for i in 0..a.len().min(b.len()) {
         d += ((a[i] as i32) - (b[i] as i32)).abs().min(512);
     }
     d
 }
 
-/// Enroll George's quantized face descriptor (32 x i16) into the ring-0 vault.
+fn parse_name(bytes: &[u8], pos: &mut usize) -> [u8; 12] {
+    let mut name = [0u8; 12];
+    while *pos < bytes.len() && (bytes[*pos] as char).is_whitespace() { *pos += 1; }
+    let mut n = 0usize;
+    while *pos < bytes.len() && n < 12 && !(bytes[*pos] as char).is_whitespace() {
+        name[n] = bytes[*pos].to_ascii_uppercase();
+        n += 1; *pos += 1;
+    }
+    name
+}
+
+/// `enroll slot <0..3> <NAME> face|voice <ints>` — explicit named slot.
+pub fn enroll_slot(bytes: &[u8]) {
+    let mut pos = 0usize;
+    let slot = match parse_next_int(bytes, &mut pos) { Some(v) => v as usize, None => return };
+    if slot >= MAX_SLOTS { serial::puts("[STIGMERGY] bad slot\r\n"); return; }
+    let name = parse_name(bytes, &mut pos);
+    while pos < bytes.len() {
+        let w = parse_name(bytes, &mut pos);
+        let is_face = &w[..4] == b"FACE";
+        let is_voice = &w[..5] == b"VOICE";
+        if is_face {
+            let mut v = [0i16; FACE_DIM];
+            if !read_vec(bytes, &mut pos, &mut v) { return; }
+            unsafe {
+                SLOTS[slot].face = v; SLOTS[slot].name = name;
+                SLOTS[slot].enrolled |= 1;
+                if slot == 0 { SLOTS[slot].authority = 1; }
+            }
+            serial::puts("[STIGMERGY] enrolled slot face\r\n");
+            return;
+        } else if is_voice {
+            let mut v = [0i16; VOICE_DIM];
+            if !read_vec(bytes, &mut pos, &mut v) { return; }
+            unsafe {
+                SLOTS[slot].voice = v; SLOTS[slot].name = name;
+                SLOTS[slot].enrolled |= 2;
+                if slot == 0 { SLOTS[slot].authority = 1; }
+            }
+            serial::puts("[STIGMERGY] enrolled slot voice\r\n");
+            return;
+        }
+    }
+}
+
+pub fn forget_slot(bytes: &[u8]) {
+    let mut pos = 0usize;
+    let slot = match parse_next_int(bytes, &mut pos) { Some(v) => v as usize, None => return };
+    if slot == 0 || slot >= MAX_SLOTS { serial::puts("[STIGMERGY] slot 0 is OWNER\r\n"); return; }
+    unsafe { SLOTS[slot] = EMPTY_SLOT; }
+    serial::puts("[STIGMERGY] slot forgotten\r\n");
+}
+
+/// Legacy aliases: `enroll face` / `enroll voice` always target OWNER slot 0.
 pub fn enroll_face(bytes: &[u8]) {
     let mut pos = 0usize;
     let mut v = [0i16; FACE_DIM];
     if !read_vec(bytes, &mut pos, &mut v) { return; }
     unsafe {
-        FACE_TEMPLATE = v;
-        FACE_ENROLLED = true;
+        SLOTS[0].face = v; SLOTS[0].enrolled |= 1; SLOTS[0].authority = 1;
+        let mut n = 0; for c in b"GEORGE" { SLOTS[0].name[n] = *c; n += 1; }
     }
-    serial::puts("[STIGMERGY] enrolled face dim=32\r\n");
+    serial::puts("[STIGMERGY] enrolled face dim=32 slot=0 OWNER\r\n");
 }
 
-/// Enroll George's quantized voice descriptor (26 x i16) into the ring-0 vault.
 pub fn enroll_voice(bytes: &[u8]) {
     let mut pos = 0usize;
     let mut v = [0i16; VOICE_DIM];
     if !read_vec(bytes, &mut pos, &mut v) { return; }
     unsafe {
-        VOICE_TEMPLATE = v;
-        VOICE_ENROLLED = true;
+        SLOTS[0].voice = v; SLOTS[0].enrolled |= 2; SLOTS[0].authority = 1;
+        let mut n = 0; for c in b"GEORGE" { SLOTS[0].name[n] = *c; n += 1; }
     }
-    serial::puts("[STIGMERGY] enrolled voice dim=26\r\n");
+    serial::puts("[STIGMERGY] enrolled voice dim=26 slot=0 OWNER\r\n");
+}
+
+/// Open-set best/second-best matcher over all enrolled slots.
+fn best_slot(probe: &[i16], face: bool) -> (usize, i32, i32) {
+    unsafe {
+        let mut best = MAX_SLOTS; let mut d1 = i32::MAX; let mut d2 = i32::MAX;
+        for i in 0..MAX_SLOTS {
+            let bit = if face { 1 } else { 2 };
+            if SLOTS[i].enrolled & bit == 0 { continue; }
+            let d = if face { l1(probe, &SLOTS[i].face) } else { l1(probe, &SLOTS[i].voice) };
+            if d < d1 { d2 = d1; d1 = d; best = i; }
+            else if d < d2 { d2 = d; }
+        }
+        (best, d1, d2)
+    }
 }
 
 /// Host pushes a face observation: `face <x> <y> <jitter> <32 ints>`.
@@ -144,28 +232,37 @@ pub fn observe_face(bytes: &[u8]) {
     let ci = cell_index(x, y);
     unsafe {
         let mut label = 0u8;
-        if FACE_ENROLLED {
-            LAST_FACE_DIST = l1(&v, &FACE_TEMPLATE);
+        let (slot, d1, d2) = best_slot(&v, true);
+        if slot < MAX_SLOTS {
+            LAST_FACE_DIST = d1;
             let gain = MOOD[1].clamp(10, 400);
             let deposit = (DEPOSIT * gain) / 100;
-            if LAST_FACE_DIST <= FACE_THRESHOLD {
-                label = 1;
-                FIELD[ci][CHEM_OWNER] = clamp_field(FIELD[ci][CHEM_OWNER] + deposit);
-            } else if LAST_FACE_DIST <= MAX_STRANGER_DIST {
+            // Open-set margin: a confident match must beat the runner-up.
+            let confident = d1 <= FACE_THRESHOLD && (d2 == i32::MAX || d2 - d1 >= 350);
+            if confident {
+                if slot == 0 {
+                    label = 1;
+                    FIELD[ci][CHEM_OWNER] = clamp_field(FIELD[ci][CHEM_OWNER] + deposit);
+                } else {
+                    label = LABEL_FRIEND;
+                    FIELD[ci][CHEM_FRIEND] = clamp_field(FIELD[ci][CHEM_FRIEND] + deposit);
+                }
+            } else if d1 <= MAX_STRANGER_DIST {
                 label = 2;
                 FIELD[ci][CHEM_STRANGER] = clamp_field(FIELD[ci][CHEM_STRANGER] + deposit);
-            } else {
-                // Open-set reject: junk/partial face, not a person to greet.
-                label = 0;
             }
+            // Ring-0 spatial kinematics (robotics state estimation).
+            if KIN_PREV_X >= 0 {
+                KIN_VX = x - KIN_PREV_X;
+                KIN_VY = y - KIN_PREV_Y;
+                KIN_DZ = (x.abs() + y.abs()) as i32 - KIN_PREV_AREA;
+            }
+            KIN_PREV_X = x; KIN_PREV_Y = y; KIN_PREV_AREA = (x.abs() + y.abs()) as i32;
             // Temporal state from the hardware RTC. Sitting still is NOT a
             // spoof — cross-modal contradiction is (handled in observe_voice).
             let now = crate::rtc::epoch();
             if label == 1 {
-                if !SEEN_EVER {
-                    DWELL_START = now;
-                    SEEN_EVER = true;
-                }
+                if !SEEN_EVER { DWELL_START = now; SEEN_EVER = true; }
                 if ABSENT_SEC >= 60 && LAST_SEEN_EPOCH != 0 {
                     serial::puts("[STIGMERGY] WELCOME BACK GEORGE absent_sec=");
                     serial::put_hex(ABSENT_SEC as u64);
@@ -179,7 +276,10 @@ pub fn observe_face(bytes: &[u8]) {
             let _ = jitter;
         }
         serial::puts("[STIGMERGY] face label=");
-        serial::puts(match label { 1 => "OWNER", 2 => "STRANGER", _ => "NO_TEMPLATE" });
+        serial::puts(match label {
+            1 => "OWNER", 2 => "STRANGER", LABEL_FRIEND => "FRIEND", _ => "NO_TEMPLATE"
+        });
+        serial::puts(" slot="); serial::put_hex(slot as u64);
         serial::puts(" dist="); serial::put_hex(LAST_FACE_DIST.max(0) as u64);
         serial::puts(" cell="); serial::put_hex(ci as u64);
         serial::puts("\r\n");
@@ -202,21 +302,28 @@ pub fn observe_voice(bytes: &[u8]) {
     let mut v = [0i16; VOICE_DIM];
     if !read_vec(bytes, &mut pos, &mut v) { return; }
     unsafe {
-        if VOICE_ENROLLED {
-            LAST_VOICE_DIST = l1(&v, &VOICE_TEMPLATE);
-            if LAST_VOICE_DIST <= VOICE_THRESHOLD {
-                FIELD[0][CHEM_VOICE] = clamp_field(FIELD[0][CHEM_VOICE] + DEPOSIT);
-                // Cross-modal contradiction: stranger face + owner voice.
-                if LAST_LABEL == 2 {
-                    FIELD[0][CHEM_SPOOF] = clamp_field(FIELD[0][CHEM_SPOOF] + DEPOSIT);
+        let (slot, d1, d2) = best_slot(&v, false);
+        if slot < MAX_SLOTS {
+            LAST_VOICE_DIST = d1;
+            let confident = d1 <= VOICE_THRESHOLD && (d2 == i32::MAX || d2 - d1 >= 120);
+            if confident {
+                if slot == 0 {
+                    FIELD[0][CHEM_VOICE] = clamp_field(FIELD[0][CHEM_VOICE] + DEPOSIT);
+                    // Cross-modal contradiction: stranger face + owner voice.
+                    if LAST_LABEL == 2 {
+                        FIELD[0][CHEM_SPOOF] = clamp_field(FIELD[0][CHEM_SPOOF] + DEPOSIT);
+                    }
+                } else {
+                    FIELD[0][CHEM_FRIEND] = clamp_field(FIELD[0][CHEM_FRIEND] + DEPOSIT / 2);
                 }
             }
             // NOTE: owner face + background TV voice is NOT a spoof — that is
             // normal room life. Only stranger face + owner voice is.
         }
-        serial::puts("[STIGMERGY] voice dist="); serial::put_hex(LAST_VOICE_DIST.max(0) as u64);
+        serial::puts("[STIGMERGY] voice slot="); serial::put_hex(slot as u64);
+        serial::puts(" dist="); serial::put_hex(LAST_VOICE_DIST.max(0) as u64);
         serial::puts(" verdict=");
-        serial::puts(if LAST_VOICE_DIST >= 0 && LAST_VOICE_DIST <= VOICE_THRESHOLD { "OWNER" } else { "OTHER" });
+        serial::puts(if slot < MAX_SLOTS && LAST_VOICE_DIST <= VOICE_THRESHOLD { "OWNER" } else { "OTHER" });
         serial::puts("\r\n");
     }
 }
@@ -277,28 +384,34 @@ pub fn temporal(what: usize) -> i64 {
             4 => if SEEN_EVER && LAST_LABEL == 1 { crate::rtc::epoch() - DWELL_START } else { 0 },
             5 => ABSENT_SEC,
             6 => if SEEN_EVER { 1 } else { 0 },
+            7 => KIN_VX as i64, 8 => KIN_VY as i64, 9 => KIN_DZ as i64,
             _ => 0,
         }
     }
 }
 
 pub fn report() {
-    let mut owner = 0i32; let mut stranger = 0i32; let mut voice = 0i32; let mut spoof = 0i32;
+    let mut owner = 0i32; let mut stranger = 0i32; let mut voice = 0i32;
+    let mut spoof = 0i32; let mut friend = 0i32;
     for i in 0..CELLS {
         owner += unsafe { FIELD[i][CHEM_OWNER] };
         stranger += unsafe { FIELD[i][CHEM_STRANGER] };
         voice += unsafe { FIELD[i][CHEM_VOICE] };
         spoof += unsafe { FIELD[i][CHEM_SPOOF] };
+        friend += unsafe { FIELD[i][CHEM_FRIEND] };
     }
     let tsc = rdtsc64();
     serial::puts("[STIGMERGY] label=");
-    serial::puts(match unsafe { LAST_LABEL } { 1 => "OWNER", 2 => "STRANGER", _ => "UNKNOWN" });
+    serial::puts(match unsafe { LAST_LABEL } {
+        1 => "OWNER", 2 => "STRANGER", LABEL_FRIEND => "FRIEND", _ => "UNKNOWN"
+    });
     serial::puts(" face_dist="); serial::put_hex(unsafe { LAST_FACE_DIST }.max(0) as u64);
     serial::puts(" voice_dist="); serial::put_hex(unsafe { LAST_VOICE_DIST }.max(0) as u64);
     serial::puts(" owner="); serial::put_hex(owner as u64);
     serial::puts(" stranger="); serial::put_hex(stranger as u64);
     serial::puts(" voice="); serial::put_hex(voice as u64);
     serial::puts(" spoof="); serial::put_hex(spoof as u64);
+    serial::puts(" friend="); serial::put_hex(friend as u64);
     serial::puts(" ticks="); serial::put_hex(unsafe { TICKS });
     serial::puts(" cycles="); serial::put_hex(tsc);
     serial::puts(" dwell="); serial::put_hex(temporal(4) as u64);
@@ -321,9 +434,9 @@ fn draw_heatmap() {
                 let x0 = 8 + cx * cw;
                 let y0 = 8 + cy * ch;
                 // Precedence: spoof > stranger > owner > voice.
-                const ORDER: [(usize, u8); 4] = [
+                const ORDER: [(usize, u8); 5] = [
                     (CHEM_SPOOF, 13), (CHEM_STRANGER, 12),
-                    (CHEM_OWNER, 14), (CHEM_VOICE, 11),
+                    (CHEM_OWNER, 14), (CHEM_VOICE, 11), (CHEM_FRIEND, 10),
                 ];
                 for (chem, color) in ORDER.iter() {
                     let v = FIELD[i][*chem];
@@ -366,7 +479,7 @@ pub fn set_mood(decay: i32, gain: i32, aura: i32, shield: i32) {
 pub fn mutation_lease_ok() -> bool {
     unsafe {
         if !LEASE_ENFORCE { return true; }
-        if MOOD[3] == 0 { return false; }
+        if MOOD[3] == 0 || LAST_LABEL != 1 { return false; }
         let mut owner = 0i32; let mut spoof = 0i32;
         for i in 0..CELLS {
             owner += FIELD[i][CHEM_OWNER];
@@ -410,6 +523,8 @@ pub fn cmd(line: &str) -> bool {
         set_mood(d, g, a, s);
         return true;
     }
+    if let Some(rest) = line.strip_prefix("enroll slot") { enroll_slot(rest.as_bytes()); return true; }
+    if let Some(rest) = line.strip_prefix("forget slot") { forget_slot(rest.as_bytes()); return true; }
     if let Some(rest) = line.strip_prefix("enroll face") { enroll_face(rest.as_bytes()); return true; }
     if let Some(rest) = line.strip_prefix("enroll voice") { enroll_voice(rest.as_bytes()); return true; }
     if let Some(rest) = line.strip_prefix("face ") { observe_face(rest.as_bytes()); return true; }
