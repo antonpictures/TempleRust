@@ -87,7 +87,7 @@
     "run.sh": "ad820548af1c42c5a08aa928fadd3a2069d449cd26a0258e225b03557110c748",
     "src/afteregypt.rs": "8f25e3c19fe034baa7b265ccacbcb248bb5f13869cf870c13622f6d08e39d68f",
     "src/audio.rs": "4bfae461f4454aa3948b4fa837101de65d6ab2c117e7b06fa9d5bb3207485d4c",
-    "src/bin/temple_bridge.rs": "6268f8019bad59795306870d97a210c93287baff9dc4eff0caed35e5b9d1ad4f",
+    "src/bin/temple_bridge.rs": "da05ed15779d67bafcdb9c8e2f23a5147dbcfc202557907b06872c4e566c5d4e",
     "src/bin/test_reflex.rs": "677ab165b134721c7482b58be54302bdebf4c23746744a153775b017f7a5a87e",
     "src/blockdrop.rs": "14eadc9067bd5e20f290f23f3a847c70a1eaf9ed028deeaf452dd88f6eb29f95",
     "src/boot_greeting.rs": "83f2db42a7bf1ed60c4b21a1c05b644a36483a50b77b28b1871e2f104eee73b4",
@@ -163,6 +163,6 @@
   "prior_tictactoe_image_sha256": "b28dd337db48ce1bf837ed82379dadc7075f4ad3fee65b1f9170561c34e10c50",
   "prior_varoom_image_sha256": "1ae75b7e4457a0bd13bcc3c76701b86c549c3bde0d9b5688f1bf50616ceda9df",
   "schema": "templerust.release/v8.8",
-  "snapshot_sha256": "41a88676125a8f98a93486b61273e98bf23760f2104cdc94acf66ec3ab1b92f6",
+  "snapshot_sha256": "aa4253e50f0438e411cb86eb6261514aa11146870bcdef86a75c1dbe81b78b8b",
   "count": 145
 }

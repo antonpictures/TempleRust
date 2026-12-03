@@ -172,6 +172,12 @@ Commands:
   creature                  - patch the living creature frame (breathing body + sense-driven arms)
   wave                      - sense check + cortex talk-back on a detected hand wave (\"I SEE YOU WAVING\")
 
+CODE GRAMMAR — HolyRust, NOT TempleOS HolyC. No `frame 0x... {}`, no `return`.
+Only: assignments, while loops, host(...) calls, integers. `save` takes EXACTLY
+two arguments: save <name> <code>. Do NOT wrap args in quotes.
+Valid draw example (circle):
+  jit i=0;while(i<256){host(0,320+(host(6,i,0,0)*80)/128,240+(host(5,i,0,0)*80)/128,10);i=i+1;}0
+
 Rules: reply with exactly one command, no explanation, code <400 chars.
 If the user asks a question or chats, reply with: say <short UPPERCASE ANSWER>
 If the user asks to draw/animate/teach, reply with save/jit/patch code.";
@@ -1606,6 +1612,29 @@ fn exorcist_validate(cmd: &str) -> (bool, &'static str) {
     }
     if s.len() > 500 {
         return (false, "command exceeds 500 chars (shell line buffer)");
+    }
+    // HolyRust JIT grammar guard: cortex models drift into TempleOS HolyC and
+    // emit `frame 0x... { return 0; }`, which the ring-0 JIT cannot parse.
+    // Catch it here, before any bytes cross COM1 into Ring 0.
+    let lower = s.to_lowercase();
+    if lower.contains("frame 0x") || lower.contains("frame 0X") {
+        return (false, "HolyC frame declarations are not valid HolyRust JIT code");
+    }
+    if s.split(|c: char| c.is_whitespace() || c == '(' || c == ';')
+        .any(|w| w == "return")
+    {
+        return (false, "`return` is not valid in HolyRust JIT code");
+    }
+    // The prompt defines `save <name> <code>` (two args). Models invent a
+    // third quoted arg like `save name "TYPE" "code"`; reject it here.
+    if s.starts_with("save ") {
+        let rest = s[5..].trim_start();
+        let mut parts = rest.splitn(2, char::is_whitespace);
+        let name = parts.next().unwrap_or("");
+        let code = parts.next().unwrap_or("").trim();
+        if name.starts_with('"') || code.starts_with('"') || code.is_empty() {
+            return (false, "save takes exactly two args: save <name> <code> (no quotes)");
+        }
     }
     if s.contains("||") || s.contains("&&") {
         return (false, "logical || and && not supported; use nested if");
