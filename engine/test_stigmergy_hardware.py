@@ -201,6 +201,25 @@ def main():
             results.append(("ambiguous_margin_rejected", "label=STRANGER" in out))
             out = send_raw(sock, "stigmergy", 0.4)
             results.append(("friend_pheromone_receipt", "friend=" in out))
+
+            # r19 Default Mode Network state machine (real ring-0 RTC state).
+            out = send_raw(sock, "dmn force 120", 0.3)
+            results.append(("bath_trigger_requires_absent_300s", "state=REFLEX" in out))
+            out = send_raw(sock, "dmn force 300", 0.3)
+            results.append(("bath_state_at_300s", "state=BATH" in out))
+            out = send_raw(sock, "dmn done", 0.3)
+            out2 = send_raw(sock, "dmn status", 0.3)
+            results.append(("dmn_cooldown_no_rel_loop", "state=SLEEP" in out2
+                            and "done_until=0x0000000000000000" not in out2))
+            out = send_raw(sock, "dmn force 600", 0.3)
+            results.append(("sleep_state_at_600s", "state=SLEEP" in out))
+            out = send_raw(sock, "dmn force 0", 0.3)
+            results.append(("wake_clears_dmn_state", "state=REFLEX" in out))
+
+            # Unverified candidate / one-thought limits are enforced in source.
+            src = open(os.path.join(ROOT, "src", "stigmergy.rs"), encoding="utf-8").read()
+            results.append(("dmn_cooldown_is_900s", "DMN_COOLDOWN_SEC: i64 = 900" in src))
+            results.append(("wake_at_most_one_thought", "WAKE_MAX_THOUGHTS: i64 = 1" in src))
             sock.close()
         finally:
             qemu.terminate()

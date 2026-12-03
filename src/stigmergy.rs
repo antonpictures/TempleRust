@@ -75,6 +75,13 @@ static mut LAST_SEEN_EPOCH: i64 = 0;
 static mut SEEN_EVER: bool = false;
 static mut DWELL_START: i64 = 0;
 static mut ABSENT_SEC: i64 = 0;
+// r19 Default Mode Network ("bath") thresholds, driven by the hardware RTC.
+pub const BATH_ABSENT_SEC: i64 = 300;
+pub const SLEEP_ABSENT_SEC: i64 = 600;
+pub const DMN_COOLDOWN_SEC: i64 = 900;
+pub const WAKE_MAX_THOUGHTS: i64 = 1;
+static mut DMN_DONE_UNTIL: i64 = 0;
+static mut ABSENT_FORCED: bool = false;
 
 // ~50 ms between evaporation steps. RDTSC must be read as a full 64-bit
 // counter; reading only EDX (high word) makes this interval ~28 minutes.
@@ -271,6 +278,7 @@ pub fn observe_face(bytes: &[u8]) {
                 }
                 LAST_SEEN_EPOCH = now;
                 ABSENT_SEC = 0;
+                ABSENT_FORCED = false;
             }
             LAST_LABEL = label;
             let _ = jitter;
@@ -341,7 +349,7 @@ pub fn tick() {
         LAST_DECAY_TSC = tsc;
         TICKS = TICKS.wrapping_add(1);
         // Wall-clock absence, independent of evaporation.
-        if SEEN_EVER && LAST_LABEL != 1 {
+        if !ABSENT_FORCED && SEEN_EVER && LAST_LABEL != 1 {
             ABSENT_SEC = (crate::rtc::epoch() - LAST_SEEN_EPOCH).max(0);
         }
         let decay = 251 + MOOD[0].clamp(-20, 4);
@@ -373,6 +381,31 @@ pub fn query(chem: usize, cell: usize) -> i32 {
 
 pub fn label() -> u8 { unsafe { LAST_LABEL } }
 
+/// r19: 0 REFLEX, 2 BATH (reflection due), 3 SLEEP (already reflected).
+pub fn dmn_state() -> u8 {
+    let now = crate::rtc::epoch();
+    unsafe {
+        if ABSENT_SEC >= BATH_ABSENT_SEC {
+            if now < DMN_DONE_UNTIL { 3 } else { 2 }
+        } else { 0 }
+    }
+}
+
+pub fn dmn_done() {
+    unsafe { DMN_DONE_UNTIL = crate::rtc::epoch() + DMN_COOLDOWN_SEC; }
+    serial::puts("[DMN] done until=");
+    serial::put_hex(unsafe { DMN_DONE_UNTIL } as u64);
+    serial::puts("\r\n");
+}
+
+pub fn dmn_status() {
+    serial::puts("[DMN] state=");
+    serial::puts(match dmn_state() { 2 => "BATH", 3 => "SLEEP", _ => "REFLEX" });
+    serial::puts(" absent="); serial::put_hex(unsafe { ABSENT_SEC } as u64);
+    serial::puts(" done_until="); serial::put_hex(unsafe { DMN_DONE_UNTIL } as u64);
+    serial::puts("\r\n");
+}
+
 /// host(12, what, 0, 0): 0 epoch, 1 hour, 2 min, 3 sec,
 /// 4 dwell_sec, 5 absent_sec, 6 owner_seen.
 pub fn temporal(what: usize) -> i64 {
@@ -385,6 +418,7 @@ pub fn temporal(what: usize) -> i64 {
             5 => ABSENT_SEC,
             6 => if SEEN_EVER { 1 } else { 0 },
             7 => KIN_VX as i64, 8 => KIN_VY as i64, 9 => KIN_DZ as i64,
+            10 => dmn_state() as i64,
             _ => 0,
         }
     }
@@ -501,6 +535,16 @@ pub fn cmd(line: &str) -> bool {
     let b = line.as_bytes();
     if line == "stigmergy" { report(); return true; }
     if line == "time" { crate::rtc::report(); return true; }
+    if line == "dmn status" { dmn_status(); return true; }
+    if line == "dmn done" { dmn_done(); return true; }
+    if let Some(rest) = line.strip_prefix("dmn force") {
+        let mut p = 0usize;
+        if let Some(v) = parse_next_int(rest.as_bytes(), &mut p) {
+            unsafe { ABSENT_SEC = v.max(0) as i64; ABSENT_FORCED = true; }
+        }
+        dmn_status();
+        return true;
+    }
     if line == "face none" { observe_none(); return true; }
     if line == "heatmap on" { toggle_heatmap(true); return true; }
     if line == "heatmap off" || line == "heatmap" { toggle_heatmap(false); return true; }

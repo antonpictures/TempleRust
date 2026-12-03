@@ -1331,6 +1331,9 @@ fn capture_vision_jpeg() -> Option<Vec<u8>> {
 static LAST_FACE_VEC: Mutex<Option<Vec<i32>>> = Mutex::new(None);
 /// Mirrors ring-0 `LAST_LABEL`: 0 unknown, 1 owner, 2 stranger.
 static STIG_LABEL: AtomicU8 = AtomicU8::new(0);
+static PREV_STIG_LABEL: AtomicU8 = AtomicU8::new(0);
+// r19: at most one thought is spoken when the owner returns.
+static DMN_THOUGHT: Mutex<String> = Mutex::new(String::new());
 // One dropped camera frame must not announce "I don't see you". Two consecutive
 // misses (~6 s at the 3 s daemon cadence) are required before `face none`.
 static FACE_MISSES: AtomicU8 = AtomicU8::new(0);
@@ -1496,6 +1499,57 @@ fn parse_hex_field(s: &str, key: &str) -> Option<u64> {
     let rest = rest.strip_prefix("0x").unwrap_or(rest);
     let end = rest.find(|c: char| !c.is_ascii_hexdigit()).unwrap_or(rest.len());
     u64::from_str_radix(&rest[..end], 16).ok()
+}
+
+/// r19 Default Mode Network ("bath"): one bounded reflection after 5+ min
+/// away, then sleep. Never loops; cooldown lives in ring-0 RTC seconds.
+fn dmn_loop(stream_lock: Arc<Mutex<UnixStream>>, speak_enabled: bool, voice: String) {
+    let model = env::var("TEMPLE_MOOD_MODEL").unwrap_or_else(|_| "lfm3-omni:latest".into());
+    loop {
+        let state = stig_send(&stream_lock, "dmn status");
+        let sleeping = state.contains("state=SLEEP");
+        thread::sleep(Duration::from_secs(if sleeping { 10 } else { 5 }));
+        if !state.contains("state=BATH") { continue; }
+        if CORTEX_BUSY.load(Ordering::Relaxed) { continue; }
+
+        // Bounded evidence: last 8 awareness rows + current chemical state.
+        let chem = stig_send(&stream_lock, "stigmergy");
+        let mut evidence = String::new();
+        if let Ok(txt) = fs::read_to_string("data/awareness.jsonl") {
+            for line in txt.lines().rev().take(8) {
+                evidence.push_str(&line.chars().take(220).collect::<String>());
+                evidence.push('\n');
+            }
+        }
+        let prompt = format!(
+            "You are Temple's Default Mode Network. Quiet reflection over recent memory. \
+             Chemical state: {}\nRecent traces:\n{}\nReply with EXACTLY one line: \
+             NOOP, or SUMMARY: <one sentence>, or PATTERN: <one sentence>, or PRUNE: <comma ids>. \
+             No markdown, no explanation.",
+            chem.trim(), evidence
+        );
+        let Some(reply) = ask_ollama(&model, &prompt, HIPPOCAMPUS_SYSTEM_PROMPT) else { continue; };
+        let reply = reply.trim().to_string();
+        let mut thought = String::new();
+        if reply.starts_with("PATTERN:") || reply.starts_with("SUMMARY:") {
+            thought = reply.split_once(':').map(|(_, b)| b.trim().to_string()).unwrap_or_default();
+            // A verified candidate skill is the only ring-0 mutation allowed;
+            // the kernel's slot-0 lease enforces authority even if this slips.
+            let cortex = CURRENT_CORTEX.lock().unwrap().clone();
+            let ask = format!("Based on this reflection: {}\nReply with ONE verified HolyRust command or NOOP.", thought);
+            if let Some(ans) = ask_ollama(&cortex, &ask, SYSTEM_PROMPT) {
+                let c = sanitize_llm_cmd(&ans);
+                let (ok, _) = exorcist_validate(&c);
+                if ok && c != "NOOP" { let _ = stig_send(&stream_lock, &c); }
+            }
+        }
+        let _ = stig_send(&stream_lock, "dmn done");
+        *DMN_THOUGHT.lock().unwrap() = thought.clone();
+        println!("[DMN] bath complete: {}", if thought.is_empty() { "NOOP" } else { &thought });
+        if speak_enabled && !thought.is_empty() {
+            speak(&format!("While you were away I thought: {}", thought), &voice);
+        }
+    }
 }
 
 /// Tier 1 — lfm3-omni subconscious at a calm ~2 s breath. Reads the ring-0
@@ -2650,7 +2704,15 @@ fn main() {
             // Novelty-triggered cortex wakeup (>=15s cooldown).
             // Presence comes from the ring-0 stigmergy identity label, not the
             // old motion-only SEE byte — so leaving the frame says "I don't see you".
-            let see_now = STIG_LABEL.load(Ordering::Relaxed) as i64;
+            let label_now = STIG_LABEL.load(Ordering::Relaxed);
+            let label_prev = PREV_STIG_LABEL.swap(label_now, Ordering::Relaxed);
+            if label_now == 1 && label_prev == 0 {
+                let thought = std::mem::take(&mut *DMN_THOUGHT.lock().unwrap());
+                if !thought.is_empty() && daemon_speak {
+                    speak(&format!("Welcome back. I thought: {}", thought), &daemon_voice);
+                }
+            }
+            let see_now = label_now as i64;
             let hear_now = cur[5];
             let mut novelty: Option<String> = None;
             if rebooted { novelty = Some("REBOOT_SCAR".to_string()); }
@@ -2706,6 +2768,11 @@ fn main() {
         let mood_stream = Arc::clone(&stream_lock);
         println!("[MOOD] lfm3 subconscious loop STARTED (2s calm breath)");
         thread::spawn(move || mood_loop(mood_stream));
+        let dmn_stream = Arc::clone(&stream_lock);
+        let dmn_speak = speak_enabled;
+        let dmn_voice = voice.clone();
+        println!("[DMN] bath/sleep loop STARTED (5min absent, 15min cooldown)");
+        thread::spawn(move || dmn_loop(dmn_stream, dmn_speak, dmn_voice));
     }
 
     // Background hippocampus worker (stigmergic memory consolidation).

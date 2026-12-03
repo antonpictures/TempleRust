@@ -32,6 +32,8 @@ mood 0 100 0 1       # lfm3 mood register: decay_delta gain aura shield
 lease on             # kernel-enforced JIT lease (owner pheromone required)
 enroll friend ALEX   # capture into next free friend slot (1..3)
 forget ALEX          # delete a friend slot
+dmn status           # REFLEX / BATH / SLEEP, from ring-0 CMOS absence seconds
+dmn done             # mark this bath complete (15 min cooldown)
 ```
 
 Commit 4 notes: `voiceprint_vec.py` now emits **variance-normalized** z-scores
@@ -49,6 +51,12 @@ Pin both models with `OLLAMA_MAX_LOADED_MODELS=2` and `OLLAMA_KEEP_ALIVE=30m`
 (set by `TempleRust.command`) so the 24 GB Mac does not thrash. The four
 Ring-0 slots are `0=OWNER` (authority to mutate code) and `1..3=FRIEND` (green
 trail, conversation only, never code mutation).
+
+r19 default mode: when `absent_sec >= 300` the organism enters BATH — one
+bounded reflection over recent memory, at most one candidate skill (verified by
+Exorcist before promotion), then `dmn done` starts a 15 minute cooldown and
+SLEEP drops sensor polling from 2 s to 10 s (~0% NPU). On owner re-entry at most
+one thought is spoken. No loop, no repeated reflection.
 
 The face/voice templates are **persistent**: `tools/biometric_vault.py` keeps the
 last 3 samples per modality in `~/.sifta-logs/biometric_vault.json` (mode `0600`)
@@ -92,7 +100,7 @@ shasum -a 256 target/temple-rust.img
 Expected Milestone 5 release image SHA-256 (JIT-rendered `varoom` + 2 KiB JIT slots + telemetry + games):
 
 ```
-82309707ca5a3d8839a1bb25b8f286d2c5381fb9732f253dbc4d22cd1f8283ac  target/temple-rust.img  (r18: multi-slot identity + unified voice)
+311f186388ea385e8f51e20afa7b296cdb0ecfd63fcc652d6d85e7318df5bbfc  target/temple-rust.img  (r19: DMN bath/sleep states)
 
 Historical anchors: r18 = 8809678b0416576619b15d50f193c2645dddf0ac49453f2c85359aaace2b4b92,
 r17 = 0b6ed6a735e6d7e2ee9a3b7bbd926ffa63a3be485c8434cd2bfed6fc42f8c75d,
