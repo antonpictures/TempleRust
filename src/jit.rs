@@ -282,7 +282,7 @@ extern "sysv64" fn host_width(_a:i64,_b:i64,_c:i64,_d:i64)->i64 { crate::console
 extern "sysv64" fn host_height(_a:i64,_b:i64,_c:i64,_d:i64)->i64 { crate::console::height() as i64 }
 extern "sysv64" fn host_line(x0:i64,y0:i64,x1:i64,color:i64)->i64 { crate::console::plot_line(x0 as isize,y0 as isize,x1 as isize,color as u8); 0 } // simplified
 
-const HOST_COUNT: usize = 11;
+const HOST_COUNT: usize = 12;
 static mut HOST_TABLE: [usize; HOST_COUNT] = [0; HOST_COUNT];
 static mut SCRATCH: [i64; 8] = [0; 8];
 
@@ -293,6 +293,7 @@ extern "sysv64" fn host_tick(_a:i64,_b:i64,_c:i64,_d:i64)->i64 { crate::shell::t
 extern "sysv64" fn host_scratch_get(idx:i64,_b:i64,_c:i64,_d:i64)->i64 { unsafe { SCRATCH[(idx as usize) & 7] } }
 extern "sysv64" fn host_scratch_set(idx:i64,val:i64,_c:i64,_d:i64)->i64 { unsafe { SCRATCH[(idx as usize) & 7] = val; } val }
 extern "sysv64" fn host_putc(ascii:i64,x:i64,y:i64,color:i64)->i64 { crate::console::draw_char_at(x as isize,y as isize,ascii as u8,color as u8); 0 }
+extern "sysv64" fn host_stigmergy(chem:i64,cell:i64,_c:i64,_d:i64)->i64 { crate::stigmergy::query(chem as usize, cell as usize) as i64 }
 
 pub fn reset_scratch() {
     unsafe { SCRATCH = [0; 8]; }
@@ -380,6 +381,7 @@ fn host_table_ptr() -> *const usize {
         HOST_TABLE[8] = host_scratch_get as *const () as usize;
         HOST_TABLE[9] = host_scratch_set as *const () as usize;
         HOST_TABLE[10] = host_putc as *const () as usize;
+        HOST_TABLE[11] = host_stigmergy as *const () as usize;
         core::ptr::addr_of!(HOST_TABLE) as *const usize
     }
 }

@@ -34,6 +34,7 @@ mod proto;
 mod vga;
 mod drivers;
 mod fs;
+mod stigmergy;
 
 use bootloader_api::config::{BootloaderConfig, Mapping};
 use bootloader_api::{entry_point, BootInfo};

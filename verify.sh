@@ -62,7 +62,7 @@ sleep 0.5
 clean_test_sockets
 
 unset TEMPLE_HIPPOCAMPUS TEMPLE_HIPPOCAMPUS_STUB TEMPLE_HIPPOCAMPUS_STUB_RESPONSE TEMPLE_HIPPOCAMPUS_VISION TEMPLE_HIPPOCAMPUS_VISION_STUB_RESPONSE TEMPLE_HIPPOCAMPUS_VISION_COOLDOWN_MS
-IMG_SHA="54f489f96006744cbda376fbdf27bb0b2bba9cbc37098652f9ce974b17ad9ab1"
+IMG_SHA="0b6ed6a735e6d7e2ee9a3b7bbd926ffa63a3be485c8434cd2bfed6fc42f8c75d"
 IMG="target/temple-rust.img"
 
 echo "[GATE] Checking kernel image hash..."
@@ -89,14 +89,14 @@ if missing:
 print(f"[GATE] manifest OK ({count} files)")
 PY
 
-echo "[GATE] Running 39 test suites..."
+echo "[GATE] Running 40 test suites..."
 GATE_SNAP=$(python3 -c 'import json;print(json.load(open("STANDALONE-MANIFEST.json"))["snapshot_sha256"][:16])')
 GATE_PASS="${GATE_PASS:-single}"
 LOGROOT="/tmp/temple-gate-logs/${GATE_SNAP}/${GATE_PASS}"
 mkdir -p "$LOGROOT"
 echo "[GATE] pass=$GATE_PASS snapshot=$GATE_SNAP logs=$LOGROOT"
 fail=0
-SUITES="${TEMPLE_GATE_SUITES:-test_sha256_vectors test_conformance test_self_model_chain test_autonomous test_adversarial test_state_digest test_llm_loop test_varoom_m5 test_vlm_agent test_heldout_verifier test_heldout_leak test_verifier_adversarial test_flapbat test_tictactoe test_say test_replay_log test_auto_loop test_sifta_stigmergy test_verify_chain test_handoff test_live_builder test_self_healing test_awareness_memory test_afteregypt test_gr_sprite test_hippocampus test_hippocampus_vision test_dd_sprite_scrollback test_ear_identity test_llm_decoupling test_audio test_homeostasis test_fault_recovery test_mouse test_msg test_gr3d test_trig test_doldoc_lk test_wait_prompt_race}"
+SUITES="${TEMPLE_GATE_SUITES:-test_sha256_vectors test_conformance test_self_model_chain test_autonomous test_adversarial test_state_digest test_llm_loop test_varoom_m5 test_vlm_agent test_heldout_verifier test_heldout_leak test_verifier_adversarial test_flapbat test_tictactoe test_say test_replay_log test_auto_loop test_sifta_stigmergy test_verify_chain test_handoff test_live_builder test_self_healing test_awareness_memory test_afteregypt test_gr_sprite test_hippocampus test_hippocampus_vision test_dd_sprite_scrollback test_ear_identity test_llm_decoupling test_audio test_homeostasis test_fault_recovery test_mouse test_msg test_gr3d test_trig test_doldoc_lk test_wait_prompt_race test_stigmergy_hardware}"
 for t in $SUITES; do
     log="${LOGROOT}/${t}.log"
     rc=0

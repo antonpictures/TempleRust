@@ -11,6 +11,34 @@ and mutable runtime ledgers are excluded via `.gitignore`.
 - Python 3
 - The TempleOS ISO (not shipped with this repo)
 
+## Stigmergic live hardware (r16)
+
+Host-side retina/cochlea produce tiny quantized integer vectors; pixels and
+audio never enter QEMU. Build the retina once, then enroll and observe:
+
+```bash
+swiftc -O tools/retina_face.swift -o target/debug/retina_face
+cargo build --bin temple_bridge --features bridge
+./target/debug/temple_bridge          # or the Desktop TempleRust.command
+# at the [mutate] prompt:
+enroll face          # 3s webcam look -> 32 x i16 into ring-0 vault
+enroll voice         # 3s phrase     -> 26 x i16 into ring-0 vault
+face now             # live observation; deposits owner/stranger pheromone
+voice now            # live observation; cross-modal spoof check
+stigmergy            # ring-0 receipt: label, distances, field sums, cycles
+vlookup              # inspect persistent vault: samples + SHA-256
+```
+
+The face/voice templates are **persistent**: `tools/biometric_vault.py` keeps the
+last 3 samples per modality in `~/.sifta-logs/biometric_vault.json` (mode `0600`)
+and the bridge replays the mean vectors into the RAM-only ring-0 vault
+automatically right after the COM1 handshake. Re-enroll only to add a new sample
+or recover from a lost vault file. Set `TEMPLE_BIOMETRIC_VAULT` to relocate it.
+
+The launcher runs QEMU with `-m 1G -smp 2`. In a JIT frame the field is readable
+as `host(11, chem, cell, 0)` — chem 0 owner, 1 stranger, 2 voice, 3 spoof.
+`./verify.sh` now runs 40 suites including `test_stigmergy_hardware`.
+
 ## TempleOS ISO
 
 The 18 MB `TempleOS.ISO` is **not** committed. Download it from
@@ -43,7 +71,12 @@ shasum -a 256 target/temple-rust.img
 Expected Milestone 5 release image SHA-256 (JIT-rendered `varoom` + 2 KiB JIT slots + telemetry + games):
 
 ```
-1ae75b7e4457a0bd13bcc3c76701b86c549c3bde0d9b5688f1bf50616ceda9df  target/temple-rust.img
+0b6ed6a735e6d7e2ee9a3b7bbd926ffa63a3be485c8434cd2bfed6fc42f8c75d  target/temple-rust.img  (r16b: absence + throttled decay + spoken absence)
+
+Historical anchors: r16b = 67c0d80877787332adc69c0325c6e34351da912f5842f32254388b905ede701c,
+r16 = e6b63a9b7873bf19415347b5bc6ca19289f1851d582781a4032873415b3c6dc4,
+r15 = 54f489f96006744cbda376fbdf27bb0b2bba9cbc37098652f9ce974b17ad9ab1,
+M5 = 1ae75b7e4457a0bd13bcc3c76701b86c549c3bde0d9b5688f1bf50616ceda9df.
 ```
 
 Historical telemetry + two-game image (`inspect-telemetry-freeze` tag at `60b40c0`):

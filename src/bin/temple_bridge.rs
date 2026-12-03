@@ -17,7 +17,7 @@ use std::net::TcpStream;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::collections::VecDeque;
 use std::thread;
@@ -1158,6 +1158,13 @@ fn replay_memory_skills(stream_lock: &Arc<Mutex<UnixStream>>) {
         else { final_by_slot.push((slot, code)); }
     }
     for (slot, code) in final_by_slot {
+        // Never replay a skill the Exorcist would reject today (e.g. the old
+        // `frame 0x... { return 0; }` drop_circle row written by a drifted cortex).
+        let (ok, reason) = exorcist_validate(&code);
+        if !ok {
+            eprintln!("[REPLAY] skipped invalid slot={} reason={}", slot, reason);
+            continue;
+        }
         if let Ok(mut s) = stream_lock.lock() {
             if writeln!(s, "{}", code).is_ok() {
                 eprintln!("[REPLAY] slot={} bytes={}", slot, code.len());
@@ -1244,6 +1251,206 @@ fn capture_vision_jpeg() -> Option<Vec<u8>> {
     ];
     let out = capture_with_timeout(&args, Duration::from_millis(2500))?;
     if out.is_empty() { None } else { Some(out) }
+}
+
+// ---- Stigmergic live hardware: quantized retina/cochlea -> ring-0 arena ----
+
+static LAST_FACE_VEC: Mutex<Option<Vec<i32>>> = Mutex::new(None);
+/// Mirrors ring-0 `LAST_LABEL`: 0 unknown, 1 owner, 2 stranger.
+static STIG_LABEL: AtomicU8 = AtomicU8::new(0);
+
+fn note_stig_label(out: &str) {
+    if out.contains("label=OWNER") { STIG_LABEL.store(1, Ordering::Relaxed); }
+    else if out.contains("label=STRANGER") { STIG_LABEL.store(2, Ordering::Relaxed); }
+    else if out.contains("label=UNKNOWN") { STIG_LABEL.store(0, Ordering::Relaxed); }
+}
+
+fn stig_json_int(s: &str, key: &str) -> Option<i32> {
+    let needle = format!("\"{}\":", key);
+    let i = s.find(&needle)? + needle.len();
+    let rest = &s[i..];
+    let end = rest.find(|c: char| !c.is_ascii_digit() && c != '-').unwrap_or(rest.len());
+    rest[..end].parse::<i32>().ok()
+}
+
+fn stig_json_vec_key(s: &str, key: &str) -> Option<Vec<i32>> {
+    let needle = format!("\"{}\":[", key);
+    let i = s.find(&needle)? + needle.len();
+    let rest = &s[i..];
+    let end = rest.find(']')?;
+    rest[..end].split(',').filter_map(|p| p.trim().parse::<i32>().ok()).collect::<Vec<_>>().into()
+}
+
+fn stig_json_vec(s: &str) -> Option<Vec<i32>> { stig_json_vec_key(s, "vec") }
+
+fn stig_capture_face() -> Option<(i32, i32, Vec<i32>)> {
+    if !PathBuf::from(FFMPEG_BIN).exists() { return None; }
+    let path = "/tmp/temple-retina.jpg";
+    let args = [
+        "-nostdin", "-y", "-hide_banner", "-loglevel", "error",
+        "-f", "avfoundation", "-framerate", "30", "-video_size", "640x480",
+        "-i", "0:none", "-frames:v", "1", "-vf", "scale=320:240",
+        "-q:v", "5", path,
+    ];
+    if !Command::new(FFMPEG_BIN).args(&args).stdin(Stdio::null())
+        .stdout(Stdio::null()).stderr(Stdio::null()).status().ok()?.success() { return None; }
+    let tool = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/debug/retina_face");
+    if !tool.exists() { return None; }
+    let out = Command::new(&tool).arg(path).stdin(Stdio::null()).output().ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    // Vision reports faces:0 with a zero vector when nobody is in frame.
+    // Return None so the daemon sends `face none` instead of a fake stranger.
+    if stig_json_int(&text, "faces") == Some(0) { return None; }
+    let vec = stig_json_vec(&text)?;
+    if vec.len() < 32 { return None; }
+    let x = stig_json_int(&text, "x").unwrap_or(80);
+    let y = stig_json_int(&text, "y").unwrap_or(60);
+    Some((x, y, vec))
+}
+
+fn stig_capture_voice() -> Option<Vec<i32>> {
+    let wav = "/tmp/temple-stigmergy.wav";
+    if !record_wav(3, wav) { return None; }
+    let tool = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tools/voiceprint_vec.py");
+    if !tool.exists() { return None; }
+    let out = Command::new("python3").arg(&tool).arg(wav).stdin(Stdio::null()).output().ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let vec = stig_json_vec(&text)?;
+    if vec.len() < 26 { return None; }
+    Some(vec)
+}
+
+fn stig_send(stream_lock: &Arc<Mutex<UnixStream>>, line: &str) -> String {
+    let mut out = String::new();
+    if let Ok(mut s) = stream_lock.lock() {
+        let _ = writeln!(s, "{}", line);
+        let _ = s.flush();
+        thread::sleep(Duration::from_millis(250));
+        out = drain_socket(&mut s);
+    }
+    note_stig_label(&out);
+    out
+}
+
+// ---- Persistent multi-sample biometric VLookup ----
+
+fn vault_tool() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tools/biometric_vault.py")
+}
+
+fn vault_run(args: &[&str]) -> Option<String> {
+    let tool = vault_tool();
+    if !tool.exists() { return None; }
+    let out = Command::new("python3").arg(&tool).args(args)
+        .stdin(Stdio::null()).output().ok()?;
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if text.is_empty() { None } else { Some(text) }
+}
+
+fn vault_add(kind: &str, vec: &[i32]) -> Option<String> {
+    let nums = vec.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(",");
+    vault_run(&["add", kind, &nums])
+}
+
+/// Push stored mean templates back into the RAM-only ring-0 vault after boot.
+fn vault_replay(stream_lock: &Arc<Mutex<UnixStream>>) {
+    let Some(show) = vault_show() else { return; };
+    let nf = stig_json_int(&show, "face_samples").unwrap_or(0);
+    let nv = stig_json_int(&show, "voice_samples").unwrap_or(0);
+    if nf > 0 {
+        if let Some(v) = stig_json_vec_key(&show, "face_vec") {
+            let nums = v.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(" ");
+            let out = stig_send(stream_lock, &format!("enroll face {}", nums));
+            if !out.trim().is_empty() { print!("{}", out); }
+        }
+    }
+    if nv > 0 {
+        if let Some(v) = stig_json_vec_key(&show, "voice_vec") {
+            let nums = v.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(" ");
+            let out = stig_send(stream_lock, &format!("enroll voice {}", nums));
+            if !out.trim().is_empty() { print!("{}", out); }
+        }
+    }
+    println!("[VAULT] replayed face={} voice={} sha={}", nf, nv,
+             json_field(&show, "sha256").unwrap_or_default());
+}
+
+fn vault_show() -> Option<String> { vault_run(&["show"]) }
+
+fn stigmergy_console_cmd(goal: &str, stream_lock: &Arc<Mutex<UnixStream>>) {
+    match goal {
+        "stigmergy" => {
+            let out = stig_send(stream_lock, "stigmergy");
+            print!("{}", out);
+        }
+        "enroll face" => {
+            if let Some((_, _, vec)) = stig_capture_face() {
+                if let Some(saved) = vault_add("face", &vec) {
+                    println!("[VAULT] {}", saved);
+                    if let Some(mean) = stig_json_vec(&saved) {
+                        let nums = mean.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(" ");
+                        let out = stig_send(stream_lock, &format!("enroll face {}", nums));
+                        print!("{}", out);
+                    }
+                }
+            } else { println!("[STIGMERGY] face capture failed"); }
+        }
+        "enroll voice" => {
+            if let Some(vec) = stig_capture_voice() {
+                if let Some(saved) = vault_add("voice", &vec) {
+                    println!("[VAULT] {}", saved);
+                    if let Some(mean) = stig_json_vec(&saved) {
+                        let nums = mean.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(" ");
+                        let out = stig_send(stream_lock, &format!("enroll voice {}", nums));
+                        print!("{}", out);
+                    }
+                }
+            } else { println!("[STIGMERGY] voice capture failed"); }
+        }
+        "vlookup" => {
+            if let Some(show) = vault_show() {
+                println!("[VAULT] {}", show);
+            } else { println!("[VAULT] no vault file yet"); }
+        }
+        _ => {
+            if let Some((x, y, vec)) = stig_capture_face() {
+                let prev = LAST_FACE_VEC.lock().unwrap().clone();
+                let jitter = prev.map(|p| p.iter().zip(vec.iter()).map(|(a, b)| (a - b).abs()).sum::<i32>() / 32)
+                    .unwrap_or(8);
+                *LAST_FACE_VEC.lock().unwrap() = Some(vec.clone());
+                let nums = vec.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(" ");
+                let out = stig_send(stream_lock, &format!("face {} {} {} {}", x, y, jitter, nums));
+                print!("{}", out);
+            } else {
+                let out = stig_send(stream_lock, "face none");
+                print!("{}", out);
+            }
+        }
+    }
+}
+
+fn stigmergy_daemon(stream_lock: Arc<Mutex<UnixStream>>) {
+    loop {
+        thread::sleep(Duration::from_millis(3000));
+        if CORTEX_BUSY.load(Ordering::Relaxed) { continue; }
+        if let Some((x, y, vec)) = stig_capture_face() {
+            let prev = LAST_FACE_VEC.lock().unwrap().clone();
+            let jitter = prev.map(|p| p.iter().zip(vec.iter()).map(|(a, b)| (a - b).abs()).sum::<i32>() / 32)
+                .unwrap_or(8);
+            *LAST_FACE_VEC.lock().unwrap() = Some(vec.clone());
+            let nums = vec.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(" ");
+            let out = stig_send(&stream_lock, &format!("face {} {} {} {}", x, y, jitter, nums));
+            if !out.trim().is_empty() { print!("{}", out); }
+        } else {
+            let out = stig_send(&stream_lock, "face none");
+            if !out.trim().is_empty() { print!("{}", out); }
+        }
+        if let Some(vec) = stig_capture_voice() {
+            let nums = vec.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(" ");
+            let out = stig_send(&stream_lock, &format!("voice {}", nums));
+            if !out.trim().is_empty() { print!("{}", out); }
+        }
+    }
 }
 
 fn http_post_json(path: &str, payload: &str, timeout_secs: u64) -> Option<String> {
@@ -1574,6 +1781,7 @@ fn novelty_cortex_wakeup(
     let prompt = format!(
         "Autonomous novelty event: {}. Senses SEE={} MOTION={} LIGHT={} HUE={} HEAR={} ENERGY={} HEALTH={}. \
          React with ONE short first-person Ring-0 command. Prefer: say <UPPERCASE SHORT REACTION>. \
+         If the event is NO_FACE_OWNER_LEFT, reply EXACTLY: say I DON'T SEE YOU GEORGE \
          If a visual/hud change helps, you may use patch frame ...;0. No markdown.",
         reason, scratch[1], scratch[2], scratch[3], scratch[4], scratch[5], scratch[6], scratch[7]
     );
@@ -2095,6 +2303,10 @@ fn main() {
 
     let stream_lock = Arc::new(Mutex::new(stream));
 
+    // Persistent VLookup: re-inject stored biometric means into the RAM-only
+    // ring-0 vault so a fresh QEMU boot already knows George.
+    vault_replay(&stream_lock);
+
     // Boot glance & immediate canvas push (zero latency)
     let boot_count = record_boot_count();
     let boot_fallback = if boot_count == 1 {
@@ -2175,11 +2387,16 @@ fn main() {
             }
 
             // Novelty-triggered cortex wakeup (>=15s cooldown).
-            let see_now = cur[1];
+            // Presence comes from the ring-0 stigmergy identity label, not the
+            // old motion-only SEE byte — so leaving the frame says "I don't see you".
+            let see_now = STIG_LABEL.load(Ordering::Relaxed) as i64;
             let hear_now = cur[5];
             let mut novelty: Option<String> = None;
             if rebooted { novelty = Some("REBOOT_SCAR".to_string()); }
-            else if prev_see != -1 && see_now != prev_see { novelty = Some(format!("SEE_CHANGE {}->{}", prev_see, see_now)); }
+            else if prev_see != -1 && see_now != prev_see {
+                novelty = if see_now == 0 { Some("NO_FACE_OWNER_LEFT".to_string()) }
+                          else { Some(format!("SEE_CHANGE {}->{}", prev_see, see_now)) };
+            }
             else if prev_hear != -1 && hear_now >= 45 && prev_hear < 45 { novelty = Some(format!("HEAR_SPIKE {}", hear_now)); }
             prev_see = see_now;
             prev_hear = hear_now;
@@ -2217,6 +2434,14 @@ fn main() {
             thread::sleep(Duration::from_millis(1500));
         }
     });
+    }
+
+    // Stigmergic live hardware: quantized retina/cochlea -> ring-0 pheromone field.
+    // Pixels and audio stay on the host; only 32+26 integers cross COM1.
+    if !test_mode {
+        let stig_stream = Arc::clone(&stream_lock);
+        println!("[STIGMERGY] live hardware daemon STARTED (3s face + voice vectors)");
+        thread::spawn(move || stigmergy_daemon(stig_stream));
     }
 
     // Background hippocampus worker (stigmergic memory consolidation).
@@ -2352,6 +2577,13 @@ fn main() {
             continue;
         }
 
+        // --- Ring-0 stigmergic live hardware commands ---
+        if matches!(goal_lower.as_str(), "stigmergy" | "enroll face" | "vlookup"
+                    | "face now" | "voice now") {
+            stigmergy_console_cmd(&goal_lower, &stream_lock);
+            continue;
+        }
+
         // --- Ear Layer 2: voiceprint enrollment / identification (host-side) ---
         if goal_lower == "enroll voice" || goal_lower == "enroll my voice" {
             let wav = if voice_stub() {
@@ -2373,6 +2605,25 @@ fn main() {
                     let dim = json_int_field(&out, "dim").unwrap_or(0);
                     let mode = json_field(&out, "mode").unwrap_or_default();
                     println!("[VOICE] enrolled dim={} path={} mode={}", dim, profile_s, mode);
+                    // One recording trains both the host voiceprint (Layer 2)
+                    // and the ring-0 stigmergy vault (26 x i16 template).
+                    let vec_tool = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tools/voiceprint_vec.py");
+                    if let Ok(vout) = Command::new("python3").arg(&vec_tool).arg(&wav)
+                        .stdin(Stdio::null()).output() {
+                        let text = String::from_utf8_lossy(&vout.stdout);
+                        if let Some(vec) = stig_json_vec(&text) {
+                            if vec.len() >= 26 {
+                                if let Some(saved) = vault_add("voice", &vec) {
+                                    println!("[VAULT] {}", saved);
+                                    if let Some(mean) = stig_json_vec(&saved) {
+                                        let nums = mean.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(" ");
+                                        let out = stig_send(&stream_lock, &format!("enroll voice {}", nums));
+                                        print!("{}", out);
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
                 None => println!("[VOICE] enroll_err tool_failed"),
             }

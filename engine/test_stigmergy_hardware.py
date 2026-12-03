@@ -1,0 +1,183 @@
+#!/usr/bin/env python3
+"""Gate: Ring-0 stigmergic biometric pheromone arena.
+
+Part A is pure integer math (no QEMU): L1 distance, deposit, evaporation and
+4-neighbor diffusion mirror src/stigmergy.rs exactly.
+Part B boots the released image and drives the live ring-0 commands:
+  enroll face <32 ints>
+  face <x> <y> <jitter> <32 ints>
+  voice <26 ints>
+  stigmergy
+Expected receipts: [STIGMERGY] face label=OWNER ... / voice verdict=OWNER ...
+Cross-modal contradiction (stranger face + owner voice) must deposit a spoof scar.
+"""
+import json
+import os
+import select
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+sys.path.insert(0, ROOT)
+
+from engine import autonomous as au  # noqa: E402
+
+GRID_W, GRID_H, CHEM = 16, 12, 4
+CELLS = GRID_W * GRID_H
+DEPOSIT = 1600
+FACE_THRESHOLD, VOICE_THRESHOLD = 2200, 1400
+IMG = os.path.join(ROOT, "target", "temple-rust.img")
+
+
+def l1(a, b):
+    return sum(min(512, abs(int(x) - int(y))) for x, y in zip(a, b))
+
+
+def clamp(v):
+    return max(0, min(10000, v))
+
+
+def evaporate_diffuse(field):
+    nxt = [[0] * CHEM for _ in range(CELLS)]
+    for y in range(GRID_H):
+        for x in range(GRID_W):
+            i = y * GRID_W + x
+            for c in range(CHEM):
+                p = field[i][c]
+                up = field[i - GRID_W][c] if y > 0 else p
+                dn = field[i + GRID_W][c] if y + 1 < GRID_H else p
+                lf = field[i - 1][c] if x > 0 else p
+                rt = field[i + 1][c] if x + 1 < GRID_W else p
+                diff = (up + dn + lf + rt - 4 * p) >> 5
+                nxt[i][c] = clamp(((p * 251) >> 8) + diff)
+    return nxt
+
+
+def send_raw(sock, line, wait=0.35):
+    sock.sendall((line + "\n").encode())
+    time.sleep(wait)
+    out = b""
+    deadline = time.time() + 1.0
+    while time.time() < deadline:
+        r, _, _ = select.select([sock], [], [], 0.05)
+        if not r:
+            continue
+        try:
+            chunk = sock.recv(65536)
+        except OSError:
+            break
+        if not chunk:
+            break
+        out += chunk
+    return out.decode(errors="replace")
+
+
+def main():
+    results = []
+
+    # --- Part A: pure mirror math ---
+    a = [100] * 32
+    b = [100] * 32
+    b[0] = 150
+    results.append(("l1_owner_distance", l1(a, b) == 50))
+    c = [400] * 32
+    results.append(("l1_stranger_distance", l1(a, c) > FACE_THRESHOLD))
+
+    f = [[0] * CHEM for _ in range(CELLS)]
+    f[0][0] = DEPOSIT
+    for _ in range(10):
+        f = evaporate_diffuse(f)
+    results.append(("pheromone_evaporates", 0 < f[0][0] < DEPOSIT))
+    results.append(("pheromone_diffuses", f[1][0] > 0))
+    results.append(("pheromone_bounded", all(0 <= v <= 10000 for row in f for v in row)))
+
+    # --- Part A2: persistent VLookup vault (multi-sample mean) ---
+    with tempfile.TemporaryDirectory() as vtmp:
+        vpath = os.path.join(vtmp, "vault.json")
+        venv = dict(os.environ, TEMPLE_BIOMETRIC_VAULT=vpath)
+        vt = os.path.join(ROOT, "tools", "biometric_vault.py")
+
+        def vault(*args):
+            out = subprocess.run([sys.executable, vt, *args], capture_output=True,
+                                 text=True, env=venv, check=True).stdout
+            return json.loads(out.strip().splitlines()[-1])
+
+        r1 = vault("add", "face", ",".join(["100"] * 32))
+        r2 = vault("add", "face", ",".join(["120"] * 32))
+        results.append(("vault_two_face_samples", r2["samples"] == 2))
+        results.append(("vault_mean_vector", r2["vec"][0] == 110))
+        vault("add", "voice", ",".join(["40"] * 26))
+        shown = vault("show")
+        results.append(("vault_show_counts", shown["face_samples"] == 2
+                        and shown["voice_samples"] == 1))
+        results.append(("vault_mode_0600", os.stat(vpath).st_mode & 0o777 == 0o600))
+        results.append(("vault_sha256_stable", shown["sha256"] == vault("show")["sha256"]))
+
+    # --- Part B: live ring-0 commands ---
+    with tempfile.TemporaryDirectory() as tmp:
+        ser = os.path.join(tmp, "ser.sock")
+        mon = os.path.join(tmp, "mon.sock")
+        qemu = subprocess.Popen([
+            "qemu-system-x86_64", "-drive", f"format=raw,file={IMG},snapshot=on",
+            "-m", "256M", "-display", "none", "-no-reboot",
+            "-serial", f"unix:{ser},server,nowait",
+            "-monitor", f"unix:{mon},server,nowait",
+        ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            for p in (ser, mon):
+                for _ in range(120):
+                    if os.path.exists(p):
+                        break
+                    time.sleep(0.1)
+            time.sleep(3.0)
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            sock.settimeout(8.0)
+            sock.connect(ser)
+            send_raw(sock, "reset", 0.5)
+
+            face = " ".join(["100"] * 32)
+            voice = " ".join(["40"] * 26)
+            send_raw(sock, "enroll face " + face, 0.4)
+            send_raw(sock, "enroll voice " + voice, 0.4)
+
+            out = send_raw(sock, "face 80 60 3 " + face, 0.6)
+            results.append(("ring0_face_owner", "label=OWNER" in out))
+            results.append(("ring0_face_distance_receipt", "dist=" in out))
+
+            out = send_raw(sock, "voice " + voice, 0.6)
+            results.append(("ring0_voice_owner", "verdict=OWNER" in out))
+
+            # No face in frame must clear the label (LINGERING -> ABSENT).
+            out = send_raw(sock, "face none", 0.5)
+            results.append(("ring0_face_none_clears_label", "label=UNKNOWN" in out))
+
+            # Stranger face + owner voice => spoof scar.
+            stranger = " ".join(["400"] * 32)
+            out = send_raw(sock, "face 80 60 8 " + stranger, 0.6)
+            results.append(("ring0_face_stranger", "label=STRANGER" in out))
+            send_raw(sock, "voice " + voice, 0.6)
+            out = send_raw(sock, "stigmergy", 0.6)
+            results.append(("ring0_spoof_scar", "spoof=" in out and "label=STRANGER" in out))
+            results.append(("ring0_field_receipt", "owner=" in out and "stranger=" in out))
+            sock.close()
+        finally:
+            qemu.terminate()
+            try:
+                qemu.wait(timeout=10)
+            except Exception:
+                qemu.kill()
+
+    results.append(("image_anchor_current", au.sha256_file(IMG) == au.RELEASE_IMAGE_SHA256))
+    for name, passed in results:
+        print(("PASS" if passed else "FAIL") + "  " + name)
+    ok = all(p for _, p in results)
+    print("STIGMERGY_HARDWARE:", "ALL_PASS" if ok else "FAILURES_PRESENT")
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

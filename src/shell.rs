@@ -107,6 +107,7 @@ fn tick_frame() {
     crate::idt::kick_watchdog();
     static mut FIRST: bool = false;
     if unsafe { TICK } % 2000 != 0 { return; }
+    crate::stigmergy::tick();
     crate::homeostasis::tick();
     if let Some(f) = crate::hooks::frame() {
         // Flight recorder: mark that a JIT frame is executing.
@@ -1387,6 +1388,11 @@ fn exec(line: &str) {
         }
         cmd if cmd.starts_with("jit ") => { crate::jit::run(&cmd[4..]); }
         "jit" => { console::puts("usage: jit 1+2*3\n"); }
+        cmd if cmd == "stigmergy"
+            || cmd.starts_with("enroll face") || cmd.starts_with("enroll voice")
+            || cmd.starts_with("face ") || cmd.starts_with("voice ") => {
+            crate::stigmergy::cmd(cmd);
+        }
         "clear" => console::clear(),
         "about" => {
             console::puts("Temple Rust: no_std x86_64 ring-0 toy.\n");

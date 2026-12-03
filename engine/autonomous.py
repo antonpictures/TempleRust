@@ -33,7 +33,7 @@ M4_SOURCE_SNAPSHOT_SHA256 = "cd2b24cc10bb421d442578677b4e8ed90123a27ff19ae8cc3af
 M4_INSPECT_IMAGE_SHA256 = "99cb10c1f2bd9e75f1b43e5accde9cf41d60d65ac5f9f657d23dd79499b9c05f"
 
 # Current release image anchor: DolDoc LK + ScanMsg/GetMsg + Trig Q24 + GR3D + Msg + mouse + fault recovery + homeostasis + audio + decoupling.
-RELEASE_IMAGE_SHA256 = "54f489f96006744cbda376fbdf27bb0b2bba9cbc37098652f9ce974b17ad9ab1"
+RELEASE_IMAGE_SHA256 = "0b6ed6a735e6d7e2ee9a3b7bbd926ffa63a3be485c8434cd2bfed6fc42f8c75d"
 DEFAULT_INPUTS = [0, 1, 2, 3]
 
 
