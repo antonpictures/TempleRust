@@ -1,0 +1,3 @@
+{"command": "save circle y=-80;while(y<81){x=-80;while(x<81){d=(x*x+y*y)/600;host(0,640+x,360+y,(d==10)*14);x=x+2;}y=y+2;}0", "hash": "f5c025ea46e55f0e", "post": "4bd1f1ee1f975835", "pre": "9a3f2f6b3e1a90a1", "prev": "9a3f2f6b3e1a90a1", "seq": 1}
+{"command": "save pulse host(4,0,0,0);host(0,40,40,14);0", "hash": "ea56d50a5d7478f5", "post": "d3f4503dd6369b74", "pre": "4bd1f1ee1f975835", "prev": "f5c025ea46e55f0e", "seq": 2}
+{"command": "exec pulse", "hash": "14ac104346874bf9", "post": "c30c312e54788882", "pre": "d3f4503dd6369b74", "prev": "ea56d50a5d7478f5", "seq": 3}

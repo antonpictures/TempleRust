@@ -1,0 +1,51 @@
+[package]
+name = "temple-rust"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+bootloader_api = "=0.11.17"
+bootloader = { version = "=0.11.17", optional = true }
+x86_64 = "0.16.0-rc.0"
+eframe = { version = "0.29", optional = true } # Use "0.37.0" for latest
+
+[features]
+host-tools = ["dep:bootloader"]
+bridge = []
+hud = ["dep:eframe"]
+
+[[bin]]
+name = "temple-rust"
+path = "src/main.rs"
+
+[[bin]]
+name = "make_image"
+path = "src/bin/make_image.rs"
+required-features = ["host-tools"]
+
+[[bin]]
+name = "temple_bridge"
+path = "src/bin/temple_bridge.rs"
+required-features = ["bridge"]
+
+[[bin]]
+name = "test_reflex"
+path = "src/bin/test_reflex.rs"
+required-features = ["bridge"]
+
+[[bin]]
+name = "cortex_hud"
+path = "src/bin/cortex_hud.rs"
+required-features = ["hud"]
+
+[[bin]]
+name = "unredsea"
+path = "tools/unredsea.rs"
+
+[profile.dev]
+panic = "abort"
+opt-level = 2
+overflow-checks = false
+
+[profile.release]
+panic = "abort"

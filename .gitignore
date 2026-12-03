@@ -1,0 +1,10 @@
+/target/*
+/.dmg-stage/
+/data/*.jsonl
+/paper-artifacts/
+__pycache__/
+*.pyc
+.DS_Store
+/extracted_templeos/
+/attic/
+/iso/

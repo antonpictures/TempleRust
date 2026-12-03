@@ -1,0 +1,13 @@
+# TEMPLE RUST — hardware guardrails
+# Ban all SIMD / floating point in the kernel. x86_64-unknown-none gives us
+# no SSE by default, but a stray `f64` in Phase 4 must be a compile error,
+# not a #NM (Device Not Available) fault in ring 0.
+[target.x86_64-unknown-none]
+rustflags = [
+  "-C", "target-feature=-sse,-sse2,-ssse3,-sse4.1,-sse4.2,-avx,-avx2",
+]
+
+[alias]
+kernel = "build --target x86_64-unknown-none"
+image = "run --quiet --bin make_image --features host-tools"
+run-temple = "run --quiet --bin make_image --features host-tools"

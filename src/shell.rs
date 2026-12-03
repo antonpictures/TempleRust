@@ -1,0 +1,1456 @@
+//! Ring-0 shell: framebuffer console + PS/2 keyboard, COM1 mirror.
+
+use crate::{console, keyboard, serial, slogln};
+use crate::fs::redsea::BlockDevice;
+
+const MAX: usize = 512;
+const PROTO_MAX: usize = 512;
+
+const CUBE_PRESET: &str = "host(4,0,0,0);t=host(7,0,0,0)/16;x=320;y=360;s=90;a=host(5,t,0,0);b=host(6,t,0,0);x0=x-s;y0=y-s;x1=x+s;y1=y-s;x2=x+s;y2=y+s;x3=x-s;y3=y+s;host(3,x0,y0,x1,14);host(3,x1,y0,x2,14);host(3,x2,y0,x3,14);host(3,x3,y0,x0,14);0";
+static mut TICK: u64 = 0;
+pub fn tick_count() -> u64 { unsafe { TICK } }
+
+pub fn run() -> ! {
+    let mut buf = [0u8; MAX];
+    let mut overflow = false;
+    loop {
+        prompt();
+        let len = read_line(&mut buf, &mut overflow);
+        let line = core::str::from_utf8(&buf[..len]).unwrap_or("");
+        exec(line.trim());
+    }
+}
+
+fn prompt() {
+    console::set_color(console::YELLOW, console::BLACK);
+    console::puts("holy> ");
+    console::set_color(console::LIGHT_GREEN, console::BLACK);
+    serial::puts("holy> ");
+}
+
+fn read_line(buf: &mut [u8; MAX], overflow: &mut bool) -> usize {
+    let mut len = 0usize;
+    let mut mute = false;
+    let mut proto = false;
+    let mut proto_overflow = false;
+    let mut proto_len = 0usize;
+    let mut proto_buf = [0u8; PROTO_MAX];
+    loop {
+        tick_frame();
+        if let Some(ch) = crate::keyboard::poll_char() {
+            if proto {
+                match ch {
+                    b'\n' => {
+                        proto = false;
+                        if proto_overflow {
+                            crate::proto::handle_overflow(&proto_buf[..proto_len]);
+                        } else {
+                            let pline = core::str::from_utf8(&proto_buf[..proto_len]).unwrap_or("");
+                            let _ = crate::proto::handle(pline);
+                        }
+                        proto_overflow = false;
+                        proto_len = 0;
+                        continue;
+                    }
+                    0x08 => { if proto_len > 0 && !proto_overflow { proto_len -= 1; } }
+                    0x20..=0x7e if !proto_overflow && proto_len < PROTO_MAX => { proto_buf[proto_len] = ch; proto_len += 1; }
+                    0x20..=0x7e => { proto_overflow = true; }
+                    _ => {}
+                }
+                continue;
+            }
+            if len == 0 && ch == b'@' { proto = true; proto_overflow = false; proto_buf[0] = ch; proto_len = 1; continue; }
+            if len == 0 { console::scroll_to_live(); }
+            // Scrollback keys (PgUp/PgDn mapped to 0x0B/0x0C by keyboard.rs).
+            if ch == 0x0B { console::scrollback(10); continue; }
+            if ch == 0x0C { console::scrollback(-10); continue; }
+            // Mute input echo for machine-injected ','-prefixed lines (e.g. ,scratch).
+            if len == 0 && ch == b',' { mute = true; }
+            if *overflow { continue; }
+            match ch {
+                b'\n' => {
+                    if !mute {
+                        console::put_char(b'\n');
+                        serial::puts("\r\n");
+                    }
+                    return len;
+                }
+                0x08 => {
+                    if len > 0 {
+                        len -= 1;
+                        if !mute {
+                            console::backspace();
+                            serial::puts("\x08 \x08");
+                        }
+                    }
+                }
+                0x20..=0x7e if len + 1 < MAX => {
+                    buf[len] = ch;
+                    len += 1;
+                    if !mute {
+                        console::put_char(ch);
+                        let s = [ch];
+                        if let Ok(t) = core::str::from_utf8(&s) { serial::puts(t); }
+                    }
+                }
+                0x20..=0x7e => { *overflow = true; }
+                _ => {}
+            }
+        } else {
+            unsafe { core::arch::asm!("pause", options(nostack)); }
+        }
+    }
+}
+
+fn tick_frame() {
+    unsafe { TICK = TICK.wrapping_add(1); }
+    crate::idt::kick_watchdog();
+    static mut FIRST: bool = false;
+    if unsafe { TICK } % 2000 != 0 { return; }
+    crate::homeostasis::tick();
+    if let Some(f) = crate::hooks::frame() {
+        // Flight recorder: mark that a JIT frame is executing.
+        if let Some((_, _, nlen)) = crate::slots::active_jit_slot() {
+            if nlen > 0 {
+                let mut h = [0u8; 8];
+                h.copy_from_slice(&[0u8; 8]);
+                crate::recovery::mark_executing(0, &h);
+            }
+        }
+        let ht = crate::jit::host_table();
+        let _ = f(ht, unsafe { TICK });
+        crate::recovery::mark_clean();
+        unsafe {
+            if !FIRST { FIRST = true; serial::puts("[HOOK] frame_tick=1\r\n"); }
+        }
+    } else {
+        unsafe { FIRST = false; }
+    }
+}
+
+struct TreeStats { entries: u64, dirs: u64, lines: u32, truncated: bool }
+
+const TREE_PAGE_LINES: u32 = 24;
+
+/// Pause the tree output so nothing scrolls off the right canvas.
+/// space/enter continues, q stops the walk.
+fn tree_page_wait(st: &mut TreeStats) {
+    console::puts("-- more -- space: next   q: stop\n");
+    serial::puts("[TREE] more lines="); serial::put_hex(st.lines as u64); serial::puts("\r\n");
+    loop {
+        if let Some(ch) = keyboard::poll_char() {
+            match ch {
+                b' ' | b'\n' | b'\r' => { serial::puts("[TREE] continue\r\n"); return; }
+                b'q' | b'Q' => { serial::puts("[TREE] stop\r\n"); st.truncated = true; return; }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn tree_walk<D: crate::fs::redsea::BlockDevice>(
+    fs: &mut crate::fs::redsea::RedSeaFs<D>,
+    dir_clus: u64,
+    depth: usize,
+    max_depth: usize,
+    max_lines: u32,
+    st: &mut TreeStats,
+) -> Result<(), &'static str> {
+    let ts = fs.table_size(dir_clus)?;
+    let slots = ts / crate::fs::redsea::CDIR_SIZE as u64;
+    let mut i: u64 = 0;
+    let mut e = crate::fs::redsea::DirEntry {
+        attr: 0,
+        name: [0; crate::fs::redsea::CDIR_FILENAME_LEN],
+        clus: 0,
+        size: 0,
+    };
+    while i < slots {
+        match fs.entry_at(dir_clus, i, &mut e) {
+            Ok(false) => break,
+            Ok(true) => {}
+            Err(err) => return Err(err),
+        }
+        i += 1;
+        let name = e.name_str();
+        if name.is_empty() || name == "." || name == ".." { continue; }
+        if e.attr & crate::fs::redsea::RS_ATTR_DELETED != 0 { continue; }
+        if e.clus == dir_clus { continue; }
+        if st.lines >= max_lines { st.truncated = true; return Ok(()); }
+        let mut d = 0usize;
+        while d < depth { console::puts("  "); d += 1; }
+        if e.is_dir() { console::puts("+ "); } else { console::puts("  "); }
+        console::puts(name);
+        if e.is_dir() { console::puts("/"); }
+        console::puts("\n");
+        st.lines += 1;
+        st.entries += 1;
+        if st.lines % TREE_PAGE_LINES == 0 {
+            tree_page_wait(st);
+            if st.truncated { return Ok(()); }
+        }
+        serial::puts("[TREE] entry depth="); serial::put_hex(depth as u64);
+        serial::puts(" dir="); serial::put_hex(if e.is_dir() {1} else {0});
+        serial::puts(" clus="); serial::put_hex(e.clus);
+        serial::puts(" size="); serial::put_hex(e.size);
+        serial::puts(" name="); serial::puts(name); serial::puts("\r\n");
+        if e.is_dir() {
+            st.dirs += 1;
+            if depth + 1 < max_depth {
+                tree_walk(fs, e.clus, depth + 1, max_depth, max_lines, st)?;
+            } else {
+                st.truncated = true;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn itoa_small(v: i64) -> &'static str {
+    // Fixed table avoids heap; covers the -100..1000 range used by telemetry.
+    const POS: [&str; 101] = ["0","1","2","3","4","5","6","7","8","9","10","11","12","13","14","15","16","17","18","19","20","21","22","23","24","25","26","27","28","29","30","31","32","33","34","35","36","37","38","39","40","41","42","43","44","45","46","47","48","49","50","51","52","53","54","55","56","57","58","59","60","61","62","63","64","65","66","67","68","69","70","71","72","73","74","75","76","77","78","79","80","81","82","83","84","85","86","87","88","89","90","91","92","93","94","95","96","97","98","99","100"];
+    const NEG: [&str; 101] = ["-0","-1","-2","-3","-4","-5","-6","-7","-8","-9","-10","-11","-12","-13","-14","-15","-16","-17","-18","-19","-20","-21","-22","-23","-24","-25","-26","-27","-28","-29","-30","-31","-32","-33","-34","-35","-36","-37","-38","-39","-40","-41","-42","-43","-44","-45","-46","-47","-48","-49","-50","-51","-52","-53","-54","-55","-56","-57","-58","-59","-60","-61","-62","-63","-64","-65","-66","-67","-68","-69","-70","-71","-72","-73","-74","-75","-76","-77","-78","-79","-80","-81","-82","-83","-84","-85","-86","-87","-88","-89","-90","-91","-92","-93","-94","-95","-96","-97","-98","-99","-100"];
+    if v >= 0 && v <= 100 { POS[v as usize] }
+    else if v < 0 && v >= -100 { NEG[(-v) as usize] }
+    else { "?" }
+}
+
+fn puts_usize(mut n: usize) {
+    if n == 0 { console::put_char(b'0'); return; }
+    let mut buf = [0u8; 20];
+    let mut i = 20usize;
+    while n > 0 && i > 0 { i -= 1; buf[i] = b'0' + (n % 10) as u8; n /= 10; }
+    for &b in &buf[i..] { console::put_char(b); }
+}
+
+static mut SPRITE_FILE_BUF: [u8; 32768] = [0; 32768];
+
+/// Read a RedSea file (plain or streaming .Z) into `buf`; no heap, explicit errors.
+fn read_iso_file(path: &str, buf: &mut [u8]) -> Result<usize, &'static str> {
+    let mut ata = crate::drivers::ata::Ata::new();
+    let mut fs = crate::fs::redsea::RedSeaFs::open(&mut ata, 88)?;
+    let mut dir_clus = fs.root_clus;
+    let mut e = crate::fs::redsea::DirEntry {
+        attr: 0, name: [0; crate::fs::redsea::CDIR_FILENAME_LEN], clus: 0, size: 0,
+    };
+    let trimmed = path.strip_prefix('/').unwrap_or(path);
+    let mut parts = trimmed.split('/').filter(|s| !s.is_empty()).peekable();
+    while let Some(part) = parts.next() {
+        let last = parts.peek().is_none();
+        match fs.find(dir_clus, part, &mut e) {
+            Ok(true) => {
+                if !last {
+                    if !e.is_dir() { return Err("path component not directory"); }
+                    if e.attr & crate::fs::redsea::RS_ATTR_DELETED != 0 { return Err("path component deleted"); }
+                    dir_clus = e.clus;
+                }
+            }
+            Ok(false) => return Err("not_found"),
+            Err(err) => return Err(err),
+        }
+    }
+    if e.is_dir() { return Err("is_directory"); }
+    if e.attr & crate::fs::redsea::RS_ATTR_DELETED != 0 { return Err("deleted"); }
+    if e.attr & crate::fs::redsea::RS_ATTR_CONTIGUOUS == 0 { return Err("not_contiguous"); }
+    if e.size == 0 { return Err("empty_file"); }
+    let is_z = e.attr & crate::fs::redsea::RS_ATTR_COMPRESSED != 0 || path.ends_with(".Z");
+    if !is_z {
+        if e.size as usize > buf.len() { return Err("file too large"); }
+        let mut pos = 0usize;
+        let mut sec = e.clus;
+        while pos < e.size as usize {
+            let mut tmp = [0u8; 512];
+            fs.read_sector(sec, &mut tmp)?;
+            let n = core::cmp::min(512, e.size as usize - pos);
+            buf[pos..pos + n].copy_from_slice(&tmp[..n]);
+            pos += n;
+            sec += 1;
+        }
+        return Ok(pos);
+    }
+    let mut hdr = [0u8; 17];
+    {
+        let mut cache = [0u8; 512];
+        let mut cache_sec = u64::MAX;
+        let mut hi = 0usize;
+        while hi < 17 {
+            let sec = e.clus + (hi as u64 / 512);
+            let off = hi % 512;
+            if sec != cache_sec { fs.read_sector(sec, &mut cache)?; cache_sec = sec; }
+            hdr[hi] = cache[off];
+            hi += 1;
+        }
+    }
+    let expanded = u64::from_le_bytes([hdr[8],hdr[9],hdr[10],hdr[11],hdr[12],hdr[13],hdr[14],hdr[15]]);
+    if expanded > buf.len() as u64 { return Err("expanded too large"); }
+    let mut out_len = 0usize;
+    {
+        let mut cache = [0u8; 512];
+        let mut cache_sec = u64::MAX;
+        let mut get = |idx: usize| -> Result<u8, &'static str> {
+            if idx as u64 >= e.size { return Err("compressed read past end"); }
+            let sec = e.clus + (idx as u64 / 512);
+            let off = idx % 512;
+            if sec != cache_sec { fs.read_sector(sec, &mut cache)?; cache_sec = sec; }
+            Ok(cache[off])
+        };
+        let mut emit = |b: u8| -> Result<(), &'static str> {
+            if out_len >= buf.len() { return Err("dst overflow"); }
+            buf[out_len] = b;
+            out_len += 1;
+            Ok(())
+        };
+        crate::fs::arc_lzw::decompress_arc_z_stream(e.size as usize, &mut get, &mut emit)?;
+    }
+    Ok(out_len)
+}
+
+
+#[inline(never)]
+fn do_getmsg_cmd(cmd: &str) {
+    // GetMsg(mask, timeout_ms): blocking poll. Args: <mask> <timeout_ms>
+    // Clears queue first for deterministic shell use (command-line keys are noise).
+    let mut it = cmd.split_whitespace();
+    let _ = it.next();
+    let mask: u32 = it.next().and_then(|s| {
+        if let Some(h) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) { u32::from_str_radix(h,16).ok() } else { s.parse().ok() }
+    }).unwrap_or(0);
+    let ms: u64 = it.next().and_then(|s| s.parse().ok()).unwrap_or(1000);
+    crate::msg::clear();
+    let mut got = None;
+    let mut spins: u64 = 0;
+    let limit = ms.saturating_mul(4000);
+    while spins < limit {
+        crate::mouse::poll();
+        if let Some(m) = crate::msg::pop_match(mask) { got = Some(m); break; }
+        unsafe { core::arch::asm!("pause", options(nomem, nostack, preserves_flags)); }
+        spins += 1;
+    }
+    match got {
+        Some(m) => { crate::msg::emit(m); serial::puts("[MSG] getmsg=1 mask="); serial::put_hex(mask as u64); serial::puts("\r\n"); }
+        None => { serial::puts("[MSG] getmsg=0 mask="); serial::put_hex(mask as u64); serial::puts(" timeout_ms="); serial::put_hex(ms); serial::puts("\r\n"); }
+    }
+}
+fn exec(line: &str) {
+    // Quiet sensory scratch update (no JIT hex/ret spam on background ticks).
+    if let Some(rest) = line.strip_prefix(",scratch ") {
+        let mut parts = rest.split_whitespace();
+        while let (Some(is), Some(vs)) = (parts.next(), parts.next()) {
+            if let (Ok(i), Ok(v)) = (is.parse::<i64>(), vs.parse::<i64>()) {
+                if i >= 0 && i < 8 { crate::jit::scratch_set_quiet(i as usize, v); }
+            }
+        }
+        return;
+    }
+    if line == "scrolltest" || line.starts_with("scrolltest ") {
+        let n: usize = line.split_whitespace().nth(1).and_then(|s| s.parse().ok()).unwrap_or(60);
+        let n = n.min(200);
+        let mut i = 0usize;
+        while i < n {
+            console::puts("LINE ");
+            puts_usize(i);
+            console::puts("\n");
+            i += 1;
+        }
+        let (off, stored) = console::scrollback_info();
+        serial::puts("[SCROLL] cmd=test built="); serial::put_hex(n as u64);
+        serial::puts(" stored="); serial::put_hex(stored as u64);
+        serial::puts(" offset="); serial::put_hex(off as u64); serial::puts("\r\n");
+        return;
+    }
+    if line == "scroll up" || line.starts_with("scroll up ") {
+        let n: i32 = line.split_whitespace().nth(2).and_then(|s| s.parse().ok()).unwrap_or(10);
+        console::scrollback(n);
+        let (off, stored) = console::scrollback_info();
+        serial::puts("[SCROLL] cmd=up offset="); serial::put_hex(off as u64);
+        serial::puts(" stored="); serial::put_hex(stored as u64); serial::puts("\r\n");
+        return;
+    }
+    if line == "scroll down" || line.starts_with("scroll down ") {
+        let n: i32 = line.split_whitespace().nth(2).and_then(|s| s.parse().ok()).unwrap_or(10);
+        console::scrollback(-n);
+        let (off, stored) = console::scrollback_info();
+        serial::puts("[SCROLL] cmd=down offset="); serial::put_hex(off as u64);
+        serial::puts(" stored="); serial::put_hex(stored as u64); serial::puts("\r\n");
+        return;
+    }
+    if line == "scroll top" {
+        console::scrollback(9999);
+        let (off, stored) = console::scrollback_info();
+        serial::puts("[SCROLL] cmd=top offset="); serial::put_hex(off as u64);
+        serial::puts(" stored="); serial::put_hex(stored as u64); serial::puts("\r\n");
+        return;
+    }
+    if line == "scratchshow" {
+        serial::puts("[SCRATCH]");
+        let mut i = 0usize;
+        while i < 8 {
+            serial::puts(" ");
+            serial::puts(itoa_small(crate::jit::scratch_get(i)));
+            i += 1;
+        }
+        serial::puts("\r\n");
+        return;
+    }
+    if let Some(rest) = line.strip_prefix("sprite iso ") {
+        let mut it = rest.split_whitespace();
+        let path: &str = it.next().unwrap_or("");
+        let bin: u32 = it.next().and_then(|s| s.parse().ok()).unwrap_or(1);
+        if path.is_empty() {
+            console::puts("usage: sprite iso <path> [bin]\n");
+            return;
+        }
+        let buf: &mut [u8; 32768] = unsafe { &mut *(&raw mut SPRITE_FILE_BUF) };
+        match read_iso_file(path, buf) {
+            Ok(n) => {
+                let data = &buf[..n];
+                match crate::gr::sprite::doc_bin(data, bin) {
+                    Some(elems) => {
+                        crate::hooks::clear_frame();
+                        console::clear_canvas();
+                        let r = crate::gr::sprite::sprite3(elems, 16, 16);
+                        let b = crate::gr::sprite::bounds(elems, 16, 16);
+                        serial::puts("[SPRITE] iso path="); serial::puts(path);
+                        serial::puts(" bin="); serial::put_hex(bin as u64);
+                        serial::puts(" elements="); serial::put_hex(r.elements as u64);
+                        serial::puts(" unsupported="); serial::put_hex(r.unsupported as u64);
+                        serial::puts(" bytes="); serial::put_hex(r.bytes_advanced as u64);
+                        if let Some((x0,y0,x1,y1)) = b {
+                            serial::puts(" box="); serial::put_hex(x0 as u64); serial::puts(",");
+                            serial::put_hex(y0 as u64); serial::puts(",");
+                            serial::put_hex(x1 as u64); serial::puts(",");
+                            serial::put_hex(y1 as u64);
+                            serial::puts(" crc32=0x"); serial::put_hex(crate::gr::sprite::crc_box(x0,y0,x1,y1) as u64);
+                        }
+                        serial::puts("\r\n");
+                        console::puts("sprite iso rendered\n");
+                    }
+                    None => {
+                        serial::puts("[SPRITE] iso_err bin_not_found path="); serial::puts(path);
+                        serial::puts(" bin="); serial::put_hex(bin as u64); serial::puts("\r\n");
+                    }
+                }
+            }
+            Err(err) => {
+                serial::puts("[SPRITE] iso_err "); serial::puts(err);
+                serial::puts(" path="); serial::puts(path); serial::puts("\r\n");
+            }
+        }
+        return;
+    }
+    slogln!("cmd: {}", line);
+    match line {
+        "" => {}
+        "help" => {
+            console::puts("Commands: help games clear about color demo varoom flapbat maze blocks pong tictactoe afteregypt doodle inspect say cube jit patch presets reset run reboot snd godsong nosnd drives\n");
+            console::puts("  save <name> <code>       - learn a named command (8 slots)\n");
+            console::puts("  save frame <name> <code> - learn a named frame hook\n");
+            console::puts("  ls / exec <name> / frame <name> / evolve [steps]\n");
+            console::puts("  jit <code>         - compile+run HolyRust\n");
+            console::puts("  patch frame <code> - hot-patch ON_FRAME hook\n");
+            console::puts("  patch cmd <code>   - hot-patch custom cmd\n");
+            console::puts("  presets            - list presets\n");
+            console::puts("  reset              - clear hooks/canvas\n");
+            console::puts("  run [n]            - call custom cmd\n");
+            console::puts("  doc <path>         - render a .DD/.DD.Z file from the RedSea ISO\n");
+            console::puts("  dir <path>         - list one RedSea directory\n");
+            console::puts("  tree [path]        - recursive filesystem tree (depth 5, 300 lines)\n");
+            console::puts("  sprite [demo|src]  - render authentic CSprite demo; src reads GrSpritePlot.HC.Z from ISO\n");
+            console::puts("  games              - list playable games and their controls\n");
+        }
+        "games" => {
+            serial::puts("[GAMES] list: pong blocks varoom flapbat maze tictactoe afteregypt doodle cube\r\n");
+            console::puts("PLAYABLE GAMES (in this QEMU window; press q to return to holy>)\n");
+            console::puts("  pong       w/s left paddle, i/k right paddle\n");
+            console::puts("  blocks     a/d move, s drop  (DIAMOND DROP)\n");
+            console::puts("  varoom     a/d steer, w/s speed  (JIT road racer)\n");
+            console::puts("  flapbat    w or space to flap\n");
+            console::puts("  maze       w/s move, a/d turn, q quit\n");
+            console::puts("  tictactoe  keys 1..9 place X, n new game\n");
+            console::puts("  doodle     view-only render\n");
+            console::puts("  cube       3d spinning wireframe preset\n");
+        }
+        "demo" => { crate::jit::demo(); }
+        "varoom" => { crate::varoom::varoom_loop(); }
+        "flapbat" => { crate::flapbat::flapbat_loop(); }
+        "doodle" => { crate::doodle::doodle_run(); }
+        "maze" => { crate::presets::maze_loop(); }
+        "blocks" => { crate::blockdrop::blockdrop_loop(); }
+        "pong" => { crate::pong::pong_loop(); }
+        "tictactoe" | "ttt" => { crate::tictactoe::tictactoe_loop(); }
+        "afteregypt" | "horeb" | "god" => { crate::afteregypt::afteregypt_loop(); }
+        "sprite" | "sprite demo" => {
+            crate::hooks::clear_frame();
+            console::clear_canvas();
+            let r = crate::gr::sprite::demo_at(20, 40);
+            serial::puts("[SPRITE] demo ok elements="); serial::put_hex(r.elements as u64);
+            serial::puts(" unsupported="); serial::put_hex(r.unsupported as u64);
+            serial::puts("\r\n");
+            console::puts("sprite demo rendered (authentic CSprite stream)\n");
+        }
+        "sprite src" => {
+            let mut ata = crate::drivers::ata::Ata::new();
+            match crate::fs::redsea::RedSeaFs::open(&mut ata, 88) {
+                Ok(mut fs) => {
+                    let path = "Adam/Gr/GrSpritePlot.HC.Z";
+                    let mut dir_clus = fs.root_clus;
+                    let mut e = crate::fs::redsea::DirEntry { attr:0, name:[0;crate::fs::redsea::CDIR_FILENAME_LEN], clus:0, size:0 };
+                    let mut path_err: Option<&'static str> = None;
+                    let mut parts = path.split('/').filter(|p| !p.is_empty()).peekable();
+                    while let Some(part) = parts.next() {
+                        let last = parts.peek().is_none();
+                        match fs.find(dir_clus, part, &mut e) {
+                            Ok(true) => { if !last { if !e.is_dir() { path_err = Some("not_dir"); break; } dir_clus = e.clus; } }
+                            Ok(false) => { path_err = Some("not_found"); break; }
+                            Err(err) => { path_err = Some(err); break; }
+                        }
+                    }
+                    if let Some(err) = path_err {
+                        serial::puts("[SPRITE] src_err "); serial::puts(err); serial::puts("\r\n");
+                    } else {
+                        serial::puts("[SPRITE] src_iso path=/Adam/Gr/GrSpritePlot.HC.Z clus="); serial::put_hex(e.clus);
+                        serial::puts(" size="); serial::put_hex(e.size);
+                        serial::puts(" attr="); serial::put_hex(e.attr as u64); serial::puts("\r\n");
+                        console::puts("GrSpritePlot.HC.Z found on ISO (see COM1 for clus/size)\n");
+                    }
+                }
+                Err(err) => { serial::puts("[SPRITE] src_open_err "); serial::puts(err); serial::puts("\r\n"); }
+            }
+        }
+        "inspect" => { crate::telemetry::print_inspect(); }
+        cmd if cmd == "doc" || cmd == "doldoc" || cmd.starts_with("doc ") || cmd.starts_with("doldoc ") => {
+            let path = line.strip_prefix("doc").or_else(|| line.strip_prefix("doldoc")).unwrap_or("").trim();
+            if path.is_empty() {
+                crate::hooks::clear_frame();
+                crate::doldoc::render_doldoc(crate::doldoc::REDSEA_DD_SAMPLE);
+                console::puts("rendered Doc/RedSea.DD to left canvas\n");
+                serial::puts("[DOLDOC] render_ok doc=RedSea.DD\r\n");
+            } else {
+                const DOC_MAX_BYTES: usize = 8192;
+                let trimmed = path.strip_prefix('/').unwrap_or(path);
+                let mut parts = trimmed.split('/').filter(|s| !s.is_empty()).peekable();
+                let mut ata = crate::drivers::ata::Ata::new();
+                match crate::fs::redsea::RedSeaFs::open(&mut ata, 88) {
+                    Ok(mut fs) => {
+                        let mut dir_clus = fs.root_clus;
+                        let mut e = crate::fs::redsea::DirEntry {
+                            attr: 0,
+                            name: [0; crate::fs::redsea::CDIR_FILENAME_LEN],
+                            clus: 0,
+                            size: 0,
+                        };
+                        let mut path_err: Option<&'static str> = None;
+                        let mut parts = trimmed.split('/').filter(|s| !s.is_empty()).peekable();
+                        while let Some(part) = parts.next() {
+                            if parts.peek().is_none() {
+                                // Last component: the target file (not a directory).
+                                match fs.find(dir_clus, part, &mut e) {
+                                    Ok(true) => { /* found file entry in `e` */ }
+                                    Ok(false) => { path_err = Some("not_found"); break; }
+                                    Err(err) => { path_err = Some(err); break; }
+                                }
+                            } else {
+                                // Intermediate component: must be a directory.
+                                match fs.find(dir_clus, part, &mut e) {
+                                    Ok(true) => {
+                                        if !e.is_dir() { path_err = Some("path component not directory"); break; }
+                                        if e.attr & crate::fs::redsea::RS_ATTR_DELETED != 0 { path_err = Some("path component deleted"); break; }
+                                        dir_clus = e.clus;
+                                    }
+                                    Ok(false) => { path_err = Some("not_found"); break; }
+                                    Err(err) => { path_err = Some(err); break; }
+                                }
+                            }
+                        }
+                        if let Some(err) = path_err {
+                            serial::puts("[DOLDOC] doc_err "); serial::puts(err);
+                            serial::puts(" path="); serial::puts(path); serial::puts("\r\n");
+                        } else if e.is_dir() || e.size == 0 {
+                            serial::puts("[DOLDOC] doc_err not_a_file path="); serial::puts(path); serial::puts("\r\n");
+                        } else {
+                            let is_z = e.attr & crate::fs::redsea::RS_ATTR_COMPRESSED != 0 || path.ends_with(".Z");
+                            if is_z {
+                                let mut zbuf = [0u8; DOC_MAX_BYTES];
+                                // Read 17-byte header into `hdr` using a scoped sector-cache closure.
+                                let mut hdr = [0u8; 17];
+                                let mut hdr_err: Option<&'static str> = None;
+                                {
+                                    let mut cache = [0u8; 512];
+                                    let mut cache_sec: u64 = u64::MAX;
+                                    let mut get = |idx: usize| -> Result<u8, &'static str> {
+                                        if idx as u64 >= e.size { return Err("compressed read past end"); }
+                                        let sec = e.clus + (idx as u64 / 512);
+                                        let off = idx % 512;
+                                        if sec != cache_sec {
+                                            if let Err(err) = fs.read_sector(sec, &mut cache) {
+                                                hdr_err = Some(err);
+                                                return Err(err);
+                                            }
+                                            cache_sec = sec;
+                                        }
+                                        Ok(cache[off])
+                                    };
+                                    let mut hi = 0usize;
+                                    while hi < 17 {
+                                        match get(hi) { Ok(b) => { hdr[hi] = b; hi += 1; } Err(err) => { hdr_err = Some(err); break; } }
+                                    }
+                                }
+                                if let Some(err) = hdr_err {
+                                    serial::puts("[DOLDOC] doc_err z_read="); serial::puts(err); serial::puts(" path="); serial::puts(path); serial::puts("\r\n");
+                                } else {
+                                    let expanded_size = u64::from_le_bytes([hdr[8],hdr[9],hdr[10],hdr[11],hdr[12],hdr[13],hdr[14],hdr[15]]);
+                                    if expanded_size > DOC_MAX_BYTES as u64 {
+                                        serial::puts("[DOLDOC] doc_err z_too_large expanded_size="); serial::put_hex(expanded_size);
+                                        serial::puts(" max="); serial::put_hex(DOC_MAX_BYTES as u64); serial::puts(" path="); serial::puts(path); serial::puts("\r\n");
+                                    } else {
+                                        // Decompression with a fresh sector-cache closure (previous borrow ended).
+                                        let mut cache = [0u8; 512];
+                                        let mut cache_sec: u64 = u64::MAX;
+                                        let mut get = |idx: usize| -> Result<u8, &'static str> {
+                                            if idx as u64 >= e.size { return Err("compressed read past end"); }
+                                            let sec = e.clus + (idx as u64 / 512);
+                                            let off = idx % 512;
+                                            if sec != cache_sec {
+                                                if let Err(err) = fs.read_sector(sec, &mut cache) {
+                                                    return Err(err);
+                                                }
+                                                cache_sec = sec;
+                                            }
+                                            Ok(cache[off])
+                                        };
+                                        let mut out_len = 0usize;
+                                        let mut emit = |b: u8| -> Result<(), &'static str> {
+                                            if out_len >= DOC_MAX_BYTES { return Err("doc dst overflow"); }
+                                            zbuf[out_len] = b;
+                                            out_len += 1;
+                                            Ok(())
+                                        };
+                                        match crate::fs::arc_lzw::decompress_arc_z_stream(e.size as usize, &mut get, &mut emit) {
+                                            Ok(n) if n as usize == expanded_size as usize => {
+                                                serial::puts("[DOLDOC] doc_begin path="); serial::puts(path);
+                                                serial::puts(" expanded="); serial::put_hex(expanded_size);
+                                                serial::puts(" bytes="); serial::put_hex(n as u64); serial::puts("\r\n");
+                                                let doc_str = core::str::from_utf8(&zbuf[..out_len]).unwrap_or("");
+                                                crate::hooks::clear_frame();
+                                                crate::doldoc::render_doldoc(doc_str);
+                                                serial::puts("[DOLDOC] doc_ok path="); serial::puts(path); serial::puts(" bytes="); serial::put_hex(n as u64); serial::puts("\r\n");
+                                            }
+                                            Ok(n) => { serial::puts("[DOLDOC] doc_err z_short_output bytes="); serial::put_hex(n as u64); serial::puts(" expanded="); serial::put_hex(expanded_size); serial::puts(" path="); serial::puts(path); serial::puts("\r\n"); }
+                                            Err(err) => { serial::puts("[DOLDOC] doc_err z_decompress="); serial::puts(err); serial::puts(" path="); serial::puts(path); serial::puts("\r\n"); }
+                                        }
+                                    }
+                                }
+                            } else {
+                                let mut buf = [0u8; DOC_MAX_BYTES];
+                                match fs.read_raw(e.clus, e.size, &mut buf) {
+                                    Ok(n) if n == e.size as usize => {
+                                        serial::puts("[DOLDOC] doc_begin path="); serial::puts(path);
+                                        serial::puts(" size="); serial::put_hex(e.size);
+                                        serial::puts(" bytes="); serial::put_hex(n as u64); serial::puts("\r\n");
+                                        let doc_str = core::str::from_utf8(&buf[..n]).unwrap_or("");
+                                        crate::hooks::clear_frame();
+                                        crate::doldoc::render_doldoc(doc_str);
+                                        serial::puts("[DOLDOC] doc_ok path="); serial::puts(path); serial::puts(" bytes="); serial::put_hex(n as u64); serial::puts("\r\n");
+                                    }
+                                    Ok(n) => { serial::puts("[DOLDOC] doc_err short_read bytes="); serial::put_hex(n as u64); serial::puts(" size="); serial::put_hex(e.size); serial::puts(" path="); serial::puts(path); serial::puts("\r\n"); }
+                                    Err(err) => { serial::puts("[DOLDOC] doc_err read="); serial::puts(err); serial::puts(" path="); serial::puts(path); serial::puts("\r\n"); }
+                                }
+                            }
+                        }
+                    }
+                    Err(err) => { serial::puts("[DOLDOC] doc_err open="); serial::puts(err); serial::puts("\r\n"); }
+                }
+            }
+        }
+        // Phase 1 Step 3: single-sector read from QEMU second IDE drive (slave 0xF0).
+        // `atapeek <lba>` prints 16 bytes hex on serial. No silent; no `.Z`; no `dir`/`type`.
+        // Gate examples (host xxd): sector16 -> `01 43 44 30 30 31` ("CD001"); sector22 -> `00 00 00 88`.
+        cmd if cmd == "atapeek" || cmd.starts_with("atapeek ") => {
+            let lba: u32 = cmd.strip_prefix("atapeek").unwrap_or("").trim().parse().unwrap_or(16);
+            let mut buf = [0u8; crate::drivers::ata::SECTOR_SIZE];
+            let mut ata = crate::drivers::ata::Ata::new();
+            match ata.read_sectors_slave(lba, 1, &mut buf) {
+                Ok(()) => {
+                    serial::puts("[ATAPEEK] lba="); serial::put_hex(lba as u64);
+                    serial::puts(" sector="); serial::put_hex(lba as u64 * crate::drivers::ata::SECTOR_SIZE as u64);
+                    serial::puts(" slave=0xF0 first16=");
+                    let mut i = 0usize;
+                    while i < 16 {
+                        serial::put_hex(buf[i] as u64); // full 0x.. not raw hex; keep no silent
+                        if i + 1 < 16 { serial::puts(" "); }
+                        i += 1;
+                    }
+                    // compact raw hex form too (one byte each) for exact xxd comparison
+                    serial::puts(" raw=");
+                    let hexdig = b"0123456789abcdef";
+                    i = 0;
+                    while i < 16 {
+                        let b = buf[i];
+                        serial::put_byte(hexdig[(b >> 4) as usize]);
+                        serial::put_byte(hexdig[(b & 0xF) as usize]);
+                        if i + 1 < 16 { serial::puts(" "); }
+                        i += 1;
+                    }
+                    serial::puts("\r\n");
+                    console::puts("atapeek ok (see COM1)\n");
+                }
+                Err(e) => { serial::puts("[ATAPEEK] error "); serial::puts(e); serial::puts("\r\n"); }
+            }
+        }
+        // Phase 1 Step 4: RedSea boot-record read via kernel ATA -> BlockDevice -> parse_boot.
+        // `redsea` prints drv_offset/root_clus/bitmap_sects from the boot sector at LBA 88 (0xB000).
+        "redsea" => {
+            let mut ata = crate::drivers::ata::Ata::new();
+            let mut sec = [0u8; crate::fs::redsea::BLK_SIZE];
+            match ata.read_sector(88, &mut sec) {
+                Ok(()) => {
+                    serial::puts("[REDSEA] dump=");
+                    let hexdig = b"0123456789abcdef";
+                    let mut i = 0usize;
+                    while i < crate::fs::redsea::BLK_SIZE {
+                        let b = sec[i];
+                        serial::put_byte(hexdig[(b >> 4) as usize]);
+                        serial::put_byte(hexdig[(b & 0xF) as usize]);
+                        if i + 1 < crate::fs::redsea::BLK_SIZE { serial::puts(" "); }
+                        i += 1;
+                    }
+                    serial::puts("\r\n");
+                    match crate::fs::redsea::parse_boot(&sec) {
+                        Ok(b) => {
+                            serial::puts("[REDSEA] boot_ok drv_offset="); serial::put_hex(b.drv_offset as u64);
+                            serial::puts(" sects="); serial::put_hex(b.sects as u64);
+                            serial::puts(" root_clus="); serial::put_hex(b.root_clus as u64);
+                            serial::puts(" bitmap_sects="); serial::put_hex(b.bitmap_sects as u64);
+                            serial::puts("\r\n");
+                            console::puts("redsea boot ok (see COM1)\n");
+                        }
+                        Err(e) => { serial::puts("[REDSEA] parse_err "); serial::puts(e); serial::puts("\r\n"); }
+                    }
+                }
+                Err(e) => { serial::puts("[REDSEA] read_err "); serial::puts(e); serial::puts("\r\n"); }
+            }
+        }
+        "gr" => {
+            crate::hooks::clear_frame();
+            crate::console::clear_canvas();
+            let mut dc = crate::gr::CDC::default();
+            // M4 verified primitives: line + circle + ellipse
+            crate::gr::gr_line(&dc, 20, 20, 200, 200, 11); // Cyan diagonal
+            crate::gr::gr_line(&dc, 200, 20, 20, 200, 14); // Yellow anti-diagonal
+            crate::gr::gr_circle(&dc, 400, 200, 80, 10);   // Light green circle
+            crate::gr::gr_ellipse(&dc, 600, 200, 100, 50, 12); // Light red ellipse
+            // M4 flood fill demonstration on a bounded rectangle
+            crate::gr::gr_line(&dc, 250, 320, 350, 320, 14);
+            crate::gr::gr_line(&dc, 250, 400, 350, 400, 14);
+            crate::gr::gr_line(&dc, 250, 320, 250, 400, 14);
+            crate::gr::gr_line(&dc, 350, 320, 350, 400, 14);
+            // DEBUG peek values at seed + border + outside BEFORE fill
+            let px_seed = crate::console::peek(300, 360);
+            let px_border = crate::console::peek(250, 360); // on border line x=250
+            let px_outside = crate::console::peek(10, 10);
+            let fmt = match crate::console::fmt() { Some(bootloader_api::info::PixelFormat::Rgb)=>"Rgb", Some(bootloader_api::info::PixelFormat::Bgr)=>"Bgr", Some(bootloader_api::info::PixelFormat::U8)=>"U8", Some(_)=>"other", None=>"none" };
+            serial::puts("[GR-PEEK] seed="); serial::put_hex(px_seed as u64);
+            serial::puts(" border="); serial::put_hex(px_border as u64);
+            serial::puts(" outside="); serial::put_hex(px_outside as u64);
+            serial::puts(" fmt="); serial::puts(fmt); serial::puts("\r\n");
+            crate::gr::gr_flood_fill(&dc, 300, 360, 10, 14); // flood interior with LIGHT_GREEN
+            console::puts("drawn line+circle+ellipse+flood-rect via gr_line/gr_circle/gr_ellipse/gr_flood_fill\n");
+            serial::puts("[GR] test_lines_ok line=1 circle=1 ellipse=1 flood=1\r\n");
+        }
+        "gr3d" => {
+            crate::hooks::clear_frame();
+            console::clear_canvas();
+            let dc = crate::gr::CDC::default();
+            // 8 cube vertices, fixed-point Q16.16 scale. Deterministic angle.
+            const V: [(i32,i32,i32);8] = [(-60,-60,-60),(60,-60,-60),(60,60,-60),(-60,60,-60),(-60,-60,60),(60,-60,60),(60,60,60),(-60,60,60)];
+            const E: [(usize,usize);12] = [(0,1),(1,2),(2,3),(3,0),(4,5),(5,6),(6,7),(7,4),(0,4),(1,5),(2,6),(3,7)];
+            let angle: i64 = 51471; // pi/4 in Q16.16
+            let s = crate::gr::sin_q24(angle);
+            let c = crate::gr::cos_q24_terry(angle);
+            let mut pxs = [0i32;8];
+            let mut pys = [0i32;8];
+            let mut i = 0usize;
+            let mut crc: u32 = 0;
+            while i < 8 {
+                let (x,y,z) = V[i];
+                // rotate around Y: x'=x*c + z*s, z'=-x*s + z*c  (Q24)
+                let xr = ((x as i64 * c) + (z as i64 * s)) >> 24;
+                let zr = ((-(x as i64) * s) + (z as i64 * c)) >> 24;
+                let dist = 220i64;
+                let denom = zr + dist;
+                let denom = if denom == 0 { 1 } else { denom };
+                let sx = (xr * 160 / denom) as i32 + 320;
+                let sy = ((y as i64) * 160 / denom) as i32 + 240;
+                pxs[i]=sx; pys[i]=sy;
+                // simple deterministic CRC accumulation
+                crc = crc.wrapping_mul(131).wrapping_add((sx as u32) ^ ((sy as u32) << 16));
+                i += 1;
+            }
+            let mut e = 0usize;
+            while e < 12 {
+                let (a,b) = E[e];
+                crate::gr::gr_line(&dc, pxs[a], pys[a], pxs[b], pys[b], 11);
+                e += 1;
+            }
+            serial::puts("[GR3D] verts=8 edges=12 angle_q16="); serial::put_hex(angle as u64);
+            serial::puts(" crc="); serial::put_hex(crc as u64);
+            serial::puts("\r\n");
+            console::puts("gr3d wireframe cube\n");
+        }
+        "trigtest" => {
+            // Deterministic integer trig receipts (Q24 sin/cos from gr::sin_q24/cos_q24_terry).
+            let angles: [(i64, &str); 5] = [(0,"0"),(34281,"pi6"),(51471,"pi4"),(68621,"pi3"),(102943,"pi2")];
+            let mut i = 0usize;
+            let mut crc: u32 = 0;
+            while i < 5 {
+                let (a, name) = angles[i];
+                let s = crate::gr::sin_q24(a);
+                let c = crate::gr::cos_q24_terry(a);
+                serial::puts("[TRIG] name="); serial::puts(name);
+                serial::puts(" angle_q16="); serial::put_hex(a as u64);
+                serial::puts(" sin_q24="); serial::put_hex(s as u64);
+                serial::puts(" cos_q24="); serial::put_hex(c as u64);
+                serial::puts("\r\n");
+                crc = crc.wrapping_mul(131).wrapping_add((s as u32) ^ ((c as u32).rotate_left(16)));
+                i += 1;
+            }
+            serial::puts("[TRIG] done crc="); serial::put_hex(crc as u64); serial::puts("\r\n");
+            console::puts("trigtest ok\n");
+        }
+        "presets" => { console::puts("presets: plasma cube varoom flapbat maze blocks pong doodle tictactoe\n"); }
+        cmd if cmd.starts_with("say ") => {
+            let msg = cmd[4..].trim();
+            // Stop any rotating frame hook so the reply stays on the canvas.
+            crate::hooks::clear_frame();
+            crate::console::clear_canvas();
+            crate::console::draw_text(24, 24, "RING-0 REPLY:", crate::console::LIGHT_CYAN);
+            let bytes = msg.as_bytes();
+            let mut row_y = 56usize;
+            let mut i = 0usize;
+            while i < bytes.len() && row_y < 680 {
+                let end = (i + 72).min(bytes.len());
+                if let Ok(slice) = core::str::from_utf8(&bytes[i..end]) {
+                    crate::console::draw_text(24, row_y, slice, crate::console::YELLOW);
+                }
+                i = end;
+                row_y += 24;
+            }
+            console::puts(msg);
+            console::puts("\n");
+            serial::puts("[SAY] ");
+            serial::puts(msg);
+            serial::puts("\r\n");
+        }
+        "cube" | "presets cube" | "3d" => {
+            crate::hooks::set_frame(crate::presets::cube_frame as *const ());
+            crate::console::clear_canvas();
+            console::puts("cube preset active\n");
+            serial::puts("[HOOK] cube_preset\r\n");
+        }
+        "oracle" => { crate::llama::oracle("GOD SAYS "); }
+        cmd if cmd.starts_with("oracle ") => { crate::llama::oracle(&cmd[7..]); }
+        "godsong" => { crate::audio::godsong(); console::puts("godsong played\n"); }
+        "nosnd" | "silence" => { crate::audio::nosnd(); serial::puts("[SND] off\r\n"); console::puts("sound off\n"); }
+        cmd if cmd == "snd" || cmd.starts_with("snd ") => {
+            let mut it = cmd.split_whitespace();
+            it.next();
+            let a = it.next().unwrap_or("");
+            if a == "off" || a == "0" {
+                crate::audio::nosnd();
+                serial::puts("[SND] off\r\n");
+                console::puts("sound off\n");
+            } else {
+                let hz: u32 = a.parse().unwrap_or(440);
+                let ms: u32 = it.next().and_then(|s| s.parse().ok()).unwrap_or(200);
+                crate::audio::beep(hz, ms);
+                console::puts("snd ok\n");
+            }
+        }
+        "drives" | "drive" | "drive status" => {
+            crate::homeostasis::emit_state("status");
+            let d = crate::homeostasis::snapshot();
+            console::puts("drives: energy="); puts_usize(d.energy as usize);
+            console::puts(" safety="); puts_usize(d.safety as usize);
+            console::puts(" curiosity="); puts_usize(d.curiosity as usize);
+            console::puts("\n");
+        }
+        "mouse" | "mousepos" => {
+            let (x,y,b) = crate::mouse::pos();
+            serial::puts("[MOUSE] pos x="); serial::put_hex(x as u64);
+            serial::puts(" y="); serial::put_hex(y as u64);
+            serial::puts(" buttons="); serial::put_hex(b as u64);
+            serial::puts("\r\n");
+            console::puts("mouse pos\n");
+        }
+        "msgclear" => { crate::msg::clear(); serial::puts("[MSG] clear\r\n"); console::puts("msg clear\n"); }
+        "msglen" => { let n = crate::msg::len(); serial::puts("[MSG] len="); serial::put_hex(n as u64); serial::puts("\r\n"); console::puts("msg len\n"); }
+        "msgscan" => {
+            let mut n = 0u32;
+            while let Some(m) = crate::msg::pop() { crate::msg::emit(m); n += 1; if n > 64 { break; } }
+            serial::puts("[MSG] scan_done n="); serial::put_hex(n as u64); serial::puts("\r\n");
+            console::puts("msg scan\n");
+        }
+        "msgpop" => {
+            if let Some(m) = crate::msg::pop() { crate::msg::emit(m); serial::puts("[MSG] pop=1\r\n"); }
+            else { serial::puts("[MSG] pop=0\r\n"); }
+        }
+        "doldoclk" => {
+            let doc = "$LK,\"Demo\",A=\"FI:Demo\"$\n";
+            crate::doldoc::render_doldoc(doc);
+            let n = crate::doldoc::lk_hit_count();
+            serial::puts("[DOLDOC] lk_hits="); serial::put_hex(n as u64); serial::puts("\r\n");
+            console::puts("doldoclk ok\n");
+        }
+        cmd if cmd.starts_with("lkclick ") => {
+            let mut it = cmd.split_whitespace();
+            let _ = it.next();
+            let x: i32 = it.next().and_then(|s| s.parse().ok()).unwrap_or(-1);
+            let y: i32 = it.next().and_then(|s| s.parse().ok()).unwrap_or(-1);
+            if let Some((tag, aux)) = crate::doldoc::lk_hit_test(x, y) {
+                serial::puts("[DOLDOC] lk_click hit=1 tag=");
+                serial::puts(core::str::from_utf8(tag).unwrap_or("?"));
+                serial::puts(" aux=");
+                serial::puts(core::str::from_utf8(aux).unwrap_or("?"));
+                serial::puts("\r\n");
+            } else {
+                serial::puts("[DOLDOC] lk_click hit=0 x="); serial::put_hex(x as u64);
+                serial::puts(" y="); serial::put_hex(y as u64); serial::puts("\r\n");
+            }
+        }
+        cmd if cmd.starts_with("scanmsg") => {
+            // ScanMsg(mask): non-blocking, removes first matching (mask 0=any). Args: [mask]
+            let mask: u32 = cmd.split_whitespace().nth(1).and_then(|s| {
+                if let Some(h) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) { u32::from_str_radix(h,16).ok() } else { s.parse().ok() }
+            }).unwrap_or(0);
+            if let Some(m) = crate::msg::pop_match(mask) {
+                crate::msg::emit(m);
+                serial::puts("[MSG] scanmsg=1 mask="); serial::put_hex(mask as u64); serial::puts("\r\n");
+            } else {
+                serial::puts("[MSG] scanmsg=0 mask="); serial::put_hex(mask as u64); serial::puts("\r\n");
+            }
+        }
+        cmd if cmd.starts_with("getmsg") => { do_getmsg_cmd(cmd); }
+        cmd if cmd.starts_with("msgget ") => {
+            let ms: u64 = cmd.split_whitespace().nth(1).and_then(|s| s.parse().ok()).unwrap_or(500);
+            crate::msg::clear(); // drop command-typing keys for deterministic wait
+            let mut got = None;
+            let mut spins: u64 = 0;
+            let limit = ms.saturating_mul(4000);
+            while spins < limit {
+                crate::mouse::poll();
+                if let Some(m) = crate::msg::pop() { got = Some(m); break; }
+                unsafe { core::arch::asm!("pause", options(nomem, nostack, preserves_flags)); }
+                spins += 1;
+            }
+            match got {
+                Some(m) => { crate::msg::emit(m); serial::puts("[MSG] get=1\r\n"); }
+                None => { serial::puts("[MSG] get=0 timeout_ms="); serial::put_hex(ms); serial::puts("\r\n"); }
+            }
+        }
+        "drive reset" => { crate::homeostasis::reset(); console::puts("drives reset\n"); }
+        cmd if cmd.starts_with("drive feed ") => {
+            let n: i32 = cmd.split_whitespace().nth(2).and_then(|s| s.parse().ok()).unwrap_or(100);
+            crate::homeostasis::feed(n);
+            console::puts("drive feed ok\n");
+        }
+        cmd if cmd.starts_with("drive reassure ") => {
+            let n: i32 = cmd.split_whitespace().nth(2).and_then(|s| s.parse().ok()).unwrap_or(100);
+            crate::homeostasis::reassure(n);
+            console::puts("drive reassure ok\n");
+        }
+        cmd if cmd.starts_with("drive explore ") => {
+            let n: i32 = cmd.split_whitespace().nth(2).and_then(|s| s.parse().ok()).unwrap_or(100);
+            crate::homeostasis::explore(n);
+            console::puts("drive explore ok\n");
+        }
+        cmd if cmd.starts_with("drive poke ") => {
+            let mut it = cmd.split_whitespace();
+            it.next(); it.next();
+            let name = it.next().unwrap_or("");
+            let val: i32 = it.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+            if crate::homeostasis::poke(name, val) { console::puts("drive poke ok\n"); }
+            else { console::puts("drive poke err\n"); }
+        }
+        cmd if cmd.starts_with("drive tick ") => {
+            let n: u32 = cmd.split_whitespace().nth(2).and_then(|s| s.parse().ok()).unwrap_or(1);
+            crate::homeostasis::tick_n(n);
+            console::puts("drive tick ok\n");
+        }
+        cmd if cmd.starts_with("evolve") => {
+            if crate::homeostasis::low_energy() {
+                crate::homeostasis::emit_state("evolve_blocked");
+                serial::puts("[HOMEOSTASIS] low_energy block=evolve\r\n");
+                console::puts("evolve blocked: low energy\n");
+            } else {
+                let steps = cmd.split_whitespace().nth(1).and_then(|n| parse_i64(n)).unwrap_or(1).clamp(1,4);
+                evolve(steps as usize);
+            }
+        }
+        "reset" | "unpatch" => {
+            crate::hooks::reset_all();
+            crate::recovery::clear();
+            crate::console::clear_canvas();
+            console::puts("hooks reset\n");
+            serial::puts("[HOOK] reset\r\n");
+        }
+        "faultprobe" => {
+            let b = crate::recovery::read_all();
+            serial::puts("[FAULTPROBE] vector="); serial::put_hex(b[3] as u64);
+            serial::puts(" state="); serial::put_hex(b[1] as u64);
+            serial::puts(" raw=");
+            for i in 0..16 { serial::put_hex(b[i] as u64); serial::puts(" "); }
+            serial::puts("\r\n");
+            console::puts("faultprobe reported over COM1\n");
+        }
+        "faulttest" => {
+            serial::puts("[FAULTTEST] triggering ud2\r\n");
+            let h = [0xABu8; 8];
+            crate::recovery::mark_executing(0, &h);
+            unsafe { core::arch::asm!("ud2", options(nostack)); }
+        }
+        "faultmark" => {
+            let h = [0xABu8; 8];
+            crate::recovery::mark_executing(2, &h);
+            serial::puts("[FAULTMARK] set state=1\r\n");
+        }
+        "readfail" => {
+            // Deterministic, safe storage-failure containment: invalid request.
+            let mut ata = crate::drivers::ata::Ata::new();
+            let mut buf = [0u8; 0];
+            match ata.read_sectors(0, 0, &mut buf) {
+                Ok(()) => { serial::puts("[FAULT] readfail unexpected_ok\r\n"); }
+                Err(e) => { serial::puts("[FAULT] readfail err="); serial::puts(e); serial::puts(" contained=1\r\n"); }
+            }
+            console::puts("readfail contained\n");
+        }
+        "sensfail" => {
+            // Explicitly simulated sensory timeout; no hardware wait.
+            serial::puts("[FAULT] sensory_timeout simulated=1 contained=1\r\n");
+            console::puts("sensfail contained\n");
+        }
+        // Phase 1 Step 5: list RedSea directory (no heap; one 512-byte sector at a time).
+        // `dir` lists root; `dir <path>` resolves directories with RedSeaFs::find.
+        cmd if cmd == "tree" || cmd.starts_with("tree ") => {
+            let path = cmd.strip_prefix("tree").unwrap_or("").trim();
+            let mut ata = crate::drivers::ata::Ata::new();
+            match crate::fs::redsea::RedSeaFs::open(&mut ata, 88) {
+                Ok(mut fs) => {
+                    let mut dir_clus = fs.root_clus;
+                    let mut e = crate::fs::redsea::DirEntry {
+                        attr: 0,
+                        name: [0; crate::fs::redsea::CDIR_FILENAME_LEN],
+                        clus: 0,
+                        size: 0,
+                    };
+                    let mut path_err: Option<&'static str> = None;
+                    let trimmed = path.strip_prefix('/').unwrap_or(path);
+                    for part in trimmed.split('/').filter(|s| !s.is_empty()) {
+                        match fs.find(dir_clus, part, &mut e) {
+                            Ok(true) => {
+                                if !e.is_dir() { path_err = Some("path component not directory"); break; }
+                                if e.attr & crate::fs::redsea::RS_ATTR_DELETED != 0 { path_err = Some("path component deleted"); break; }
+                                dir_clus = e.clus;
+                            }
+                            Ok(false) => { path_err = Some("not_found"); break; }
+                            Err(err) => { path_err = Some(err); break; }
+                        }
+                    }
+                    if let Some(err) = path_err {
+                        serial::puts("[TREE] err "); serial::puts(err);
+                        serial::puts(" path="); serial::puts(if path.is_empty() { "/" } else { path }); serial::puts("\r\n");
+                        console::puts("tree: "); console::puts(err); console::puts("\n");
+                    } else {
+                        console::puts("FILESYSTEM TREE ");
+                        console::puts(if path.is_empty() { "/" } else { path });
+                        console::puts("  (+ = dir, max depth 5)\n");
+                        serial::puts("[TREE] begin root_clus="); serial::put_hex(fs.root_clus);
+                        serial::puts(" dir_clus="); serial::put_hex(dir_clus);
+                        serial::puts(" path="); serial::puts(if path.is_empty() { "/" } else { path }); serial::puts("\r\n");
+                        let mut st = TreeStats { entries: 0, dirs: 0, lines: 0, truncated: false };
+                        match tree_walk(&mut fs, dir_clus, 0, 5, 300, &mut st) {
+                            Ok(()) => {
+                                serial::puts("[TREE] done entries="); serial::put_hex(st.entries);
+                                serial::puts(" dirs="); serial::put_hex(st.dirs);
+                                serial::puts(" lines="); serial::put_hex(st.lines as u64);
+                                serial::puts(" truncated="); serial::put_hex(if st.truncated { 1 } else { 0 });
+                                serial::puts("\r\n");
+                                console::puts("tree ok\n");
+                            }
+                            Err(err) => {
+                                serial::puts("[TREE] err read="); serial::puts(err); serial::puts("\r\n");
+                                console::puts("tree: read error\n");
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    serial::puts("[TREE] err open="); serial::puts(err); serial::puts("\r\n");
+                    console::puts("tree: ISO open failed\n");
+                }
+            }
+        }
+        cmd if cmd == "dir" || cmd.starts_with("dir ") => {
+            let path = cmd.strip_prefix("dir").unwrap_or("").trim();
+            let mut ata = crate::drivers::ata::Ata::new();
+            match crate::fs::redsea::RedSeaFs::open(&mut ata, 88) {
+                Ok(mut fs) => {
+                    let root_clus = fs.root_clus;
+                    let mut dir_clus = root_clus;
+                    let mut e = crate::fs::redsea::DirEntry {
+                        attr: 0,
+                        name: [0; crate::fs::redsea::CDIR_FILENAME_LEN],
+                        clus: 0,
+                        size: 0,
+                    };
+                    let mut path_err: Option<&'static str> = None;
+                    let trimmed = path.strip_prefix('/').unwrap_or(path);
+                    let mut parts = trimmed.split('/').filter(|s| !s.is_empty()).peekable();
+                    while let Some(part) = parts.next() {
+                        match fs.find(dir_clus, part, &mut e) {
+                            Ok(true) => {
+                                if !e.is_dir() { path_err = Some("path component not directory"); break; }
+                                if e.attr & crate::fs::redsea::RS_ATTR_DELETED != 0 { path_err = Some("path component deleted"); break; }
+                                dir_clus = e.clus;
+                            }
+                            Ok(false) => { path_err = Some("not_found"); break; }
+                            Err(err) => { path_err = Some(err); break; }
+                        }
+                    }
+                    if let Some(err) = path_err {
+                        serial::puts("[REDSEA] dir_err "); serial::puts(err);
+                        serial::puts(" path="); serial::puts(path); serial::puts("\r\n");
+                    } else {
+                        let mut first = [0u8; crate::fs::redsea::BLK_SIZE];
+                        match fs.dev.read_sector(dir_clus, &mut first) {
+                            Ok(()) => {
+                                let mut table_size = crate::fs::redsea::CDIR_SIZE as u64;
+                                if let Some(first_e) = crate::fs::redsea::parse_entry((&first[0..crate::fs::redsea::CDIR_SIZE]).try_into().unwrap()) {
+                                    if first_e.clus == dir_clus && first_e.size >= crate::fs::redsea::CDIR_SIZE as u64 { table_size = first_e.size; }
+                                }
+                                let mut sector_buf = [0u8; crate::fs::redsea::BLK_SIZE];
+                                let mut idx: u64 = 1; // skip `.`
+                                let mut entries: u32 = 0;
+                                serial::puts("[REDSEA] dir_begin root_clus="); serial::put_hex(root_clus);
+                                serial::puts(" dir_clus="); serial::put_hex(dir_clus);
+                                serial::puts(" path="); serial::puts(if path.is_empty() { "/" } else { path });
+                                serial::puts(" table_bytes="); serial::put_hex(table_size); serial::puts("\r\n");
+                                while idx * (crate::fs::redsea::CDIR_SIZE as u64) < table_size {
+                                    let sec = dir_clus + (idx * (crate::fs::redsea::CDIR_SIZE as u64)) / (crate::fs::redsea::BLK_SIZE as u64);
+                                    let off = (idx * (crate::fs::redsea::CDIR_SIZE as u64) % (crate::fs::redsea::BLK_SIZE as u64)) as usize;
+                                    match fs.dev.read_sector(sec, &mut sector_buf) {
+                                        Ok(()) => {
+                                            let rec: [u8; crate::fs::redsea::CDIR_SIZE] = sector_buf[off..off + crate::fs::redsea::CDIR_SIZE].try_into().unwrap();
+                                            idx += 1;
+                                            match crate::fs::redsea::parse_entry(&rec) {
+                                                None => break, // end-of-directory marker
+                                                Some(e) => {
+                                                    let name = e.name_str();
+                                                    if name.is_empty() || name == "." || name == ".." { continue; }
+                                                    if e.attr & crate::fs::redsea::RS_ATTR_DELETED != 0 { continue; }
+                                                    if e.clus == dir_clus { continue; }
+                                                    if e.size == 0 { continue; }
+                                                    serial::puts("[REDSEA] dir_entry name="); serial::puts(name);
+                                                    serial::puts(" attr="); serial::put_hex(e.attr as u64);
+                                                    serial::puts(" dir="); serial::puts(if e.is_dir() { "1" } else { "0" });
+                                                    serial::puts(" clus="); serial::put_hex(e.clus);
+                                                    serial::puts(" size="); serial::put_hex(e.size); serial::puts("\r\n");
+                                                    entries += 1;
+                                                }
+                                            }
+                                        }
+                                        Err(err) => { serial::puts("[REDSEA] dir_err read="); serial::puts(err); serial::puts("\r\n"); break; }
+                                    }
+                                }
+                                serial::puts("[REDSEA] dir_ok root_clus="); serial::put_hex(root_clus);
+                                serial::puts(" dir_clus="); serial::put_hex(dir_clus);
+                                serial::puts(" entries="); serial::put_hex(entries as u64); serial::puts("\r\n");
+                                console::puts("dir ok (see COM1)\n");
+                            }
+                            Err(err) => { serial::puts("[REDSEA] dir_err read_root="); serial::puts(err); serial::puts("\r\n"); }
+                        }
+                    }
+                }
+                Err(err) => { serial::puts("[REDSEA] dir_err open="); serial::puts(err); serial::puts("\r\n"); }
+            }
+        }
+        "ls" => { crate::jit::skill_list(); }
+        // Phase 1 Step 6a: read raw contiguous non-`.Z` file bytes (no heap; fixed stack buffer).
+        cmd if cmd == "type" || cmd.starts_with("type ") => {
+            let path = cmd.strip_prefix("type").unwrap_or("").trim();
+            if path.is_empty() {
+                serial::puts("[REDSEA] type_err usage=type_<path>\r\n");
+            } else {
+                const TYPE_MAX_BYTES: usize = 2048;
+                let mut ata = crate::drivers::ata::Ata::new();
+                match crate::fs::redsea::RedSeaFs::open(&mut ata, 88) {
+                    Ok(mut fs) => {
+                        let mut e = crate::fs::redsea::DirEntry {
+                            attr: 0,
+                            name: [0; crate::fs::redsea::CDIR_FILENAME_LEN],
+                            clus: 0,
+                            size: 0,
+                        };
+                        let mut dir_clus = fs.root_clus;
+                        let mut found = false;
+                        let trimmed = path.strip_prefix('/').unwrap_or(path);
+                        let mut parts = trimmed.split('/').filter(|s| !s.is_empty()).peekable();
+                        let mut path_err: Option<&'static str> = None;
+                        while let Some(part) = parts.next() {
+                            let last = parts.peek().is_none();
+                            match fs.find(dir_clus, part, &mut e) {
+                                Ok(true) => {
+                                    if !last && !e.is_dir() { path_err = Some("path component not directory"); break; }
+                                    if !last && e.attr & crate::fs::redsea::RS_ATTR_DELETED != 0 { path_err = Some("path component deleted"); break; }
+                                    dir_clus = e.clus;
+                                    found = true;
+                                }
+                                Ok(false) => { found = false; break; }
+                                Err(err) => { path_err = Some(err); break; }
+                            }
+                        }
+                        if let Some(err) = path_err {
+                            serial::puts("[REDSEA] type_err "); serial::puts(err); serial::puts("\r\n");
+                        } else if !found {
+                            serial::puts("[REDSEA] type_err not_found path="); serial::puts(path); serial::puts("\r\n");
+                        } else if e.is_dir() {
+                            serial::puts("[REDSEA] type_err is_directory name="); serial::puts(e.name_str()); serial::puts("\r\n");
+                        } else if e.attr & crate::fs::redsea::RS_ATTR_DELETED != 0 {
+                            serial::puts("[REDSEA] type_err deleted name="); serial::puts(e.name_str()); serial::puts("\r\n");
+                        } else if e.size == 0 && e.is_compressed() {
+                            serial::puts("[REDSEA] type_err empty_compressed name="); serial::puts(e.name_str()); serial::puts("\r\n");
+                        } else if e.attr & crate::fs::redsea::RS_ATTR_CONTIGUOUS == 0 {
+                            serial::puts("[REDSEA] type_err not_contiguous name="); serial::puts(e.name_str()); serial::puts("\r\n");
+                        } else if e.size == 0 {
+                            serial::puts("[REDSEA] type_err empty_file name="); serial::puts(e.name_str()); serial::puts("\r\n");
+                        } else if e.is_compressed() || e.name_str().ends_with(".Z") {
+                            // `.Z`: no-heap streaming arc_lzw; no silent truncation; contiguous CDirEntry rules.
+                            let mut cache = [0u8; 512];
+                            let mut cache_sec: u64 = u64::MAX;
+                            let mut hdr = [0u8; 17];
+                            let mut hdr_err: Option<&'static str> = None;
+                            {
+                                let mut get_hdr = |idx: usize| -> Result<u8, &'static str> {
+                                    if idx as u64 >= e.size { return Err("compressed read past end"); }
+                                    let sec = e.clus + (idx as u64 / 512);
+                                    let off = idx % 512;
+                                    if sec != cache_sec {
+                                        fs.read_sector(sec, &mut cache)?;
+                                        cache_sec = sec;
+                                    }
+                                    Ok(cache[off])
+                                };
+                                let mut hi = 0usize;
+                                while hi < 17 {
+                                    match get_hdr(hi) { Ok(b) => { hdr[hi] = b; hi += 1; } Err(err) => { hdr_err = Some(err); break; } }
+                                }
+                            }
+                            if let Some(err) = hdr_err {
+                                serial::puts("[REDSEA] type_err z_read="); serial::puts(err); serial::puts(" name="); serial::puts(e.name_str()); serial::puts("\r\n");
+                            } else {
+                                let expanded_size = u64::from_le_bytes([hdr[8],hdr[9],hdr[10],hdr[11],hdr[12],hdr[13],hdr[14],hdr[15]]);
+                                serial::puts("[REDSEA] type_begin name="); serial::puts(e.name_str());
+                                serial::puts(" size="); serial::put_hex(expanded_size);
+                                serial::puts(" compressed_size="); serial::put_hex(e.size);
+                                serial::puts(" clus="); serial::put_hex(e.clus);
+                                serial::puts(" attr="); serial::put_hex(e.attr as u64);
+                                serial::puts(" max="); serial::put_hex(expanded_size);
+                                serial::puts(" contiguous=1 compressed=1 dir=0 deleted=0 truncated=0\r\n");
+                                let rsp_before: u64;
+                                unsafe { core::arch::asm!("mov {}, rsp", out(reg) rsp_before, options(nomem, nostack, preserves_flags)); }
+                                serial::puts("[REDSEA] z_stack_rsp="); serial::put_hex(rsp_before); serial::puts(" stack_size=0x0000000000080000\r\n");
+                                // High-water mark: fill 384 KiB below current RSP guard with sentinel, scan after.
+                                let paint_start = rsp_before.saturating_sub(384 * 1024);
+                                let paint_end = rsp_before.saturating_sub(4096);
+                                let mut p = paint_start;
+                                while p < paint_end {
+                                    unsafe { core::ptr::write_volatile(p as *mut u64, 0x5A5A_5A5A_5A5A_5A5Au64); }
+                                    p += 8;
+                                }
+                                serial::puts("[REDSEA] type_hex=");
+                                let hexdig = b"0123456789abcdef";
+                                let mut emitted: u64 = 0;
+                                cache_sec = u64::MAX;
+                                let mut get = |idx: usize| -> Result<u8, &'static str> {
+                                    if idx as u64 >= e.size { return Err("compressed read past end"); }
+                                    let sec = e.clus + (idx as u64 / 512);
+                                    let off = idx % 512;
+                                    if sec != cache_sec {
+                                        fs.read_sector(sec, &mut cache)?;
+                                        cache_sec = sec;
+                                    }
+                                    Ok(cache[off])
+                                };
+                                let mut emit = |b: u8| -> Result<(), &'static str> {
+                                    serial::put_byte(hexdig[(b >> 4) as usize]);
+                                    serial::put_byte(hexdig[(b & 0xF) as usize]);
+                                    emitted += 1;
+                                    if emitted < expanded_size { serial::puts(" "); }
+                                    Ok(())
+                                };
+                                let res = crate::fs::arc_lzw::decompress_arc_z_stream(e.size as usize, &mut get, &mut emit);
+                                serial::puts("\r\n");
+                                let mut scan = paint_start;
+                                let mut first_touched = paint_end;
+                                while scan < paint_end {
+                                    let v = unsafe { core::ptr::read_volatile(scan as *const u64) };
+                                    if v != 0x5A5A_5A5A_5A5A_5A5Au64 { first_touched = scan; break; }
+                                    scan += 8;
+                                }
+                                let peak_used = rsp_before.saturating_sub(first_touched);
+                                let free_margin = first_touched.saturating_sub(paint_start);
+                                serial::puts("[REDSEA] z_stack_peak used="); serial::put_hex(peak_used);
+                                serial::puts(" free_margin="); serial::put_hex(free_margin);
+                                serial::puts(" paint_start="); serial::put_hex(paint_start);
+                                serial::puts(" paint_end="); serial::put_hex(paint_end); serial::puts("\r\n");
+                                match res {
+                                    Ok(n) if n as u64 == expanded_size => {
+                                        serial::puts("[REDSEA] type_ok name="); serial::puts(e.name_str());
+                                        serial::puts(" bytes="); serial::put_hex(n as u64);
+                                        serial::puts(" size="); serial::put_hex(n as u64); serial::puts(" truncated=0\r\n");
+                                        console::puts("type ok (see COM1)\n");
+                                    }
+                                    Ok(n) => { serial::puts("[REDSEA] type_err z_short_output bytes="); serial::put_hex(n as u64); serial::puts(" expanded="); serial::put_hex(expanded_size); serial::puts(" name="); serial::puts(e.name_str()); serial::puts("\r\n"); }
+                                    Err(err) => {
+                                        serial::puts("[REDSEA] type_err z_decompress="); serial::puts(err);
+                                        serial::puts(" name="); serial::puts(e.name_str()); serial::puts("\r\n");
+                                    }
+                                }
+                            }
+                        } else {
+                            serial::puts("[REDSEA] type_begin name="); serial::puts(e.name_str());
+                            serial::puts(" size="); serial::put_hex(e.size);
+                            serial::puts(" clus="); serial::put_hex(e.clus);
+                            serial::puts(" attr="); serial::put_hex(e.attr as u64);
+                            serial::puts(" max="); serial::put_hex(e.size);
+                            serial::puts(" contiguous=1 compressed=0 dir=0 deleted=0 truncated=0\r\n");
+                            serial::puts("[REDSEA] type_hex=");
+                            let hexdig = b"0123456789abcdef";
+                            let mut sector = [0u8; 512];
+                            let mut written: u64 = 0;
+                            let mut read_err: Option<&'static str> = None;
+                            let mut cur = e.clus;
+                            while written < e.size {
+                                match fs.read_sector(cur, &mut sector) {
+                                    Ok(()) => {
+                                        let remain = (e.size - written) as usize;
+                                        let chunk = remain.min(512);
+                                        let mut i = 0usize;
+                                        while i < chunk {
+                                            let b = sector[i];
+                                            serial::put_byte(hexdig[(b >> 4) as usize]);
+                                            serial::put_byte(hexdig[(b & 0xF) as usize]);
+                                            written += 1;
+                                            if written < e.size { serial::puts(" "); }
+                                            i += 1;
+                                        }
+                                        cur += 1;
+                                    }
+                                    Err(err) => { read_err = Some(err); break; }
+                                }
+                            }
+                            serial::puts("\r\n");
+                            if let Some(err) = read_err {
+                                serial::puts("[REDSEA] type_err read="); serial::puts(err); serial::puts(" name="); serial::puts(e.name_str()); serial::puts(" bytes="); serial::put_hex(written); serial::puts("\r\n");
+                            } else {
+                                serial::puts("[REDSEA] type_ok name="); serial::puts(e.name_str());
+                                serial::puts(" bytes="); serial::put_hex(written);
+                                serial::puts(" size="); serial::put_hex(e.size); serial::puts(" truncated=0\r\n");
+                                console::puts("type ok (see COM1)\n");
+                            }
+                        }
+                    }
+                    Err(err) => { serial::puts("[REDSEA] type_err open="); serial::puts(err); serial::puts("\r\n"); }
+                }
+            }
+        }
+        cmd if cmd.starts_with("save frame ") => {
+            let rest = &cmd[11..];
+            if let Some(sp) = rest.find(' ') { crate::jit::skill_save(&rest[..sp], &rest[sp+1..], true); }
+            else { console::puts("usage: save frame <name> <holyrust>\n"); }
+        }
+        cmd if cmd.starts_with("save ") => {
+            let rest = &cmd[5..];
+            if let Some(sp) = rest.find(' ') { crate::jit::skill_save(&rest[..sp], &rest[sp+1..], false); }
+            else { console::puts("usage: save <name> <holyrust>\n"); }
+        }
+        cmd if cmd.starts_with("exec ") => {
+            if !crate::jit::skill_exec(&cmd[5..]) { console::puts("no such skill\n"); }
+        }
+        cmd if cmd.starts_with("frame ") => {
+            if !crate::jit::skill_frame(&cmd[6..]) { console::puts("no such frame skill\n"); }
+        }
+        cmd if cmd.starts_with("patch frame ") => { crate::jit::patch_frame(&cmd[12..]); }
+        cmd if cmd.starts_with("patch cmd ") => { crate::jit::patch_cmd(&cmd[10..]); }
+        cmd if cmd.starts_with("run") => {
+            let arg = cmd.split_whitespace().nth(1).and_then(|n| parse_i64(n)).unwrap_or(0);
+            crate::jit::call_cmd(arg);
+        }
+        cmd if cmd.starts_with("jit ") => { crate::jit::run(&cmd[4..]); }
+        "jit" => { console::puts("usage: jit 1+2*3\n"); }
+        "clear" => console::clear(),
+        "about" => {
+            console::puts("Temple Rust: no_std x86_64 ring-0 toy.\n");
+            console::puts("Bootloader framebuffer, COM1, PS/2 poll, 8x8 font.\n");
+            console::puts("Phase 2 brings HolyRust JIT.\n");
+        }
+        "color" => {
+            static mut IDX: usize = 0;
+            const FG: [console::Color; 6] = [
+                console::LIGHT_GREEN, console::LIGHT_CYAN, console::YELLOW,
+                console::WHITE, console::LIGHT_RED, console::LIGHT_MAGENTA,
+            ];
+            unsafe {
+                console::set_color(FG[IDX % FG.len()], console::BLACK);
+                IDX += 1;
+            }
+            console::puts("color cycled\n");
+        }
+        "reboot" => reboot(),
+        _ => {
+            if !crate::jit::skill_exec(line) {
+                serial::puts("[UNKNOWN] ");
+                serial::puts(line);
+                serial::puts("\r\n");
+                console::puts("unknown: ");
+                console::puts(line);
+                console::puts(" (try help)\n");
+            }
+        }
+    }
+}
+
+fn evolve(steps: usize) {
+    let mut names=[0u8;256];
+    let n=crate::jit::skill_names_into(&mut names);
+    let name_str=core::str::from_utf8(&names[..n]).unwrap_or("");
+    let tick=crate::llama::rdtsc();
+    serial::puts("[EVOLVE] skills="); serial::puts(name_str);
+    serial::puts(" tick=0x");
+    let hx=b"0123456789abcdef";
+    for i in 0..16 { let b=[hx[((tick>>(60-i*4))&15) as usize]]; if let Ok(t)=core::str::from_utf8(&b){serial::puts(t);} }
+    serial::puts("\r\n");
+    console::puts("evolve: reading shared environment -> ["); console::puts(name_str); console::puts("]\n");
+    let mut prompt=[0u8;160];
+    let head=b"GOD SAYS ";
+    prompt[..9].copy_from_slice(head);
+    let mut plen=9usize;
+    for &b in &names[..n] { if plen+1>=prompt.len(){break;} prompt[plen]=b; plen+=1; }
+    let p=core::str::from_utf8(&prompt[..plen]).unwrap_or("GOD SAYS RING ZERO");
+    for _ in 0..steps { crate::llama::oracle(p); }
+}
+
+fn parse_i64(s: &str) -> Option<i64> {
+    let mut n: i64 = 0; let mut neg=false; let mut chars=s.as_bytes().iter();
+    if let Some(b'-') = chars.clone().next() { neg=true; chars.next(); }
+    let mut any=false;
+    for &b in chars { if !b.is_ascii_digit() { return None; } any=true; n=n.saturating_mul(10).saturating_add((b-b'0') as i64); }
+    if !any { None } else { Some(if neg {-n} else {n}) }
+}
+
+fn reboot() -> ! {
+    console::puts("rebooting...\n");
+    unsafe {
+        core::arch::asm!("lidt [{}]", in(reg) &[0u16; 5] as *const _, options(readonly, nostack));
+        core::arch::asm!("int3", options(nostack, noreturn));
+    }
+}

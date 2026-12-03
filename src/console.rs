@@ -1,0 +1,531 @@
+//! Linear framebuffer console: 16-color TempleOS palette + 8x8 font.
+
+use crate::font;
+use bootloader_api::info::{FrameBuffer, PixelFormat};
+
+#[derive(Copy, Clone)]
+pub struct Color(u8, u8, u8);
+
+pub const BLACK: Color = Color(0, 0, 0);
+pub const BLUE: Color = Color(0, 0, 170);
+pub const GREEN: Color = Color(0, 170, 0);
+pub const CYAN: Color = Color(0, 170, 170);
+pub const RED: Color = Color(170, 0, 0);
+pub const MAGENTA: Color = Color(170, 0, 170);
+pub const BROWN: Color = Color(170, 85, 0);
+pub const LIGHT_GRAY: Color = Color(170, 170, 170);
+pub const DARK_GRAY: Color = Color(85, 85, 85);
+pub const LIGHT_BLUE: Color = Color(85, 85, 255);
+pub const LIGHT_GREEN: Color = Color(85, 255, 85);
+pub const LIGHT_CYAN: Color = Color(85, 255, 255);
+pub const LIGHT_RED: Color = Color(255, 85, 85);
+pub const LIGHT_MAGENTA: Color = Color(255, 85, 255);
+pub const YELLOW: Color = Color(255, 255, 85);
+pub const WHITE: Color = Color(255, 255, 255);
+
+struct FbConsole {
+    ptr: *mut u8,
+    len: usize,
+    width: usize,
+    height: usize,
+    stride: usize,
+    bpp: usize,
+    format: PixelFormat,
+    origin_x: usize,
+    origin_y: usize,
+    width_px: usize,
+    height_px: usize,
+    origin_col: usize,
+    origin_row: usize,
+    col: usize,
+    row: usize,
+    fg: Color,
+    bg: Color,
+}
+
+static mut CONSOLE: Option<FbConsole> = None;
+
+pub const SPLIT_X: usize = 832;
+
+/// Glyph render scale (2 => 16x16 blocks from 8x8 bitmap font).
+pub const GLYPH_SCALE: usize = 2;
+/// Extra vertical pixel gap between text rows.
+pub const ROW_GAP_PX: usize = 4;
+/// Vertical line pitch in pixels: glyph height * scale + gap.
+pub const LINE_PITCH_PX: usize = font::HEIGHT * GLYPH_SCALE + ROW_GAP_PX;
+/// Character cell width in pixels.
+pub const CELL_W_PX: usize = font::WIDTH * GLYPH_SCALE;
+
+// ---- Static right-console line-ring scrollback (zero heap) ----
+pub const RING_LINES: usize = 64;
+pub const RING_COLS: usize = 32;
+static mut RING_CHARS: [[u8; RING_COLS]; RING_LINES] = [[0; RING_COLS]; RING_LINES];
+static mut RING_COLORS: [[u8; RING_COLS]; RING_LINES] = [[7; RING_COLS]; RING_LINES];
+static mut RING_LEN: [u8; RING_LINES] = [0; RING_LINES];
+static mut RING_N: usize = 0;
+static mut RING_HEAD: usize = 0;
+static mut LINE_CHARS: [u8; RING_COLS] = [0; RING_COLS];
+static mut LINE_COLORS: [u8; RING_COLS] = [7; RING_COLS];
+static mut LINE_LEN: usize = 0;
+static mut VIEW_OFFSET: usize = 0;
+
+fn ring_push_line() {
+    unsafe {
+        let head = RING_HEAD % RING_LINES;
+        RING_LEN[head] = LINE_LEN.min(RING_COLS) as u8;
+        RING_CHARS[head] = LINE_CHARS;
+        RING_COLORS[head] = LINE_COLORS;
+        RING_HEAD = (RING_HEAD + 1) % RING_LINES;
+        if RING_N < RING_LINES { RING_N += 1; }
+        LINE_LEN = 0;
+        let mut i = 0;
+        while i < RING_COLS { LINE_CHARS[i] = 0; i += 1; }
+    }
+}
+
+/// (view_offset_lines, stored_lines) for gate receipts.
+pub fn scrollback_info() -> (usize, usize) {
+    unsafe { (VIEW_OFFSET, RING_N) }
+}
+
+/// delta > 0 scrolls back (older), delta < 0 returns toward live.
+pub fn scrollback(delta: i32) {
+    unsafe {
+        let max = RING_N;
+        let cur = VIEW_OFFSET;
+        let next = if delta < 0 { cur.saturating_sub((-delta) as usize) }
+                   else { (cur + delta as usize).min(max) };
+        VIEW_OFFSET = next;
+    }
+    with_console(|c| c.redraw_right());
+}
+
+/// Return to the live bottom view (called on the first typed character).
+pub fn scroll_to_live() {
+    if unsafe { VIEW_OFFSET } != 0 {
+        unsafe { VIEW_OFFSET = 0; }
+        with_console(|c| c.redraw_right());
+    }
+}
+
+pub fn init(fb: &'static mut FrameBuffer) {
+    let info = fb.info();
+    let buf = fb.buffer_mut();
+    unsafe {
+        CONSOLE = Some(FbConsole {
+            ptr: buf.as_mut_ptr(),
+            len: buf.len(),
+            width: info.width,
+            height: info.height,
+            stride: info.stride,
+            bpp: info.bytes_per_pixel,
+            format: info.pixel_format,
+            origin_x: SPLIT_X,
+            origin_y: 0,
+            width_px: info.width.saturating_sub(SPLIT_X),
+            height_px: info.height,
+            origin_col: SPLIT_X / CELL_W_PX,
+            origin_row: 0,
+            col: SPLIT_X / font::WIDTH,
+            row: 0,
+            fg: LIGHT_GREEN,
+            bg: BLACK,
+        });
+    }
+}
+
+pub fn init_split() {
+    with_console(|c| {
+        c.origin_x = SPLIT_X; c.width_px = c.width.saturating_sub(SPLIT_X); c.origin_y = 0; c.height_px = c.height;
+        c.origin_col = SPLIT_X / CELL_W_PX; c.origin_row = 0; c.col = c.origin_col; c.row = 0;
+    });
+    clear_right();
+    draw_left_border();
+}
+
+pub fn clear_all() {
+    with_console(|c| {
+        for y in 0..c.height {
+            for x in 0..c.width { c.put_pixel(x, y, BLACK); }
+        }
+    });
+}
+
+pub fn clear_right() {
+    with_console(|c| {
+        for y in 0..c.height {
+            for x in SPLIT_X..c.width { c.put_pixel(x, y, BLACK); }
+        }
+        c.col = c.origin_col; c.row = 0;
+    });
+}
+
+pub fn clear_left_canvas() {
+    with_console(|c| {
+        for y in 8..c.height.saturating_sub(8) {
+            for x in 8..SPLIT_X.saturating_sub(8) { c.put_pixel(x, y, BLACK); }
+        }
+    });
+    draw_left_border();
+}
+
+fn draw_left_border() {
+    with_console(|c| {
+        let max_x = SPLIT_X.saturating_sub(1);
+        let max_y = c.height.saturating_sub(1);
+        for x in 0..SPLIT_X { c.put_pixel(x,0, LIGHT_CYAN); c.put_pixel(x,1, CYAN); c.put_pixel(x,max_y-1,CYAN); c.put_pixel(x,max_y,LIGHT_CYAN); }
+        for y in 0..c.height { c.put_pixel(0,y,LIGHT_CYAN); c.put_pixel(1,y,CYAN); c.put_pixel(max_x-1,y,CYAN); c.put_pixel(max_x,y,LIGHT_CYAN); }
+    });
+}
+
+pub fn clear() {
+    with_console(|c| {
+        c.col = c.origin_col;
+        c.row = c.origin_row;
+        for y in c.origin_y..c.origin_y + c.height_px {
+            for x in c.origin_x..c.origin_x + c.width_px {
+                c.put_pixel(x, y, c.bg);
+            }
+        }
+    });
+}
+
+pub fn set_color(fg: Color, bg: Color) {
+    with_console(|c| { c.fg = fg; c.bg = bg; });
+}
+
+pub fn width() -> usize { with_console(|c| c.width) }
+pub fn height() -> usize { with_console(|c| c.height) }
+
+pub fn cursor_state() -> (usize, usize, usize, usize) {
+    unsafe {
+        // Raw pointer avoids creating a shared reference directly to a `static mut`,
+        // which Rust 2024's static_mut_refs lint rejects.
+        let p: *const Option<FbConsole> = &raw const CONSOLE;
+        match &*p {
+            Some(c) => (c.col, c.row, c.origin_col, c.origin_row),
+            None => (0, 0, 0, 0),
+        }
+    }
+}
+
+pub fn plot(x: isize, y: isize, color: u8) {
+    let c = palette(color);
+    with_console(|fb| {
+        if x >= 8 && y >= 8 && x < (SPLIT_X as isize - 8) && y < (fb.height as isize - 8) {
+            fb.put_pixel(x as usize, y as usize, c);
+        }
+    });
+}
+
+pub fn clear_canvas() { clear_left_canvas(); }
+
+fn crc32_update(crc: &mut u32, b: u8) { *crc ^= b as u32; for _ in 0..8 { let lsb = *crc & 1; *crc >>= 1; if lsb != 0 { *crc ^= 0xEDB8_8320; } } }
+
+pub fn left_canvas_crc32() -> u32 {
+    let mut crc: u32 = 0xFFFF_FFFF;
+    with_console(|fb| {
+        for y in 8..712usize {
+            for x in 8..632usize {
+                let c = fb.get_color(x, y);
+                crc32_update(&mut crc, c.0);
+                crc32_update(&mut crc, c.1);
+                crc32_update(&mut crc, c.2);
+            }
+        }
+    });
+    !crc
+}
+
+pub fn plot_line(x0: isize, y0: isize, x1: isize, color: u8) {
+    let c = palette(color);
+    with_console(|fb| {
+        let mut x = x0; let y = y0;
+        let dx = if x1 > x0 { 1 } else { -1 };
+        while x != x1 {
+            if x >= 8 && y >= 8 && x < (SPLIT_X as isize - 8) && y < (fb.height as isize - 8) {
+                fb.put_pixel(x as usize, y as usize, c);
+            }
+            x += dx;
+        }
+    });
+}
+
+fn palette(idx: u8) -> Color {
+    match idx & 15 {
+        0 => BLACK, 1 => BLUE, 2 => GREEN, 3 => CYAN, 4 => RED, 5 => MAGENTA, 6 => BROWN, 7 => LIGHT_GRAY,
+        8 => DARK_GRAY, 9 => LIGHT_BLUE, 10 => LIGHT_GREEN, 11 => LIGHT_CYAN, 12 => LIGHT_RED, 13 => LIGHT_MAGENTA, 14 => YELLOW, _ => WHITE,
+    }
+}
+
+/// 16-entry table of palette colors (matches `palette(idx)` for idx 0..15). Used by `color_to_idx`.
+pub const PALETTE_16: [Color; 16] = [
+    BLACK, BLUE, GREEN, CYAN, RED, MAGENTA, BROWN, LIGHT_GRAY,
+    DARK_GRAY, LIGHT_BLUE, LIGHT_GREEN, LIGHT_CYAN, LIGHT_RED, LIGHT_MAGENTA, YELLOW, WHITE,
+];
+
+/// Inverse of `palette()`: return 0..15 if `c` exactly matches a palette entry, else 0 (BLACK).
+/// Framebuffer is RGB/BGR/U8 via `PixelFormat` in `FbConsole::get_color`; we match on the
+/// `Color` `get_color` already produced (RGB order normalized), not raw framebuffer bytes.
+pub fn color_to_idx(c: Color) -> u8 {
+    let mut i = 0usize;
+    while i < 16 {
+        let p = PALETTE_16[i];
+        if p.0 == c.0 && p.1 == c.1 && p.2 == c.2 { return i as u8; }
+        i += 1;
+    }
+    0
+}
+
+/// Read framebuffer pixel at `(x,y)` -> 16-color palette index (0..15), matching `palette()`.
+/// Respects `PixelFormat::{Rgb,Bgr,U8}` already handled in `FbConsole::get_color`.
+/// Returns 0 if out of bounds. Inverse uses `color_to_idx`.
+/// Return current framebuffer `PixelFormat` (Rgb / Bgr / U8). None if no console.
+pub fn fmt() -> Option<PixelFormat> { with_console(|fb| Some(fb.format)) }
+
+pub fn peek(x: isize, y: isize) -> u8 {
+    if x < 0 || y < 0 { return 0; }
+    let xu = x as usize; let yu = y as usize;
+    with_console(|fb| {
+        if xu >= fb.width || yu >= fb.height { return 0; }
+        let c = fb.get_color(xu, yu);
+        color_to_idx(c)
+    })
+}
+
+/// Draw one ASCII glyph on the left canvas using a 0..15 palette index.
+/// Used by JIT host(10, ascii, x, y, color) and by the `say` banner.
+pub fn draw_char_at(x: isize, y: isize, ascii: u8, color: u8) {
+    if x < 8 || y < 8 || x >= (SPLIT_X as isize - 8 * GLYPH_SCALE as isize) || y >= 704 { return; }
+    let ch = if ascii >= 32 && ascii <= 126 { ascii } else { b'?' };
+    let buf = [ch];
+    if let Ok(s) = core::str::from_utf8(&buf) {
+        draw_text(x as usize, y as usize, s, palette(color));
+    }
+}
+
+pub fn draw_text(x: usize, y: usize, text: &str, color: Color) {
+    with_console(|c| {
+        for (i, ch) in text.bytes().enumerate() {
+            let glyph = font::glyph(ch);
+            let x0 = x + i * CELL_W_PX;
+            for (dy, bits) in glyph.iter().enumerate() {
+                for dx in 0..font::WIDTH {
+                    if (bits >> (7 - dx)) & 1 == 1 {
+                        for sy in 0..GLYPH_SCALE {
+                            for sx in 0..GLYPH_SCALE {
+                                c.put_pixel(x0 + dx * GLYPH_SCALE + sx, y + dy * GLYPH_SCALE + sy, color);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    });
+}
+
+pub fn puts(text: &str) {
+    for b in text.bytes() {
+        put_char(b);
+    }
+}
+
+pub fn put_char(ch: u8) {
+    with_console(|c| c.put_char(ch));
+}
+
+pub fn backspace() {
+    with_console(|c| {
+        if c.col > 0 {
+            c.col -= 1;
+        } else if c.row > 0 {
+            c.row -= 1;
+            c.col = c.cols().saturating_sub(1);
+        } else {
+            return;
+        }
+        c.draw_char(b' ', c.col, c.row);
+    });
+}
+
+fn with_console<R>(f: impl FnOnce(&mut FbConsole) -> R) -> R {
+    unsafe {
+        // Access through a raw pointer so no `&mut` reference is taken directly
+        // to the `static mut` (Rust 2024 static_mut_refs compatibility).
+        let p: *mut Option<FbConsole> = &raw mut CONSOLE;
+        let c = (*p).as_mut().expect("console not initialized");
+        f(c)
+    }
+}
+
+impl FbConsole {
+    fn cols(&self) -> usize { (self.origin_x + self.width_px) / CELL_W_PX }
+    fn rows(&self) -> usize { (self.origin_y + self.height_px) / LINE_PITCH_PX }
+
+    fn get_color(&self, x: usize, y: usize) -> Color {
+        unsafe {
+            let off = y * self.stride * self.bpp + x * self.bpp;
+            let p = self.ptr.add(off);
+            let mut c = Color(0, 0, 0);
+            match self.format {
+                PixelFormat::Rgb => { c.0 = *p; c.1 = *p.add(1); c.2 = *p.add(2); }
+                PixelFormat::Bgr => { c.2 = *p; c.1 = *p.add(1); c.0 = *p.add(2); }
+                PixelFormat::U8 => { let v = *p; c.0 = v; c.1 = v; c.2 = v; }
+                _ => { c.0 = *p; c.1 = *p.add(1); c.2 = *p.add(2); }
+            }
+            c
+        }
+    }
+
+    fn put_pixel(&mut self, x: usize, y: usize, color: Color) {
+        if x >= self.width || y >= self.height { return; }
+        let off = y * self.stride * self.bpp + x * self.bpp;
+        if off + self.bpp > self.len { return; }
+        let Color(r, g, b) = color;
+        unsafe {
+            let p = self.ptr.add(off);
+            match self.format {
+                PixelFormat::Rgb => { *p = r; *p.add(1) = g; *p.add(2) = b; }
+                PixelFormat::Bgr => { *p = b; *p.add(1) = g; *p.add(2) = r; }
+                PixelFormat::U8 => { *p = (r / 3 + g / 3 + b / 3); }
+                _ => { *p = r; *p.add(1) = g; *p.add(2) = b; }
+            }
+            if self.bpp >= 4 { *p.add(3) = 0; }
+        }
+    }
+
+    fn draw_char(&mut self, ch: u8, col: usize, row: usize) {
+        let glyph = font::glyph(ch);
+        let x0 = col * CELL_W_PX;
+        let y0 = row * LINE_PITCH_PX;
+        for (dy, bits) in glyph.iter().enumerate() {
+            for dx in 0..8 {
+                let on = (bits >> (7 - dx)) & 1 == 1;
+                let color = if on { self.fg } else { self.bg };
+                for sy in 0..GLYPH_SCALE {
+                    for sx in 0..GLYPH_SCALE {
+                        self.put_pixel(x0 + dx * GLYPH_SCALE + sx, y0 + dy * GLYPH_SCALE + sy, color);
+                    }
+                }
+            }
+        }
+    }
+
+    fn newline(&mut self) {
+        self.col = self.origin_col;
+        self.row += 1;
+        if self.row >= self.rows() {
+            self.scroll_up();
+            self.row = self.rows().saturating_sub(1);
+        }
+    }
+
+    fn scroll_up(&mut self) {
+        let row_h = LINE_PITCH_PX;
+        let rows = self.rows();
+        if rows <= 1 { return; }
+        for row in self.origin_row..rows-1 {
+            let src_y = (row + 1) * row_h;
+            let dst_y = row * row_h;
+            for dy in 0..row_h {
+                for x in self.origin_x..self.origin_x + self.width_px {
+                    let off_src = (src_y + dy) * self.stride * self.bpp + x * self.bpp;
+                    let off_dst = (dst_y + dy) * self.stride * self.bpp + x * self.bpp;
+                    if off_src + self.bpp <= self.len && off_dst + self.bpp <= self.len {
+                        unsafe {
+                            for b in 0..self.bpp { *self.ptr.add(off_dst+b) = *self.ptr.add(off_src+b); }
+                        }
+                    }
+                }
+            }
+        }
+        let last = rows.saturating_sub(1);
+        for dy in 0..row_h {
+            let y = last * row_h + dy;
+            if y >= self.height { continue; }
+            for x in self.origin_x..self.origin_x + self.width_px { self.put_pixel(x, y, self.bg); }
+        }
+    }
+
+    fn redraw_right(&mut self) {
+        // Clear only the right pane pixels (keep the left canvas untouched).
+        let mut y = 0usize;
+        while y < self.height {
+            let mut x = SPLIT_X;
+            while x < self.width { self.put_pixel(x, y, self.bg); x += 1; }
+            y += 1;
+        }
+        let visible = self.rows();
+        let (offset, total) = unsafe { (VIEW_OFFSET.min(RING_N), RING_N) };
+        let end = total - offset;
+        let start = end.saturating_sub(visible);
+        let oldest = unsafe { if RING_N < RING_LINES { 0 } else { RING_HEAD } };
+        let mut row = self.origin_row;
+        let mut i = start;
+        while i < end && row < visible {
+            let idx = (oldest + i) % RING_LINES;
+            let len = unsafe { RING_LEN[idx] as usize };
+            let mut j = 0usize;
+            while j < len {
+                let ch = unsafe { RING_CHARS[idx][j] };
+                if ch != 0 {
+                    let old_fg = self.fg;
+                    self.fg = palette(unsafe { RING_COLORS[idx][j] });
+                    self.draw_char(ch, self.origin_col + j, row);
+                    self.fg = old_fg;
+                }
+                j += 1;
+            }
+            row += 1;
+            i += 1;
+        }
+        if offset == 0 {
+            let len = unsafe { LINE_LEN };
+            let mut j = 0usize;
+            while j < len {
+                let ch = unsafe { LINE_CHARS[j] };
+                if ch != 0 {
+                    let old_fg = self.fg;
+                    self.fg = palette(unsafe { LINE_COLORS[j] });
+                    self.draw_char(ch, self.origin_col + j, row);
+                    self.fg = old_fg;
+                }
+                j += 1;
+            }
+            self.row = row;
+            self.col = self.origin_col + len;
+        } else {
+            self.row = visible.saturating_sub(1);
+            self.col = self.origin_col;
+        }
+    }
+
+    fn put_char(&mut self, ch: u8) {
+        match ch {
+            b'\n' => { ring_push_line(); self.newline(); }
+            b'\r' => self.col = 0,
+            0x08 => {
+                if self.col > self.origin_col { self.col -= 1; }
+                else if self.row > self.origin_row { self.row -= 1; self.col = self.cols().saturating_sub(1); }
+                unsafe { if LINE_LEN > 0 { LINE_LEN -= 1; LINE_CHARS[LINE_LEN] = 0; } }
+                let col = self.col; let row = self.row;
+                self.draw_char(b' ', col, row);
+            },
+            0x20..=0x7e => {
+                if self.col >= self.cols() { ring_push_line(); self.newline(); }
+                let col = self.col;
+                let row = self.row;
+                unsafe {
+                    if LINE_LEN < RING_COLS {
+                        LINE_CHARS[LINE_LEN] = ch;
+                        LINE_COLORS[LINE_LEN] = color_to_idx(self.fg);
+                        LINE_LEN += 1;
+                    }
+                }
+                self.draw_char(ch, col, row);
+                self.col += 1;
+            }
+            _ => {}
+        }
+    }
+}

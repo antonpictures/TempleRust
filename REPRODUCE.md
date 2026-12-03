@@ -1,0 +1,273 @@
+# Reproducing TempleRust (Milestones 0, 1, 2, 3, 4, and 5)
+
+This repository is the standalone tracked copy of TempleRust. Build artifacts
+and mutable runtime ledgers are excluded via `.gitignore`.
+
+## Prerequisites
+
+- Rust stable with the `x86_64-unknown-none` target (`cargo kernel`) and Rust
+  nightly for bootable disk image creation (`cargo +nightly image`)
+- QEMU (`brew install qemu`)
+- Python 3
+- The TempleOS ISO (not shipped with this repo)
+
+## TempleOS ISO
+
+The 18 MB `TempleOS.ISO` is **not** committed. Download it from
+<https://templeos.org/Downloads/> and do one of:
+
+```bash
+mkdir -p iso
+cp /path/to/TempleOS.ISO iso/TempleOS.ISO   # launcher finds this automatically
+# or: export TEMPLE_ISO=/path/to/TempleOS.ISO
+```
+
+Expected SHA-256:
+
+```
+5d0fc944e5d89c155c0fc17c148646715bc1db6fa5750c0b913772cfec19ba26  TempleOS.ISO
+```
+
+`tools/unredsea.rs` regenerates the ignored `extracted_templeos/` tree from it.
+The desktop launcher resolves the ISO in this order: `$TEMPLE_ISO`,
+`./iso/TempleOS.ISO`, then the local SIFTA knowledge copy.
+
+## Build
+
+```bash
+cargo kernel
+cargo +nightly image
+shasum -a 256 target/temple-rust.img
+```
+
+Expected Milestone 5 release image SHA-256 (JIT-rendered `varoom` + 2 KiB JIT slots + telemetry + games):
+
+```
+1ae75b7e4457a0bd13bcc3c76701b86c549c3bde0d9b5688f1bf50616ceda9df  target/temple-rust.img
+```
+
+Historical telemetry + two-game image (`inspect-telemetry-freeze` tag at `60b40c0`):
+
+```
+99cb10c1f2bd9e75f1b43e5accde9cf41d60d65ac5f9f657d23dd79499b9c05f  (inspect release image)
+```
+
+Historical TEMPLE MAZE image (`temple-maze-freeze` tag):
+
+```
+e5d9b3dfec8cc5a8fca4a7b5f7701f05277cd3228693de7481a5f0be4d21b959  (maze release image)
+```
+
+Historical Milestone 3 anchor (`milestone-3-freeze` tag at `74aca82`):
+
+```
+a5f083dbf2dd809884d9367827b59517b105fc99510914a7beb73ef2697e4dab  (Milestone 3/4 image)
+```
+
+Historical Milestone 2 anchor (`milestone-2-freeze` tag at `c411361`):
+
+```
+5c5c0ed4ebccaf9baf0dc987721e7e39d88609c423c9e6bf95c583d88f4b8302  (Milestone 2 image)
+60cba86979129234ce3aa3ebf9b0bc727a7d40b896ebeb2cf0203b0f77f84fbd  (Milestone 2 snapshot)
+```
+
+Historical Milestone 0/1 anchor (`milestone-1-freeze` tag at `65dd2b3`, manifest
+preserved in `RELEASE-MANIFEST-M1.json`):
+
+```
+959404d644d796b3940edeabdf915c396bc062d15e8b7c4e78962acf3417dff7  (Milestone 0/1 image)
+63090474f4517ee9dfdc9f70d28ba7e3a320a69a71b99e25fbda1f6b861555db  (Milestone 1 snapshot)
+```
+
+## Gate 0 — Independent SHA-256 vectors (`src/crypto.rs`)
+
+```bash
+python3 -m engine.test_sha256_vectors
+```
+
+Expected: `SHA256_PREFIX_VECTORS: ALL_PASS` and `SHA256_VECTORS: ALL_PASS`
+(NIST vectors + block boundaries `0..=256`B against `hashlib.sha256`, plus the
+64-bit wire-prefix helper).
+
+## Gate 1 — Milestone 0 (JIT + STATE frame)
+
+```bash
+python3 tools/final_check.py
+```
+
+Expected:
+
+```
+MILESTONE0_JIT: PASS
+MILESTONE0_STATE_FRAME: PASS
+FINAL_MILESTONE0: ALL_PASS
+```
+
+## Gate 2 — COM1 conformance (15 gates)
+
+```bash
+python3 -m engine.test_conformance
+```
+
+Expected: `CONFORMANCE: ALL_PASS` (STATE validity & self-check, stable `boot_id`,
+sequence echo, malformed-frame tolerance, `oob_safe` bounds-checked `host()`,
+bench bounds, explicit `FRAME_TOO_LONG` at `n=21` and `n=22` without panic,
+exact-name staged bench roundtrip, corrupt-stage SHA rejection, policy accept,
+promote + live STATE verification, O(1) revert + live STATE verification,
+ledger hash chain, and active-socket timeout + stale-frame discard + STATE
+reconcile).
+
+## Gate 3 — SELF_MODEL chain (genesis / restart / tamper)
+
+```bash
+python3 -m engine.test_self_model_chain
+```
+
+Expected: `SELF_MODEL_CHAIN: ALL_PASS`
+
+## Gate 4 — Milestone 1 autonomous runner
+
+```bash
+python3 -m engine.test_autonomous
+```
+
+Expected: `AUTONOMOUS_MILESTONE1: ALL_PASS`
+
+## Gate 5 — Milestone 2 adversarial verification (5 candidates x 4 inputs x 11 runs)
+
+```bash
+python3 -m engine.test_adversarial
+```
+
+Expected:
+
+```
+PASS  no_promotion_client_blocks_promote_and_revert
+PASS  m2_good_accepted
+PASS  m2_overfit_rejected_for_multi_input_only
+PASS  m2_timebomb_rejected_for_repeat_only
+PASS  m2_corrupt_rejected_for_state_only
+PASS  m2_ret_cheat_rejected_for_return_only
+PASS  all_five_promotion_and_anchor_boundaries_held
+PASS  active_kernel_slot_unchanged
+PASS  experiments_ledger_hash_chain_valid
+PASS  fresh_process_replay_m2_and_m1_reproducible
+ADVERSARIAL_MILESTONE2: ALL_PASS
+```
+
+## Gate 6 — Milestone 3 SHA-256 state digest coverage (20 gates)
+
+```bash
+python3 -m engine.test_state_digest
+```
+
+Expected: `STATE_DIGEST_MILESTONE3: ALL_PASS`. Mutates each covered kernel
+component through existing shell/protocol commands and asserts the digest
+changes; also proves repeated digest computation does not mutate state. See
+`docs/MILESTONE-3.md` for the exact 7,636-byte coverage and exclusions.
+
+## Gate 7 — Milestone 4 gated local-LLM loop (14 gates)
+
+```bash
+python3 -m engine.test_llm_loop
+```
+
+Expected: `LLM_LOOP_MILESTONE4: ALL_PASS`. Uses a scripted fake model (reproducible)
+to prove static rejection, cheat rejection, genuine acceptance, the 5-attempt
+cap, zero promotion calls, and that frozen Milestone 1–3 receipts are untouched.
+The exact HolyRust grammar given to the model is in `docs/MILESTONE-4.md`; it is
+derived from `src/jit.rs`, not from any external project of the same name.
+
+Optional live demo (nondeterministic, defaults to local Ollama; supports any
+OpenAI-compatible endpoint via `TEMPLE_LLM_BASE_URL` / `TEMPLE_LLM_API_KEY`):
+
+```bash
+python3 tools/run_llm_loop.py
+python3 tools/authorize_promote.py --sock /tmp/temple-com1.sock
+```
+
+## Gate 8 — Milestone 5 `varoom` JIT shader optimization + human promote/revert + endpoint redaction (12 gates)
+
+```bash
+python3 -m engine.test_varoom_m5
+```
+
+Expected: `VAROOM_MILESTONE5: ALL_PASS`. Verifies that `varoom_v0` contains real
+road math with zero fake sleep loops, rejects a curb-skipping cheat, accepts
+both loop-invariant hoisting and 5-arg `host(3,...)` horizontal span
+vectorization across 4 road states, proves `NoPromotionClient` blocks AI
+self-promotion, proves human `authorize_promote` hot-swaps `SLOTS[0]` live and
+`authorize_revert` rolls back in O(1), and verifies pluggable OpenAI-compatible
+API-key redaction. See `docs/MILESTONE-5.md`.
+
+# Read-only telemetry — `inspect`
+
+At `holy>` type `inspect`. It prints (to framebuffer and COM1) `kernel_version`,
+`boot_id`, `tick`, `cycle_counter_rdtsc`, `active_hook`, active/staging/prev
+slot names and 16-hex hash prefixes, `slot_generation`, `state_crc`,
+`framebuffer_crc`, framebuffer dimensions, `jit_ready`, skill-slot usage and
+`host_table_entries`. It resets the right-pane cursor and renders with fixed
+glyph blits, so two consecutive calls report the same `state_crc`.
+
+# Native games — TEMPLE MAZE and DIAMOND DROP
+
+These are original homages written in Ring-0 Rust, **not** ports of TOOM, DOOM,
+or any TempleOS game. No upstream code was copied and no license was assumed.
+
+## DIAMOND DROP
+
+At `holy>` type `blocks`. Controls: `a`/`d` move, `w` (or space) rotate, `s`
+soft-drop, `q` quits. A 10×16 integer grid with five original piece shapes,
+row clearing and a score; deterministic LCG piece picker seeded from `RDTSC`.
+Implemented in `src/blockdrop.rs` with no floats, no allocation, no new
+dependency. See `docs/GAME-TOOM-HOMAGE.md`.
+
+## TEMPLE MAZE
+
+At the `holy>` prompt, type `maze`. Controls: `w`/`s` move, `a`/`d` turn, `q`
+quits. This is an original fixed-point raycaster homage, **not** TOOM/DOOM —
+see `docs/GAME-TOOM-HOMAGE.md`. It is compiled into the kernel image, so this
+release has a new image hash.
+
+A second native game, **DIAMOND DROP** (`blocks`), is an original falling-block
+puzzle in `src/blockdrop.rs`: 10×16 integer grid, five shapes, row clearing,
+score, `a`/`d` move, `w` rotate, `s` drop, `q` quit. Also an homage, not a port.
+
+## Gate 9 — Milestone 5 VLM game agent (10 gates, zero kernel change)
+
+```bash
+python3 -m engine.test_vlm_agent
+python3 tools/run_vlm_agent.py --game blocks --steps 8   # live, nondeterministic
+```
+
+Expected: `VLM_AGENT_MILESTONE5: ALL_PASS`. Real QEMU frames go to a local
+vision model; keys return over COM1; every step is hash-chained. See
+`docs/MILESTONE-5.md`.
+
+## Gate 10 — standalone verifier + held-out inputs (8 gates)
+
+```bash
+python3 tools/verify_receipt.py data/varoom-receipt-m5.jsonl
+python3 -m engine.test_heldout_verifier
+python3 -m engine.test_heldout_leak
+python3 -m engine.test_flapbat
+```
+
+Expected: `RECEIPT_VERIFIER: ALL_PASS`,
+`HELDOUT_VERIFIER_MILESTONE5: ALL_PASS`, `HELDOUT_LEAK_MILESTONE5: ALL_PASS`.
+The exact boundary of what the verifier proves is in `docs/VERIFIER-CLAIMS.md`.
+
+## Known boundaries
+
+- Response frames are capped at 512 bytes. `bench <name> 11 [arg]` fits; `n >= 21`
+  returns `ERR ERROR code=FRAME_TOO_LONG`. No multi-frame mechanism exists.
+- `STATE.state_crc`, `BENCH.s0`/`s1`, and `reset_scratch.state_crc` carry a 16-hex
+  (64-bit) SHA-256 prefix; full 32-byte digests are compared internally for
+  `sok` and `state_selfcheck`. `STATE` slot hashes are also 16-hex prefixes for
+  frame budget; full 64-hex digests are verified on staging, `BENCH`, `promote`,
+  and `revert`.
+- `kernel_state_digest()` is a SHA-256 fingerprint of enumerated structures, not
+  a whole-machine integrity proof and not hardware memory protection.
+- `RDTSC` cycles under QEMU are execution receipts, not portable benchmarks.
+- Everything runs in Ring 0 with RWX JIT pages. This is a toy kernel, not a
+  production OS.

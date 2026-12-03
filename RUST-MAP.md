@@ -1,0 +1,103 @@
+# TempleRust — Rust file map
+
+Every Rust file shipped in this repository, grouped by role. 63 files, ~14.8k lines.
+Gate evidence: `verify.sh` r15-1 → `RESULT: ALL_PASS` (39 suites).
+
+Build artifacts (`target/`), the TempleOS ISO (`iso/`), the extracted filesystem
+(`extracted_templeos/`), mutable ledgers (`data/*.jsonl`) and the dead patch file
+(`attic/gr-primitives.rs`) are intentionally **not** uploaded.
+
+## Kernel core — `src/` (42 files)
+
+`no_std`, integer-only, no heap. Runs in ring 0.
+
+| File | What it does |
+|---|---|
+| `main.rs` | Kernel entry: framebuffer console and shell bring-up |
+| `shell.rs` | Ring-0 shell — console + PS2 keyboard, COM1 mirror, all commands (`tree`, `dir`, `doc`, games) |
+| `console.rs` | Linear framebuffer console, TempleOS 16-color palette, zero-heap scrollback |
+| `font.rs` | 8x8 bitmap font, ASCII 0x20–0x7E |
+| `serial.rs` | COM1 serial logger — the ring-0 black box |
+| `proto.rs` | COM1 protocol v1: `@TH1` → `@TR1` with CRC-32 |
+| `keyboard.rs` | PS2 scancode-set-1 polling keyboard, handles 0xE0 prefix |
+| `mouse.rs` | PS2 AUX mouse polling, deterministic COM1 receipts |
+| `msg.rs` | TempleOS-style fixed-ring message queue |
+| `idt.rs` | Minimal x86-64 IDT: catches #UD/#GP/#PF/#DF, records fault vector, warm reboot |
+| `recovery.rs` | Crash flight recorder in CMOS/RTC NVRAM (survives warm reset) |
+| `hooks.rs` | Atomic kernel hook table for live hot-patching |
+| `slots.rs` | Boot id, verified staging, atomic slot swaps, state CRC-32 |
+| `telemetry.rs` | Read-only kernel telemetry for `holy> inspect` |
+| `crypto.rs` | CRC-32, SHA-256 and hex helpers — zero alloc, zero float |
+| `vga.rs` | Planar VGA 640x480 16-color, port IO skeleton |
+| `audio.rs` | PC speaker 8254 PIT channel 2 square wave |
+| `homeostasis.rs` | Computational homeostasis: integer drives, no heap or floats |
+| `afteregypt.rs` | AfterEgypt — Mount Horeb / Burning Bush God-bit oracle |
+| `boot_greeting.rs` | Boot greeting, generated locally by `tools/gen_boot_greeting.py` |
+| `jit.rs` | HolyRust JIT: tiny expression compiler → x86-64 machine code |
+| `reflex.rs` | Two weight-table mechanisms, pure integer `no_std` |
+| `llama.rs` | TempleLlama TLMA4 — multi-layer fixed-point causal transformer in ring 0 |
+| `presets.rs` | Built-in frame presets plus the TEMPLE MAZE raycaster |
+| `doldoc.rs` | In-kernel DolDoc parser and left-canvas renderer |
+| `varoom.rs` | Playable pseudo-3D road racer driven by a live JIT slot |
+| `pong.rs` | Two-paddle integer game |
+| `flapbat.rs` | One-key gravity/obstacle game |
+| `tictactoe.rs` | 3x3 integer game |
+| `blockdrop.rs` | DIAMOND DROP falling-block puzzle |
+| `doodle.rs` | RDTSC-seeded procedural sprite generator |
+| `holyc/mod.rs` | HolyC runtime module root |
+| `holyc/slice1_math.rs` | Integer math matching Terry's `KernelB.HH` semantics |
+| `holyc/string.rs` | HolyC string and memory runtime |
+| `gr/mod.rs` | Gr 2D/3D integer-only vector graphics engine, translated from `AdamGrGr.HH` et al. |
+| `gr/sprite.rs` | Authentic TempleOS CSprite binary plotter (`GrSpritePlot.HC`) |
+| `fs/mod.rs` | Filesystem module root |
+| `fs/redsea.rs` | No-alloc RedSea (TempleOS filesystem) reader, verified against the ISO |
+| `fs/arc_lzw.rs` | Terry Davis Arc LZW (`.Z`) decompressor, no-alloc |
+| `drivers/mod.rs` | Drivers module root |
+| `drivers/ata.rs` | Bare-metal ATA PIO driver, LBA28 READ SECTORS |
+
+## Binaries — `src/bin/` (4 files)
+
+| File | What it does |
+|---|---|
+| `temple_bridge.rs` | Native host bridge (3.1k lines): camera, microphone and Ollama cortex ↔ ring-0 OS over COM1 |
+| `cortex_hud.rs` | Floating borderless desktop HUD — talking face and persistent subtitles (egui) |
+| `make_image.rs` | Host tool: kernel ELF → bootable BIOS disk image (`cargo image`) |
+| `test_reflex.rs` | Reflex probe binary |
+
+## Host tools — `tools/` (17 files)
+
+Host-side, `std`, outside the kernel. Probes and differential test gates.
+
+| File | What it does |
+|---|---|
+| `unredsea.rs` | Full-tree RedSea extractor — the proven working version |
+| `redsea_probe.rs` | Host probe reading the ISO through a plain file |
+| `m2_walk_probe.rs` | Recursive RedSeaFs walk, diffed against `unredsea` output |
+| `holyc2rust.rs` | Minimal HolyC → Rust transpiler (lexer/parser/codegen skeleton) |
+| `doldoc_gate.rs` | DolDoc parser gate on `RedSea.DD` |
+| `doldoc_render_gate.rs` | DolDoc renderer gate — plain text + 16-color, checkable output |
+| `doldoc_edge_cases.rs` | DolDoc tricky-pattern gate from `DocDolDocOverview.DD` |
+| `gr_circle_gate.rs` | Midpoint circle point-set gate |
+| `gr_ellipse_gate.rs` | Two-region midpoint ellipse gate |
+| `gr_flood_fill_gate.rs` | Flood-fill correctness gate |
+| `gr_math_gate.rs` | M4 graphics math gate (separate `std` crate) |
+| `gr_primitives_gate.rs` | `gr_line` / `gr_plot` coordinate gate |
+| `gr_regpoly_gate.rs` | Regular-polygon vertex/symmetry gate |
+| `m5_slice1_gate.rs` | M5 differential gate for 5 pure integer math functions |
+| `m5_slice2_gate.rs` | HolyC string/runtime truth-vector gate |
+| `m5_slice3_gate.rs` | Transpiler lexer/parser/codegen gate |
+| `m5_slice4_gate.rs` | No-trig integer transpiler gate |
+
+## Tests — 1 file
+
+| File | What it does |
+|---|---|
+| `tests/filesystem_tests.rs` | Filesystem tests against the extracted TempleOS tree with a mock block device |
+
+## Non-Rust support
+
+- `engine/*.py` — the 30 `test_*.py` gate suites `verify.sh` runs, plus the LLM/vision
+  experiment loop (`autonomous.py`, `llm_loop.py`, `vlm_agent.py`, `sense_bridge.py`, …).
+- `tools/*.py` — boot-greeting generator, capture, packaging and helper scripts.
+- `docs/` — milestone writeups, COM1 protocol, verifier claims, video guide.
+- `run.sh`, `verify.sh` — launcher and release gate (39 suites + image/manifest hashes).
