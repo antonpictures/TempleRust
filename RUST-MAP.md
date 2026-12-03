@@ -1,13 +1,13 @@
 # TempleRust — Rust file map
 
-Every Rust file shipped in this repository, grouped by role. 64 files, ~15.0k lines.
+Every Rust file shipped in this repository, grouped by role. 65 files, ~15.2k lines.
 Gate evidence: `verify.sh` r15-1 → `RESULT: ALL_PASS` (39 suites).
 
 Build artifacts (`target/`), the TempleOS ISO (`iso/`), the extracted filesystem
 (`extracted_templeos/`), mutable ledgers (`data/*.jsonl`) and the dead patch file
 (`attic/gr-primitives.rs`) are intentionally **not** uploaded.
 
-## Kernel core — `src/` (43 files)
+## Kernel core — `src/` (44 files)
 
 `no_std`, integer-only, no heap. Runs in ring 0.
 
@@ -54,7 +54,8 @@ Build artifacts (`target/`), the TempleOS ISO (`iso/`), the extracted filesystem
 | `fs/arc_lzw.rs` | Terry Davis Arc LZW (`.Z`) decompressor, no-alloc |
 | `drivers/mod.rs` | Drivers module root |
 | `drivers/ata.rs` | Bare-metal ATA PIO driver, LBA28 READ SECTORS |
-| `stigmergy.rs` | Ring-0 biometric pheromone arena: 32-dim face + 26-dim voice integer templates, 16x12x4 evaporating spatial field, `host(11,chem,cell)` JIT accessor, cross-modal spoof scars |
+| `rtc.rs` | Ring-0 wall clock via MC146818 CMOS ports `0x70`/`0x71`: `YYYY-MM-DD HH:MM:SS`, epoch seconds, `host(12,...)` temporal accessor |
+| `stigmergy.rs` | Ring-0 biometric pheromone arena: 32-dim face + 26-dim variance-normalized voice, 16x12x4 evaporating spatial field, 60 FPS chemical heatmap painter, `host(11,chem,cell)` JIT accessor, cross-modal spoof scars, and a pheromone lease that gates Ring-0 self-modification |
 
 ## Binaries — `src/bin/` (4 files)
 
@@ -99,7 +100,7 @@ Host-side, `std`, outside the kernel. Probes and differential test gates.
 
 - `engine/*.py` — the 30 `test_*.py` gate suites `verify.sh` runs, plus the LLM/vision
   experiment loop (`autonomous.py`, `llm_loop.py`, `vlm_agent.py`, `sense_bridge.py`, …).
-- `tools/*.py` — boot-greeting generator, capture, packaging, `voiceprint_vec.py` (26 x i16 voice descriptor), `biometric_vault.py` (persistent multi-sample face/voice VLookup, mode 0600, mean vector replay at boot) and helper scripts.
+- `tools/*.py` — boot-greeting generator, capture, packaging, `voiceprint_vec.py` (26 x i16 variance-normalized voice descriptor: z-scores vs enrolled mean/std, rejects other speakers), `biometric_vault.py` (persistent multi-sample face/voice VLookup, mode 0600, mean vector replay at boot) and helper scripts.
 - `tools/retina_face.swift` — compiled with `swiftc -O` to `target/debug/retina_face`. Apple Vision face geometry → 32 x i16 integer descriptor; one frame in memory, discarded immediately. Pixels never enter QEMU.
 - `engine/test_stigmergy_hardware.py` — 40th gate suite: integer field math mirror, persistent VLookup mean-vector checks, and live ring-0 `enroll face` / `face` / `voice` / `stigmergy` receipts and spoof contradiction test.
 - `docs/` — milestone writeups, COM1 protocol, verifier claims, video guide.

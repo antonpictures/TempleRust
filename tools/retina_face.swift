@@ -43,7 +43,12 @@ let markReq = VNDetectFaceLandmarksRequest()
 let handler = VNImageRequestHandler(cgImage: img, options: [:])
 try? handler.perform([rectReq, markReq])
 
-guard let face = rectReq.results?.first else {
+// Ignore tiny/partial detections (posters, hands, edge artifacts). A real
+// face at this camera distance occupies a meaningful part of the frame.
+let candidates = (rectReq.results ?? []).filter { r in
+    r.boundingBox.width >= 0.10 && r.boundingBox.height >= 0.14
+}
+guard let face = candidates.first else {
     emit(0, 0, 0, [Int](repeating: 0, count: 32))
     exit(0)
 }

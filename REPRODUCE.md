@@ -27,7 +27,18 @@ face now             # live observation; deposits owner/stranger pheromone
 voice now            # live observation; cross-modal spoof check
 stigmergy            # ring-0 receipt: label, distances, field sums, cycles
 vlookup              # inspect persistent vault: samples + SHA-256
+heatmap on           # paint the 16x12 pheromone grid at ~60 FPS
+mood 0 100 0 1       # lfm3 mood register: decay_delta gain aura shield
+lease on             # kernel-enforced JIT lease (owner pheromone required)
 ```
+
+Commit 4 notes: `voiceprint_vec.py` now emits **variance-normalized** z-scores
+against `~/.sifta-logs/voiceprint.json`, so a different speaker in the room
+scores ~965 L1 while George scores near 0 (threshold 500). After upgrading,
+run `enroll voice` once to re-store the new-format template in the vault.
+Absence detection requires two consecutive missed frames (~6 s) so a dropped
+camera frame cannot falsely announce "I don't see you". `heatmap`, `mood` and
+`lease` are driven by the lfm3 subconscious loop every 2 s in normal mode.
 
 The face/voice templates are **persistent**: `tools/biometric_vault.py` keeps the
 last 3 samples per modality in `~/.sifta-logs/biometric_vault.json` (mode `0600`)
@@ -71,9 +82,10 @@ shasum -a 256 target/temple-rust.img
 Expected Milestone 5 release image SHA-256 (JIT-rendered `varoom` + 2 KiB JIT slots + telemetry + games):
 
 ```
-0b6ed6a735e6d7e2ee9a3b7bbd926ffa63a3be485c8434cd2bfed6fc42f8c75d  target/temple-rust.img  (r16b: absence + throttled decay + spoken absence)
+8809678b0416576619b15d50f193c2645dddf0ac49453f2c85359aaace2b4b92  target/temple-rust.img  (r17: CMOS RTC + temporal pheromones + clean heatmap)
 
-Historical anchors: r16b = 67c0d80877787332adc69c0325c6e34351da912f5842f32254388b905ede701c,
+Historical anchors: r17 = 0b6ed6a735e6d7e2ee9a3b7bbd926ffa63a3be485c8434cd2bfed6fc42f8c75d,
+r16b = 67c0d80877787332adc69c0325c6e34351da912f5842f32254388b905ede701c,
 r16 = e6b63a9b7873bf19415347b5bc6ca19289f1851d582781a4032873415b3c6dc4,
 r15 = 54f489f96006744cbda376fbdf27bb0b2bba9cbc37098652f9ce974b17ad9ab1,
 M5 = 1ae75b7e4457a0bd13bcc3c76701b86c549c3bde0d9b5688f1bf50616ceda9df.

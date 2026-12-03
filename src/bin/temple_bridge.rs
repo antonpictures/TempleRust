@@ -1258,6 +1258,24 @@ fn capture_vision_jpeg() -> Option<Vec<u8>> {
 static LAST_FACE_VEC: Mutex<Option<Vec<i32>>> = Mutex::new(None);
 /// Mirrors ring-0 `LAST_LABEL`: 0 unknown, 1 owner, 2 stranger.
 static STIG_LABEL: AtomicU8 = AtomicU8::new(0);
+// One dropped camera frame must not announce "I don't see you". Two consecutive
+// misses (~6 s at the 3 s daemon cadence) are required before `face none`.
+static FACE_MISSES: AtomicU8 = AtomicU8::new(0);
+
+fn stig_face_seen(stream_lock: &Arc<Mutex<UnixStream>>, x: i32, y: i32, jitter: i32, vec: &[i32]) {
+    FACE_MISSES.store(0, Ordering::Relaxed);
+    let nums = vec.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(" ");
+    let out = stig_send(stream_lock, &format!("face {} {} {} {}", x, y, jitter, nums));
+    if !out.trim().is_empty() { print!("{}", out); }
+}
+
+fn stig_face_missed(stream_lock: &Arc<Mutex<UnixStream>>) {
+    let n = FACE_MISSES.fetch_add(1, Ordering::Relaxed) + 1;
+    if n >= 2 {
+        let out = stig_send(stream_lock, "face none");
+        if !out.trim().is_empty() { print!("{}", out); }
+    }
+}
 
 fn note_stig_label(out: &str) {
     if out.contains("label=OWNER") { STIG_LABEL.store(1, Ordering::Relaxed); }
@@ -1318,6 +1336,56 @@ fn stig_capture_voice() -> Option<Vec<i32>> {
     let vec = stig_json_vec(&text)?;
     if vec.len() < 26 { return None; }
     Some(vec)
+}
+
+fn parse_hex_field(s: &str, key: &str) -> Option<u64> {
+    let needle = format!("{}=", key);
+    let i = s.find(&needle)? + needle.len();
+    let rest = &s[i..];
+    let rest = rest.strip_prefix("0x").unwrap_or(rest);
+    let end = rest.find(|c: char| !c.is_ascii_hexdigit()).unwrap_or(rest.len());
+    u64::from_str_radix(&rest[..end], 16).ok()
+}
+
+/// Tier 1 — lfm3-omni subconscious at a calm ~2 s breath. Reads the ring-0
+/// pheromone state and modulates mood / aura; it never writes JIT code.
+fn mood_loop(stream_lock: Arc<Mutex<UnixStream>>) {
+    let model = env::var("TEMPLE_MOOD_MODEL").unwrap_or_else(|_| "lfm3-omni:latest".into());
+    loop {
+        thread::sleep(Duration::from_millis(2000));
+        if CORTEX_BUSY.load(Ordering::Relaxed) { continue; }
+        let state = stig_send(&stream_lock, "stigmergy");
+        let owner = parse_hex_field(&state, "owner").unwrap_or(0);
+        let stranger = parse_hex_field(&state, "stranger").unwrap_or(0);
+        let voice = parse_hex_field(&state, "voice").unwrap_or(0);
+        let spoof = parse_hex_field(&state, "spoof").unwrap_or(0);
+        let prompt = format!(
+            "Ring-0 chemicals: owner={} stranger={} voice={} spoof={} label={}. \
+             With no angle brackets and no explanation, reply with exactly one line in this form: \
+             MOOD 0 100 0 1  (four integers: decay -20..4, gain 10..400, aura 0 or 1, shield 0 or 1) \
+             or reply exactly: STEADY",
+            owner, stranger, voice, spoof, STIG_LABEL.load(Ordering::Relaxed)
+        );
+        if let Some(ans) = ask_ollama(&model, &prompt, HIPPOCAMPUS_SYSTEM_PROMPT) {
+            let clean = ans.trim().to_uppercase();
+            // Strict parser: reject the echoed placeholder text from the model.
+            if let Some(nums) = clean.strip_prefix("MOOD ") {
+                let parts: Vec<&str> = nums.split_whitespace().collect();
+                if parts.len() == 4 {
+                    let a = parts[0].parse::<i32>().ok();
+                    let b = parts[1].parse::<i32>().ok();
+                    let c = parts[2].parse::<i32>().ok();
+                    let d = parts[3].parse::<i32>().ok();
+                    if let (Some(a), Some(b), Some(c), Some(d)) = (a, b, c, d) {
+                        let line = format!("mood {} {} {} {}", a.clamp(-20, 4),
+                                           b.clamp(10, 400), c & 1, d & 1);
+                        let _ = stig_send(&stream_lock, &line); // quiet: no console spam
+                        println!("[MOOD] {}", line);
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn stig_send(stream_lock: &Arc<Mutex<UnixStream>>, line: &str) -> String {
@@ -1418,12 +1486,9 @@ fn stigmergy_console_cmd(goal: &str, stream_lock: &Arc<Mutex<UnixStream>>) {
                 let jitter = prev.map(|p| p.iter().zip(vec.iter()).map(|(a, b)| (a - b).abs()).sum::<i32>() / 32)
                     .unwrap_or(8);
                 *LAST_FACE_VEC.lock().unwrap() = Some(vec.clone());
-                let nums = vec.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(" ");
-                let out = stig_send(stream_lock, &format!("face {} {} {} {}", x, y, jitter, nums));
-                print!("{}", out);
+                stig_face_seen(stream_lock, x, y, jitter, &vec);
             } else {
-                let out = stig_send(stream_lock, "face none");
-                print!("{}", out);
+                stig_face_missed(stream_lock);
             }
         }
     }
@@ -1438,12 +1503,9 @@ fn stigmergy_daemon(stream_lock: Arc<Mutex<UnixStream>>) {
             let jitter = prev.map(|p| p.iter().zip(vec.iter()).map(|(a, b)| (a - b).abs()).sum::<i32>() / 32)
                 .unwrap_or(8);
             *LAST_FACE_VEC.lock().unwrap() = Some(vec.clone());
-            let nums = vec.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(" ");
-            let out = stig_send(&stream_lock, &format!("face {} {} {} {}", x, y, jitter, nums));
-            if !out.trim().is_empty() { print!("{}", out); }
+            stig_face_seen(&stream_lock, x, y, jitter, &vec);
         } else {
-            let out = stig_send(&stream_lock, "face none");
-            if !out.trim().is_empty() { print!("{}", out); }
+            stig_face_missed(&stream_lock);
         }
         if let Some(vec) = stig_capture_voice() {
             let nums = vec.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(" ");
@@ -1746,6 +1808,10 @@ fn novelty_cortex_wakeup(
     let now = now_millis();
     let last = LAST_CORTEX_WAKEUP_MS.load(Ordering::Relaxed);
     if now - last < 15_000 { return; }
+    // A motion/audio spike is not sight. Never claim "I see you..." when the
+    // ring-0 biometric label says nobody is in frame.
+    if STIG_LABEL.load(Ordering::Relaxed) == 0
+        && (reason.starts_with("SEE_CHANGE") || reason.contains("WAVE")) { return; }
     if reason.starts_with("HEAR_SPIKE") && EAR_GATE_ENABLED.load(Ordering::Relaxed) {
         let stub = env::var("TEMPLE_EAR_GATE_STUB").map(|v| v == "1").unwrap_or(false) || voice_stub();
         let (transcript, wav) = if stub {
@@ -2306,6 +2372,12 @@ fn main() {
     // Persistent VLookup: re-inject stored biometric means into the RAM-only
     // ring-0 vault so a fresh QEMU boot already knows George.
     vault_replay(&stream_lock);
+    if !test_mode {
+        // The visual body and the kernel-enforced JIT lease come alive with
+        // the organism. Gates run with TEMPLE_TEST_MODE and stay unaffected.
+        let _ = stig_send(&stream_lock, "heatmap on");
+        let _ = stig_send(&stream_lock, "lease on");
+    }
 
     // Boot glance & immediate canvas push (zero latency)
     let boot_count = record_boot_count();
@@ -2442,6 +2514,9 @@ fn main() {
         let stig_stream = Arc::clone(&stream_lock);
         println!("[STIGMERGY] live hardware daemon STARTED (3s face + voice vectors)");
         thread::spawn(move || stigmergy_daemon(stig_stream));
+        let mood_stream = Arc::clone(&stream_lock);
+        println!("[MOOD] lfm3 subconscious loop STARTED (2s calm breath)");
+        thread::spawn(move || mood_loop(mood_stream));
     }
 
     // Background hippocampus worker (stigmergic memory consolidation).
@@ -3082,6 +3157,10 @@ fn main() {
         }
 
         if goal == "wave" || goal == "hand wave" {
+            if STIG_LABEL.load(Ordering::Relaxed) == 0 {
+                println!("[WAVE] suppressed: no ring-0 owner in frame");
+                continue;
+            }
             let r = glance_ram(true, true);
             println!("[WAVE] Sensing room: MOTION={} HEAR={}...", r.scratch[2], r.scratch[5]);
             let prompt = format!(

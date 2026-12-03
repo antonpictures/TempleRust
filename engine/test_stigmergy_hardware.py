@@ -29,7 +29,7 @@ from engine import autonomous as au  # noqa: E402
 GRID_W, GRID_H, CHEM = 16, 12, 4
 CELLS = GRID_W * GRID_H
 DEPOSIT = 1600
-FACE_THRESHOLD, VOICE_THRESHOLD = 2200, 1400
+FACE_THRESHOLD, VOICE_THRESHOLD = 2200, 500
 IMG = os.path.join(ROOT, "target", "temple-rust.img")
 
 
@@ -156,13 +156,28 @@ def main():
             results.append(("ring0_face_none_clears_label", "label=UNKNOWN" in out))
 
             # Stranger face + owner voice => spoof scar.
-            stranger = " ".join(["400"] * 32)
+            # 300 vs enrolled 100 -> L1 6400: above OWNER threshold (2200),
+            # below open-set rejection (8000) => STRANGER, not UNKNOWN.
+            stranger = " ".join(["300"] * 32)
             out = send_raw(sock, "face 80 60 8 " + stranger, 0.6)
             results.append(("ring0_face_stranger", "label=STRANGER" in out))
             send_raw(sock, "voice " + voice, 0.6)
             out = send_raw(sock, "stigmergy", 0.6)
             results.append(("ring0_spoof_scar", "spoof=" in out and "label=STRANGER" in out))
             results.append(("ring0_field_receipt", "owner=" in out and "stranger=" in out))
+            results.append(("ring0_temporal_receipt", "dwell=" in out and "absent=" in out))
+            out = send_raw(sock, "time", 0.4)
+            results.append(("ring0_cmos_time", "[TIME]" in out and "epoch=" in out))
+
+            # Commit 4: heatmap, mood and the ring-0 JIT lease.
+            out = send_raw(sock, "heatmap on", 0.4)
+            results.append(("ring0_heatmap_on", "heatmap=ON" in out))
+            out = send_raw(sock, "mood 0 100 0 1", 0.4)
+            results.append(("ring0_mood_applied", "mood applied" in out))
+            out = send_raw(sock, "lease on", 0.4)
+            results.append(("ring0_lease_enforced", "ENFORCED" in out))
+            out = send_raw(sock, "lease off", 0.4)
+            out = send_raw(sock, "heatmap off", 0.4)
             sock.close()
         finally:
             qemu.terminate()

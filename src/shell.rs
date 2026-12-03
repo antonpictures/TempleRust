@@ -1388,7 +1388,8 @@ fn exec(line: &str) {
         }
         cmd if cmd.starts_with("jit ") => { crate::jit::run(&cmd[4..]); }
         "jit" => { console::puts("usage: jit 1+2*3\n"); }
-        cmd if cmd == "stigmergy"
+        cmd if cmd == "time" || cmd == "stigmergy" || cmd == "heatmap" || cmd.starts_with("heatmap ")
+            || cmd.starts_with("mood ") || cmd.starts_with("lease")
             || cmd.starts_with("enroll face") || cmd.starts_with("enroll voice")
             || cmd.starts_with("face ") || cmd.starts_with("voice ") => {
             crate::stigmergy::cmd(cmd);

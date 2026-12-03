@@ -82,6 +82,10 @@ fn dump_hex(ptr: *const u8, len: usize) {
 }
 
 pub fn run(source: &str) {
+    if !crate::stigmergy::mutation_lease_ok() {
+        crate::serial::puts("[RING0_LEASE] DENIED pheromone_evaporated\r\n");
+        return;
+    }
     match compile_to_slot(source, SLOT_ONEOFF) {
         Ok((ptr,len)) => unsafe {
             dump_hex(ptr,len);
@@ -95,6 +99,10 @@ pub fn run(source: &str) {
 }
 
 pub fn patch_frame(source: &str) {
+    if !crate::stigmergy::mutation_lease_ok() {
+        crate::serial::puts("[RING0_LEASE] DENIED pheromone_evaporated\r\n");
+        return;
+    }
     match compile_to_slot(source, SLOT_FRAME) {
         Ok((ptr,len)) => { dump_hex(ptr,len); crate::hooks::set_frame(ptr as *const ()); console::puts("ON_FRAME patched\n"); }
         Err(e) => { jit_err(e); }
@@ -102,6 +110,10 @@ pub fn patch_frame(source: &str) {
 }
 
 pub fn patch_cmd(source: &str) {
+    if !crate::stigmergy::mutation_lease_ok() {
+        crate::serial::puts("[RING0_LEASE] DENIED pheromone_evaporated\r\n");
+        return;
+    }
     match compile_to_slot(source, SLOT_CMD) {
         Ok((ptr,len)) => { dump_hex(ptr,len); crate::hooks::set_cmd(ptr as *const ()); console::puts("CUSTOM_CMD patched\n"); }
         Err(e) => { jit_err(e); }
@@ -133,6 +145,10 @@ fn skill_ptr(i: usize) -> *const u8 {
 }
 
 pub fn skill_save(name: &str, code: &str, frame_skill: bool) {
+    if !crate::stigmergy::mutation_lease_ok() {
+        crate::serial::puts("[RING0_LEASE] DENIED pheromone_evaporated\r\n");
+        return;
+    }
     let nb = name.as_bytes();
     if nb.is_empty() || nb.len() > SKILL_NAME_LEN { jit_err("bad skill name"); return; }
     let mut slot: Option<usize> = None;
@@ -282,7 +298,7 @@ extern "sysv64" fn host_width(_a:i64,_b:i64,_c:i64,_d:i64)->i64 { crate::console
 extern "sysv64" fn host_height(_a:i64,_b:i64,_c:i64,_d:i64)->i64 { crate::console::height() as i64 }
 extern "sysv64" fn host_line(x0:i64,y0:i64,x1:i64,color:i64)->i64 { crate::console::plot_line(x0 as isize,y0 as isize,x1 as isize,color as u8); 0 } // simplified
 
-const HOST_COUNT: usize = 12;
+const HOST_COUNT: usize = 13;
 static mut HOST_TABLE: [usize; HOST_COUNT] = [0; HOST_COUNT];
 static mut SCRATCH: [i64; 8] = [0; 8];
 
@@ -294,6 +310,7 @@ extern "sysv64" fn host_scratch_get(idx:i64,_b:i64,_c:i64,_d:i64)->i64 { unsafe 
 extern "sysv64" fn host_scratch_set(idx:i64,val:i64,_c:i64,_d:i64)->i64 { unsafe { SCRATCH[(idx as usize) & 7] = val; } val }
 extern "sysv64" fn host_putc(ascii:i64,x:i64,y:i64,color:i64)->i64 { crate::console::draw_char_at(x as isize,y as isize,ascii as u8,color as u8); 0 }
 extern "sysv64" fn host_stigmergy(chem:i64,cell:i64,_c:i64,_d:i64)->i64 { crate::stigmergy::query(chem as usize, cell as usize) as i64 }
+extern "sysv64" fn host_temporal(what:i64,_b:i64,_c:i64,_d:i64)->i64 { crate::stigmergy::temporal(what as usize) }
 
 pub fn reset_scratch() {
     unsafe { SCRATCH = [0; 8]; }
@@ -382,6 +399,7 @@ fn host_table_ptr() -> *const usize {
         HOST_TABLE[9] = host_scratch_set as *const () as usize;
         HOST_TABLE[10] = host_putc as *const () as usize;
         HOST_TABLE[11] = host_stigmergy as *const () as usize;
+        HOST_TABLE[12] = host_temporal as *const () as usize;
         core::ptr::addr_of!(HOST_TABLE) as *const usize
     }
 }
