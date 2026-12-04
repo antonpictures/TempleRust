@@ -220,6 +220,43 @@ def main():
             src = open(os.path.join(ROOT, "src", "stigmergy.rs"), encoding="utf-8").read()
             results.append(("dmn_cooldown_is_900s", "DMN_COOLDOWN_SEC: i64 = 900" in src))
             results.append(("wake_at_most_one_thought", "WAKE_MAX_THOUGHTS: i64 = 1" in src))
+
+            # r19b: owner boot replay, quiet prompt, direct kernel passthrough.
+            br = open(os.path.join(ROOT, "src", "bin", "temple_bridge.rs"),
+                      encoding="utf-8").read()
+            results.append(("owner_boot_replay_restored",
+                            "owner replayed face=" in br and "enroll face {}" in br
+                            and "enroll voice {}" in br))
+            results.append(("vault_replay_is_live_only",
+                            "TEMPLE_TEST_MODE" in br and "fn vault_replay" in br))
+            results.append(("daemon_telemetry_off_prompt",
+                            "fn daemon_log" in br and "daemon_log(&out)" in br
+                            and "Heard room audio" in br))
+            results.append(("dmn_time_heatmap_passthrough",
+                            '"dmn "' in br and '"heatmap "' in br and '"time", "heatmap"' in br))
+            results.append(("numeric_enroll_bypasses_cortex",
+                            "numeric_enroll" in br))
+            results.append(("enroll_face_no_camera_race",
+                            "LAST_FACE_VEC.lock().unwrap().clone()" in br))
+            results.append(("voice_label_reports_lfm3",
+                            "lfm3-omni 24kHz" in br
+                            and "Voice output ON (say -v" not in br))
+
+            # Functional: the exact mean vector the bridge replays at boot must
+            # be accepted by Ring-0 and yield label=OWNER. This catches a
+            # broken vault-show parser that a source-text check would miss.
+            show = subprocess.run(
+                [sys.executable, os.path.join(ROOT, "tools", "biometric_vault.py"), "show"],
+                capture_output=True, text=True, timeout=10)
+            try:
+                owner_face = json.loads(show.stdout.strip())["face_vec"]
+            except (ValueError, KeyError):
+                owner_face = []
+            results.append(("vault_show_face_vec_len32", len(owner_face) == 32))
+            nums = " ".join(str(int(x)) for x in owner_face)
+            send_raw(sock, "enroll face " + nums, 0.4)
+            out = send_raw(sock, "face 80 60 3 " + nums, 0.6)
+            results.append(("owner_replay_vector_recognized", "label=OWNER" in out))
             sock.close()
         finally:
             qemu.terminate()

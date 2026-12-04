@@ -1342,14 +1342,14 @@ fn stig_face_seen(stream_lock: &Arc<Mutex<UnixStream>>, x: i32, y: i32, jitter: 
     FACE_MISSES.store(0, Ordering::Relaxed);
     let nums = vec.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(" ");
     let out = stig_send(stream_lock, &format!("face {} {} {} {}", x, y, jitter, nums));
-    if !out.trim().is_empty() { print!("{}", out); }
+    daemon_log(&out);
 }
 
 fn stig_face_missed(stream_lock: &Arc<Mutex<UnixStream>>) {
     let n = FACE_MISSES.fetch_add(1, Ordering::Relaxed) + 1;
     if n >= 2 {
         let out = stig_send(stream_lock, "face none");
-        if !out.trim().is_empty() { print!("{}", out); }
+        daemon_log(&out);
     }
 }
 
@@ -1585,7 +1585,7 @@ fn mood_loop(stream_lock: Arc<Mutex<UnixStream>>) {
                         let line = format!("mood {} {} {} {}", a.clamp(-20, 4),
                                            b.clamp(10, 400), c & 1, d & 1);
                         let _ = stig_send(&stream_lock, &line); // quiet: no console spam
-                        println!("[MOOD] {}", line);
+                        daemon_log(&format!("[MOOD] {}", line));
                     }
                 }
             }
@@ -1603,6 +1603,20 @@ fn stig_send(stream_lock: &Arc<Mutex<UnixStream>>, line: &str) -> String {
     }
     note_stig_label(&out);
     out
+}
+
+/// r19b: background daemon telemetry goes to a file, never to the interactive
+/// `[mutate] >` prompt. Two daemons printing COM1 echoes onto stdout used to
+/// land mid-word inside whatever the human was typing.
+fn daemon_log(line: &str) {
+    if line.trim().is_empty() { return; }
+    let home = env::var("HOME").unwrap_or_else(|_| "/tmp".into());
+    let dir = PathBuf::from(home).join(".sifta-logs");
+    let _ = fs::create_dir_all(&dir);
+    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true)
+        .open(dir.join("temple-daemon.log")) {
+        let _ = writeln!(f, "{}", line.trim_end());
+    }
 }
 
 // ---- Persistent multi-sample biometric VLookup ----
@@ -1627,6 +1641,34 @@ fn vault_add(kind: &str, vec: &[i32]) -> Option<String> {
 
 /// Push stored mean templates back into the RAM-only ring-0 vault after boot.
 fn vault_replay(stream_lock: &Arc<Mutex<UnixStream>>) {
+    // Gates boot the bridge with TEMPLE_TEST_MODE=1. They must stay
+    // deterministic: no dependency on the owner's live vault file and no
+    // extra COM1 traffic before the handshake. Boot replay is a live-only
+    // feature; the verify gate exercises its vector separately.
+    if env::var("TEMPLE_TEST_MODE").map(|v| v == "1").unwrap_or(false) { return; }
+    // r19b: OWNER slot 0 first. r18's friend-slot-only replay left ring-0 with
+    // NO_TEMPLATE on every boot, so no absence timer, no gold trail, no wake.
+    if let Some(show) = vault_show() {
+        let nf = stig_json_int(&show, "face_samples").unwrap_or(0);
+        let nv = stig_json_int(&show, "voice_samples").unwrap_or(0);
+        if nf > 0 {
+            if let Some(v) = stig_json_vec_key(&show, "face_vec") {
+                let nums = v.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(" ");
+                let out = stig_send(stream_lock, &format!("enroll face {}", nums));
+                daemon_log(&out);
+            }
+        }
+        if nv > 0 {
+            if let Some(v) = stig_json_vec_key(&show, "voice_vec") {
+                let nums = v.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(" ");
+                let out = stig_send(stream_lock, &format!("enroll voice {}", nums));
+                daemon_log(&out);
+            }
+        }
+        println!("[VAULT] owner replayed face={} voice={} sha={}", nf, nv,
+                 json_field(&show, "sha256").unwrap_or_default());
+    }
+    // Friend slots 1..3 keep their own replay path.
     let Some(lines) = vault_run(&["replay"]) else { return; };
     let mut count = 0usize;
     for line in lines.lines() {
@@ -1636,10 +1678,11 @@ fn vault_replay(stream_lock: &Arc<Mutex<UnixStream>>) {
             .map(|x| x.to_string()).collect::<Vec<_>>().join(" ");
         if nums.is_empty() { continue; }
         let cmd = format!("enroll slot {} {} {} {}", parts[0], parts[1], parts[2], nums);
-        let _ = stig_send(stream_lock, &cmd);
+        let out = stig_send(stream_lock, &cmd);
+        daemon_log(&out);
         count += 1;
     }
-    println!("[VAULT] replayed {} slot vectors sha={}", count,
+    println!("[VAULT] replayed {} friend slot vectors sha={}", count,
              lines.lines().find(|l| l.starts_with("SHA "))
                   .and_then(|l| l.split_whitespace().nth(1)).unwrap_or(""));
 }
@@ -1687,7 +1730,13 @@ fn stigmergy_console_cmd(goal: &str, stream_lock: &Arc<Mutex<UnixStream>>) {
             print!("{}", out);
         }
         "enroll face" => {
-            if let Some((_, _, vec)) = stig_capture_face() {
+            // r19b: reuse the daemon's most recent successful frame. Grabbing
+            // the camera a second time races ffmpeg against the 3 s sense
+            // daemon on the single avfoundation device and made enrollment
+            // fail intermittently ("face capture failed").
+            let vec = LAST_FACE_VEC.lock().unwrap().clone()
+                .or_else(|| stig_capture_face().map(|(_, _, v)| v));
+            if let Some(vec) = vec {
                 if let Some(saved) = vault_add("face", &vec) {
                     println!("[VAULT] {}", saved);
                     if let Some(mean) = stig_json_vec(&saved) {
@@ -1745,7 +1794,7 @@ fn stigmergy_daemon(stream_lock: Arc<Mutex<UnixStream>>) {
         if let Some(vec) = stig_capture_voice() {
             let nums = vec.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(" ");
             let out = stig_send(&stream_lock, &format!("voice {}", nums));
-            if !out.trim().is_empty() { print!("{}", out); }
+            daemon_log(&out);
         }
     }
 }
@@ -1860,12 +1909,13 @@ fn hippocampus_enqueue_metrics(evidence: String, kind: String, evidence_seq: Vec
     let mut q = HIPPOCAMPUS_QUEUE.lock().unwrap();
     if q.len() >= 8 {
         let dropped = q.pop_front();
-        eprintln!("[HIPPOCAMPUS] queue full, dropped oldest kind={}", dropped.map(|j| j.kind).unwrap_or_default());
+        daemon_log(&format!("[HIPPOCAMPUS] queue full, dropped oldest kind={}",
+                            dropped.map(|j| j.kind).unwrap_or_default()));
     }
     q.push_back(HippocampusJob { evidence, kind, enqueued_ms: now, evidence_seq, metrics });
     let depth = q.len();
     drop(q);
-    eprintln!("[HIPPOCAMPUS] enqueued kind={} queue={}", kind_label, depth);
+    daemon_log(&format!("[HIPPOCAMPUS] enqueued kind={} queue={}", kind_label, depth));
 }
 
 fn hippocampus_stub_response(evidence: &str) -> Option<String> {
@@ -2426,6 +2476,7 @@ fn is_pure_kernel_passthrough(cmd: &str) -> bool {
         "oracle", "evolve", "unpatch", "faultprobe", "faulttest", "faultmark",
         "reboot", "redsea", "atapeek", "dir", "type", "tree", "games", "gr",
         "doc", "doldoc", "afteregypt", "horeb", "god", "sprite", "scrolltest", "scratchshow",
+        "time", "heatmap", "face none",
     ];
     if BUILTINS.contains(&lower.as_str()) {
         return true;
@@ -2433,6 +2484,7 @@ fn is_pure_kernel_passthrough(cmd: &str) -> bool {
     const PREFIXES: &[&str] = &[
         "dir ", "type ", "tree ", "doc ", "doldoc ", "atapeek ", "sprite ",
         "oracle ", "evolve ", "presets ", "scrolltest ", "scroll ",
+        "dmn ", "heatmap ", "face ",
     ];
     for p in PREFIXES {
         if lower.starts_with(p) {
@@ -2593,7 +2645,7 @@ fn main() {
     println!("[BRIDGE] Connected to Ring-0 OS via COM1.");
     println!("[BRIDGE] Active Cortex: {}", current_model);
     if speak_enabled {
-        println!("[BRIDGE] Voice output ON (say -v {})", voice);
+        println!("[BRIDGE] Voice output ON (lfm3-omni 24kHz; say -v {} offline fallback)", voice);
     }
     println!("[BRIDGE] Controls: 'listen', 'sense', 'mirror', 'creature', 'wave', 'ear on', 'ear off', 'quit'");
 
@@ -2677,7 +2729,7 @@ fn main() {
             let r = glance_ram(do_camera, true);
 
             if EAR_ENABLED.load(Ordering::Relaxed) && r.scratch[5] > 15 {
-                eprintln!("[EAR] Heard room audio: {}%", r.scratch[5]);
+                daemon_log(&format!("[EAR] Heard room audio: {}%", r.scratch[5]));
             }
 
             let mut rebooted = false;
@@ -2850,6 +2902,29 @@ fn main() {
         if goal_lower == "ear off" || goal_lower == "disable ear" || goal_lower == "mute ear" {
             EAR_ENABLED.store(false, Ordering::Relaxed);
             println!("[EAR] Ring-0 ear DISABLED (muted).");
+            continue;
+        }
+
+        // --- r19b: numeric enrollment vectors go straight to Ring-0 ---
+        // Bare `enroll face` / `enroll voice` stay host-side (they record the
+        // webcam/mic). A line carrying integers is a kernel enrollment vector
+        // and must never be handed to Bonsai — that rewrote it into
+        // `save face_enroll ...` and the lease correctly denied it.
+        let numeric_enroll = ["enroll face ", "enroll voice "].iter()
+            .find_map(|p| goal.strip_prefix(p))
+            .map(|nums| {
+                let toks: Vec<&str> = nums.split_whitespace().collect();
+                !toks.is_empty() && toks.iter().all(|t| t.parse::<i32>().is_ok())
+            }).unwrap_or(false);
+        if numeric_enroll {
+            if let Ok(mut s) = stream_lock.lock() {
+                let _ = writeln!(s, "{}", goal);
+                let _ = s.flush();
+                thread::sleep(Duration::from_millis(300));
+                let out = drain_socket(&mut s);
+                if !out.trim().is_empty() { print!("{}", out); }
+            }
+            println!("[KERNEL] {}", goal);
             continue;
         }
 

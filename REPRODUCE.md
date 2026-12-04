@@ -58,6 +58,17 @@ Exorcist before promotion), then `dmn done` starts a 15 minute cooldown and
 SLEEP drops sensor polling from 2 s to 10 s (~0% NPU). On owner re-entry at most
 one thought is spoken. No loop, no repeated reflection.
 
+r19b live-use fixes (host-side only, no kernel image change): boot now replays
+the OWNER face/voice mean templates into ring-0 slot 0 (`vault show` ->
+`enroll face` / `enroll voice`), so `label=OWNER` and the gold trail work from
+the first frame. Background daemon COM1 echoes go to
+`~/.sifta-logs/temple-daemon.log` instead of the `[mutate] >` prompt. Kernel
+commands (`dmn status`, `dmn force 305`, `time`, `heatmap on`, `face none`) and
+numeric `enroll face/voice <ints>` lines now pass straight through the bridge
+instead of being rewritten by Bonsai. `enroll face` reuses the daemon's last
+frame so two ffmpeg processes never race for the camera. Startup voice banner
+reports the real `lfm3-omni` 24 kHz path.
+
 The face/voice templates are **persistent**: `tools/biometric_vault.py` keeps the
 last 3 samples per modality in `~/.sifta-logs/biometric_vault.json` (mode `0600`)
 and the bridge replays the mean vectors into the RAM-only ring-0 vault
