@@ -242,6 +242,16 @@ def main():
                             "lfm3-omni 24kHz" in br
                             and "Voice output ON (say -v" not in br))
 
+            # r19d: the two ffmpeg camera consumers must be serialized, and
+            # a short run of dropped frames must not declare absence.
+            results.append(("camera_mutex_serializes_both_grabs",
+                            "static CAMERA_LOCK: Mutex<()>" in br
+                            and br.count("CAMERA_LOCK.lock()") >= 2))
+            results.append(("face_miss_grace_is_4_frames",
+                            "FACE_MISS_GRACE: u8 = 4" in br))
+            results.append(("no_immediate_absence_announcement",
+                            "n >= FACE_MISS_GRACE" in br))
+
             # Functional: the exact mean vector the bridge replays at boot must
             # be accepted by Ring-0 and yield label=OWNER. This catches a
             # broken vault-show parser that a source-text check would miss.

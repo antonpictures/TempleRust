@@ -9,8 +9,8 @@
     "PLAN.md": "9955348825dfb01d293511f6633bc08d38584773d02f5d850832ba478f3dbe71",
     "README.md": "411c7d6a3d798cbca34352e6e46abbbc993071ae604e4593da2e94bf196c2aaf",
     "RELEASE-MANIFEST-M1.json": "240562fd9226cd5c387b58fc594f474d02c7e6adbacc81d319283e93d0fb21a2",
-    "REPRODUCE.md": "76df4cc9dc9a73d72fad6b77a873da7f69df5297429ae71c9ccf6b42dc612b07",
-    "RUST-MAP.md": "c194ffea200353baf6ec229545958596617f39e12b71d10c60fa4b6eb02a3847",
+    "REPRODUCE.md": "c5479134954a4620b32d528b32b4a2de35924bec08c0eb32c5d455578963df27",
+    "RUST-MAP.md": "0ab21ce0dd179da8e9127f2889d0ae5fb47b0a276433cc06c39a844fd25992d7",
     "docs/COM1-PROTOCOL.md": "4a14a22b6d19ad858b8eb04ac806ee9591f951da88cdccde5006bfd73125c919",
     "docs/FILM-DIRECTOR-QUICKSTART.md": "df02ef83fa4e72ec91c1a78a8996e5d3af781965aee2e784e4770aa019a0baba",
     "docs/GAME-TOOM-HOMAGE.md": "1f2f209e9d480a3660a2d6a578f645020aae67191ee3ed02d9ac55806d964932",
@@ -77,7 +77,7 @@
     "engine/test_sha256_vectors.py": "6b928a6241964c9c43c2f0407db02f03e66105aabdc9e24f5568c48731376aee",
     "engine/test_sifta_stigmergy.py": "ce55c7519e26474d47674b01a57fdb790fa05a1fcd0126258596eb235263d37c",
     "engine/test_state_digest.py": "697da232cd72d08f22428b1dfc65b529a21be7cc872d11376bee5c2f13414dc1",
-    "engine/test_stigmergy_hardware.py": "2a48cf7024129baafa1bd08a4682b1d8a37f03e121fd0ff0ee0e17355c4b9d9d",
+    "engine/test_stigmergy_hardware.py": "2d259b0373c75749a581010c588b025b41e45e354dc684595699cf1ca752b483",
     "engine/test_tictactoe.py": "863ae9602cb2a3d19178639647d4ae71d0804d501666c52a0418247aba785a0a",
     "engine/test_trig.py": "ee497389f64887cdb9b70d2885e8bc2237637df665450cf5194af4a0860ae472",
     "engine/test_utils.py": "e935b3282baded6eb8352866a851a78576f05bc582758f78459bcfb6ba77da53",
@@ -94,7 +94,7 @@
     "src/afteregypt.rs": "8f25e3c19fe034baa7b265ccacbcb248bb5f13869cf870c13622f6d08e39d68f",
     "src/audio.rs": "4bfae461f4454aa3948b4fa837101de65d6ab2c117e7b06fa9d5bb3207485d4c",
     "src/bin/make_image.rs": "819bfcd69d2e1a13e60397b608a9321ad2862e63797b03f27d56acb6b66f5613",
-    "src/bin/temple_bridge.rs": "cbc18efc09a71528b114fc498da528b875dda9b1c6eff081c7c7f8701d6be2a6",
+    "src/bin/temple_bridge.rs": "7980917b25fd739d0f791ab50a7e0ba1fd2a11e46ec0363d5a48ab204d2f6f6e",
     "src/bin/test_reflex.rs": "677ab165b134721c7482b58be54302bdebf4c23746744a153775b017f7a5a87e",
     "src/blockdrop.rs": "14eadc9067bd5e20f290f23f3a847c70a1eaf9ed028deeaf452dd88f6eb29f95",
     "src/boot_greeting.rs": "83f2db42a7bf1ed60c4b21a1c05b644a36483a50b77b28b1871e2f104eee73b4",
@@ -162,6 +162,6 @@
     "tools/voiceprint_vec.py": "17fda35675e55219c5ed7b18d803c25c3ada7343914486d805e88f929317dec4",
     "verify.sh": "26b17924435a53de5d7f0cbbabf65dbb621cd0569dd07fd300edc77db8508a8e"
   },
-  "snapshot_sha256": "4f15ec46bfdeff612602ca69170f6534b75ff292897019c58b28d0316b83d8fd",
+  "snapshot_sha256": "9bb2fe728ca3eaeae597e704edb09a351c7756e228e0c87f82ad2422c749b1d9",
   "image_sha256": "63b6c581dc5d4caf3aeeffb4ce52a1c4588958f09449265b93acf8a7add0a708"
 }

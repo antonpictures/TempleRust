@@ -58,6 +58,17 @@ Exorcist before promotion), then `dmn done` starts a 15 minute cooldown and
 SLEEP drops sensor polling from 2 s to 10 s (~0% NPU). On owner re-entry at most
 one thought is spoken. No loop, no repeated reflection.
 
+r19d camera grace (host-side only, no kernel image change): the SENSE daemon
+(`glance_ram`) and the stigmergy daemon (`stig_capture_face`) both opened
+`avfoundation` device `0` with ffmpeg on 3 s loops. Concurrent grabs collided,
+Vision returned `faces:0`, and two such misses (~6 s) sent `face none` — the
+phantom "I DON'T SEE YOU GEORGE" while George sat motionless at the desk. A
+single `CAMERA_LOCK: Mutex<()>` now serializes every camera consumer, and
+`FACE_MISS_GRACE = 4` (~12 s) is required before `face none`. The novelty
+speech fires off that label change, so it inherits the grace; 12 s is
+negligible against the 300 s BATH threshold, so absence, BATH and SLEEP are
+unchanged.
+
 r19c OWNER lock: measured live, George's face scores `d1 = 328..1846` against
 slot 0, while a different face/object in the frame scores `3031..4365`
 (`FACE_THRESHOLD = 2200`, `MAX_STRANGER_DIST = 8000`). Ring-0 now runs an

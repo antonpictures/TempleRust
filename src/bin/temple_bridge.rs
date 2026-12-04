@@ -718,6 +718,7 @@ fn glance_ram(capture_camera: bool, capture_audio: bool) -> SensoryReading {
     let mut gaze_x: i64 = scratch[0];
 
     if capture_camera {
+        let _camera_guard = CAMERA_LOCK.lock().unwrap();
         let cam = if PathBuf::from(FFMPEG_BIN).exists() {
             let cam_args = [
                 "-hide_banner", "-loglevel", "error",
@@ -1334,8 +1335,16 @@ static STIG_LABEL: AtomicU8 = AtomicU8::new(0);
 static PREV_STIG_LABEL: AtomicU8 = AtomicU8::new(0);
 // r19: at most one thought is spoken when the owner returns.
 static DMN_THOUGHT: Mutex<String> = Mutex::new(String::new());
-// One dropped camera frame must not announce "I don't see you". Two consecutive
-// misses (~6 s at the 3 s daemon cadence) are required before `face none`.
+// r19d: the SENSE daemon (glance_ram) and the stigmergy daemon
+// (stig_capture_face) both open avfoundation device 0 with ffmpeg. Two
+// simultaneous grabs collide and Vision returns faces:0, which was being read
+// as "George left the frame". One mutex serializes every camera consumer.
+static CAMERA_LOCK: Mutex<()> = Mutex::new(());
+// A run of dropped frames must not announce "I don't see you". 4 consecutive
+// misses (~12 s at the 3 s cadence) before `face none`; the novelty speech
+// fires off that label change, so it inherits the same grace. 12 s is
+// negligible against the 300 s BATH threshold, so absence still works.
+pub const FACE_MISS_GRACE: u8 = 4;
 static FACE_MISSES: AtomicU8 = AtomicU8::new(0);
 
 fn stig_face_seen(stream_lock: &Arc<Mutex<UnixStream>>, x: i32, y: i32, jitter: i32, vec: &[i32]) {
@@ -1347,7 +1356,7 @@ fn stig_face_seen(stream_lock: &Arc<Mutex<UnixStream>>, x: i32, y: i32, jitter: 
 
 fn stig_face_missed(stream_lock: &Arc<Mutex<UnixStream>>) {
     let n = FACE_MISSES.fetch_add(1, Ordering::Relaxed) + 1;
-    if n >= 2 {
+    if n >= FACE_MISS_GRACE {
         let out = stig_send(stream_lock, "face none");
         daemon_log(&out);
     }
@@ -1386,8 +1395,12 @@ fn stig_capture_face() -> Option<(i32, i32, Vec<i32>)> {
         "-i", "0:none", "-frames:v", "1", "-vf", "scale=320:240",
         "-q:v", "5", path,
     ];
-    if !Command::new(FFMPEG_BIN).args(&args).stdin(Stdio::null())
-        .stdout(Stdio::null()).stderr(Stdio::null()).status().ok()?.success() { return None; }
+    let captured = {
+        let _camera_guard = CAMERA_LOCK.lock().unwrap();
+        Command::new(FFMPEG_BIN).args(&args).stdin(Stdio::null())
+            .stdout(Stdio::null()).stderr(Stdio::null()).status().ok()?.success()
+    };
+    if !captured { return None; }
     let tool = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/debug/retina_face");
     if !tool.exists() { return None; }
     let out = Command::new(&tool).arg(path).stdin(Stdio::null()).output().ok()?;

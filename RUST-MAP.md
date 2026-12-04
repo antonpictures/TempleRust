@@ -61,7 +61,7 @@ Build artifacts (`target/`), the TempleOS ISO (`iso/`), the extracted filesystem
 
 | File | What it does |
 |---|---|
-| `temple_bridge.rs` | Native host bridge (3.1k lines): camera, microphone and Ollama cortex ↔ ring-0 OS over COM1; r19b restores OWNER vault replay at boot, logs daemon telemetry to `~/.sifta-logs/temple-daemon.log`, and passes `dmn`/`time`/`heatmap`/numeric-enroll straight to Ring-0 |
+| `temple_bridge.rs` | Native host bridge (3.1k lines): camera, microphone and Ollama cortex ↔ ring-0 OS over COM1; r19b restores OWNER vault replay at boot, logs daemon telemetry to `~/.sifta-logs/temple-daemon.log`, and passes `dmn`/`time`/`heatmap`/numeric-enroll straight to Ring-0; r19d serializes both ffmpeg camera consumers behind `CAMERA_LOCK` and requires 4 consecutive misses before `face none` |
 | `cortex_hud.rs` | Floating borderless desktop HUD — talking face and persistent subtitles (egui) |
 | `make_image.rs` | Host tool: kernel ELF → bootable BIOS disk image (`cargo image`) |
 | `test_reflex.rs` | Reflex probe binary |
