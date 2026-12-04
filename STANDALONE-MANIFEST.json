@@ -1,5 +1,5 @@
 {
-  "count": 164,
+  "count": 166,
   "files": {
     ".cargo/config.toml": "90d957f52f5acc0f63ce52c1365464e8795c3bbd6b09d4fbed2b6687bbd5c083",
     ".gitignore": "259a978a1d2a8358129f4d10dd7531ab43413dc6fdcfd9e94ad7398ddcf88c62",
@@ -9,8 +9,8 @@
     "PLAN.md": "9955348825dfb01d293511f6633bc08d38584773d02f5d850832ba478f3dbe71",
     "README.md": "411c7d6a3d798cbca34352e6e46abbbc993071ae604e4593da2e94bf196c2aaf",
     "RELEASE-MANIFEST-M1.json": "240562fd9226cd5c387b58fc594f474d02c7e6adbacc81d319283e93d0fb21a2",
-    "REPRODUCE.md": "6c8dc5cfca782a0c99a1680820478c579d6beb0d5a80fbff4276382f1ac7ce1b",
-    "RUST-MAP.md": "cbd85c9bf305066fa6a1c853e18edcd75435f56547802f4b1575a469a013fe61",
+    "REPRODUCE.md": "021fba36b7d297782ca2c4ab01d97486f95f5ca8087724bd543ca8e193dcf64d",
+    "RUST-MAP.md": "a7175a50b362fbb66a7a0c40bf81c115543df46ab9637893cd508e661346752f",
     "docs/COM1-PROTOCOL.md": "4a14a22b6d19ad858b8eb04ac806ee9591f951da88cdccde5006bfd73125c919",
     "docs/FILM-DIRECTOR-QUICKSTART.md": "df02ef83fa4e72ec91c1a78a8996e5d3af781965aee2e784e4770aa019a0baba",
     "docs/GAME-TOOM-HOMAGE.md": "1f2f209e9d480a3660a2d6a578f645020aae67191ee3ed02d9ac55806d964932",
@@ -86,6 +86,7 @@
     "engine/test_verifier_adversarial.py": "d09a88b6b12b739db555ec9f0a64514fa0ead292151a406282bb60195877c2df",
     "engine/test_verify_chain.py": "07bcfc045e0f799b59f78c8226e4f0d06e1c96d17f3fce4ce2a1b5c85f6f6041",
     "engine/test_vlm_agent.py": "ecbeb10cb1935d0764a51380c0105307096a22601e80aeed93b4b074ec4307fe",
+    "engine/test_voice_calibration.py": "53e469514854bf6f7943872c46e4876a1103b9c51716fb99139834784b18717a",
     "engine/test_wait_prompt_race.py": "e619180c7e238dc0b8876348e24ede7fe857b581a0fc77fe460c38c0a9d0dc32",
     "engine/verify_chain.py": "1809b480b59764203fbef8269bb4f4fcd064dbc21e897743652d33f62021d4b3",
     "engine/vlm_agent.py": "1eaddf224879ef801abe9ac2e648abaf4f831784797644d88505667df47cb5cd",
@@ -95,7 +96,7 @@
     "src/afteregypt.rs": "8f25e3c19fe034baa7b265ccacbcb248bb5f13869cf870c13622f6d08e39d68f",
     "src/audio.rs": "4bfae461f4454aa3948b4fa837101de65d6ab2c117e7b06fa9d5bb3207485d4c",
     "src/bin/make_image.rs": "819bfcd69d2e1a13e60397b608a9321ad2862e63797b03f27d56acb6b66f5613",
-    "src/bin/temple_bridge.rs": "c2259e239d40d92cf6e964203f7dd983616ed0acbfb2e74993ef8bbb43726e22",
+    "src/bin/temple_bridge.rs": "391a5aff57a3be1a0e739f7f216741649b9df5c3a88e529a8e4378fdc5749c11",
     "src/bin/test_reflex.rs": "677ab165b134721c7482b58be54302bdebf4c23746744a153775b017f7a5a87e",
     "src/blockdrop.rs": "14eadc9067bd5e20f290f23f3a847c70a1eaf9ed028deeaf452dd88f6eb29f95",
     "src/boot_greeting.rs": "83f2db42a7bf1ed60c4b21a1c05b644a36483a50b77b28b1871e2f104eee73b4",
@@ -162,10 +163,11 @@
     "tools/stress_multimodel.py": "dd36609fabe7d520729ef47d31f8c1eb74f789e1b4a2c9fa87c04edad2dcccd0",
     "tools/train_tiny.py": "fe77301db7f545fe7d6232976ca5c4055b370258d759e2d417e71d3922c45128",
     "tools/verify_receipt.py": "5c74ee9a013830a6212d759f007ad176a32099efdfc29d9099a06f0250a0bb20",
+    "tools/voice_calibrate.py": "a43c8c1a5cb8a25580b1508c5e0cab29861cc66190f14caf45f463aae0f0774f",
     "tools/voiceprint.py": "e75cd9839d2c23f359ba51f4866a0661bd30a68d1fb5ab95e3fc6aeba4acf586",
-    "tools/voiceprint_vec.py": "17fda35675e55219c5ed7b18d803c25c3ada7343914486d805e88f929317dec4",
-    "verify.sh": "7f939d461078a92f3091c36f0a4c5e89c32e740f31ac7f9cb99466cb9c02d21b"
+    "tools/voiceprint_vec.py": "8ece3eabc65010c4cbb265f99da4babf972c015b3fb38c543428e9130880e422",
+    "verify.sh": "3ea7a03ac3288467614304ae38781db194ea98837c23e64af2c532b3be90a095"
   },
   "image_sha256": "63b6c581dc5d4caf3aeeffb4ce52a1c4588958f09449265b93acf8a7add0a708",
-  "snapshot_sha256": "909ffcf22d1d15e40ade2d00d05b25d896ec5487490477219595c536e26fbc66"
+  "snapshot_sha256": "500c4da60517b3e9eeba50e9bd3a2a7d58cceb6627cddb3d22e6da5ea31097ee"
 }

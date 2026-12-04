@@ -88,6 +88,21 @@ too, so `presence_metrics.py`'s absence column is no longer structurally zero.
 All of this lives in the host bridge plus `src/presence.rs` (not declared in
 `src/main.rs`), so `target/temple-rust.img` stays at `63b6c58…`.
 
+r20 voice identity (also host-only, kernel image unchanged): `voiceprint_vec.py`
+no longer z-scores an enrollment clip against a profile built from that same
+clip — that produced an all-zero vault template, so Ring-0 measured only the
+query's own magnitude (533-1502 across 258 logged samples) and
+`VOICE_THRESHOLD=500` rejected every one. The descriptor is now the raw
+quantized 26-dim mean multiplied by a ROC-calibrated scale of 2.5, clamped to
+i16. Enrollment writes up to three 3 s chunks into the 0600 vault, and boot
+replays their non-null mean. `tools/voice_calibrate.py --owner … --neg …`
+computes leave-one-out owner distances, nearest-template negatives,
+Mann-Whitney AUC and a Youden-J boundary; on this machine owner chunks score
+410-485 and room/news negatives 590-2462, so Ring-0's unchanged 500 threshold
+sits in the gap (AUC 1.0). `--apply` writes the scale and threshold to
+`~/.sifta-logs/voice_calibration.json` (0600). The pre-existing three zero
+voice samples were migrated in place from the recorded enrollment clip.
+
 r19d camera grace (host-side only, no kernel image change): the SENSE daemon
 (`glance_ram`) and the stigmergy daemon (`stig_capture_face`) both opened
 `avfoundation` device `0` with ffmpeg on 3 s loops. Concurrent grabs collided,

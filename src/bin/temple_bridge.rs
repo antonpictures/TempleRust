@@ -3112,23 +3112,41 @@ fn main() {
                     println!("[VOICE] enrolled dim={} path={} mode={}", dim, profile_s, mode);
                     // One recording trains both the host voiceprint (Layer 2)
                     // and the ring-0 stigmergy vault (26 x i16 template).
+                    // r20: enroll several 3 s chunks, not one self-z-scored
+                    // clip. The vault keeps the last 3 descriptors and replays
+                    // their mean; a non-null template is what Ring-0 needs.
                     let vec_tool = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tools/voiceprint_vec.py");
-                    if let Ok(vout) = Command::new("python3").arg(&vec_tool).arg(&wav)
-                        .stdin(Stdio::null()).output() {
+                    let mut chunks: Vec<Vec<i32>> = Vec::new();
+                    if let Ok(vout) = Command::new("python3").arg(&vec_tool)
+                        .arg("--chunks").arg(&wav).stdin(Stdio::null()).output() {
                         let text = String::from_utf8_lossy(&vout.stdout);
-                        if let Some(vec) = stig_json_vec(&text) {
-                            if vec.len() >= 26 {
-                                if let Some(saved) = vault_add("voice", &vec) {
-                                    println!("[VAULT] {}", saved);
-                                    if let Some(mean) = stig_json_vec(&saved) {
-                                        let nums = mean.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(" ");
-                                        let out = stig_send(&stream_lock, &format!("enroll voice {}", nums));
-                                        print!("{}", out);
-                                    }
-                                }
+                        for line in text.lines() {
+                            if let Some(vec) = stig_json_vec(line) {
+                                if vec.len() >= 26 { chunks.push(vec); }
                             }
                         }
                     }
+                    if chunks.is_empty() {
+                        if let Ok(vout) = Command::new("python3").arg(&vec_tool).arg(&wav)
+                            .stdin(Stdio::null()).output() {
+                            if let Some(vec) = stig_json_vec(&String::from_utf8_lossy(&vout.stdout)) {
+                                if vec.len() >= 26 { chunks.push(vec); }
+                            }
+                        }
+                    }
+                    let mut last_mean: Option<Vec<i32>> = None;
+                    for vec in &chunks {
+                        if let Some(saved) = vault_add("voice", vec) {
+                            println!("[VAULT] {}", saved);
+                            last_mean = stig_json_vec(&saved);
+                        }
+                    }
+                    if let Some(mean) = last_mean {
+                        let nums = mean.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(" ");
+                        let out = stig_send(&stream_lock, &format!("enroll voice {}", nums));
+                        print!("{}", out);
+                    }
+                    println!("[VOICE] enrolled {} descriptor chunk(s) (scale from voice_calibration.json)", chunks.len());
                 }
                 None => println!("[VOICE] enroll_err tool_failed"),
             }

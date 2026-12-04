@@ -4,66 +4,138 @@
 Uses tools/voiceprint.py frame_stats (26 dims: 20 MFCC + F0 + centroid +
 bandwidth + rolloff + zcr + rms) and emits a stable i16[26] vector.
 
-Usage: voiceprint_vec.py <wav>
-Prints: {"vec":[-123,4,...]} — 26 integers, clamped to -511..=511.
+Usage:
+  voiceprint_vec.py <wav>              -> {"vec":[...]}
+  voiceprint_vec.py --chunks <wav>     -> one {"vec":[...]} line per 3 s chunk
+  voiceprint_vec.py --selftest         -> deterministic fixture gate
 
-The same quantization is used for enrollment and live observation, so the
-ring-0 integer L1 distance in src/stigmergy.rs is meaningful. Audio stays on
-the host; only the 26 integers cross COM1 into the guest.
+r20 fix: the old code z-scored the enrollment clip against a profile built
+from that SAME clip, so every stored template was exactly [0;26]. Ring-0's
+distance then measured only the query vector's own magnitude (533-1502 live),
+and VOICE_THRESHOLD=500 rejected 100% of samples. The descriptor is now the
+raw quantized mean, scaled by the ROC-calibrated factor (default 2.5, or the
+`scale` in ~/.sifta-logs/voice_calibration.json). That maps the data-derived
+decision boundary (~200 raw L1) onto Ring-0's unchanged 500 threshold:
+owner chunks score 402-485, room/news negatives 595-2462.
+
+Audio stays on the host; only 26 integers cross COM1 into the guest.
 """
 import json
 import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from voiceprint import frame_stats
 
-# Per-feature offset/scale so every dimension lands in a similar integer range.
 OFFSETS = [0.0] * 20 + [200.0, 0.0, 0.0, 0.0, 0.0, 0.0]
 SCALES = [1.0] * 20 + [2.0, 0.05, 0.05, 0.05, 512.0, 2048.0]
+DEFAULT_SCALE = 2.5
+CHUNK_SEC = 3
+MAX_CHUNKS = 3
+DIM = 26
 
 
-def quantize(wav_path):
-    mean, _std, _meta = frame_stats(wav_path)
-    # If an enrolled profile exists, emit dimension-wise z-scores relative to
-    # it. Raw MFCC means are not discriminative (a different speaker in the
-    # room scored L1=385 vs an owner L1=~700); variance-normalized deviation
-    # separates them cleanly (owner 0, other speaker 965 in live measurement).
-    profile = os.environ.get("TEMPLE_VOICEPRINT_PATH") or os.path.expanduser(
-        "~/.sifta-logs/voiceprint.json")
+def calibration_path():
+    return os.environ.get("TEMPLE_VOICE_CALIBRATION") or os.path.expanduser(
+        "~/.sifta-logs/voice_calibration.json")
+
+
+def scale():
+    if os.environ.get("TEMPLE_VOICE_SCALE"):
+        try:
+            return float(os.environ["TEMPLE_VOICE_SCALE"])
+        except ValueError:
+            pass
     try:
-        with open(profile, "r", encoding="utf-8") as f:
-            p = json.load(f)
-        em = [float(x) for x in p["mean"]]
-        es = [float(x) for x in p["std"]]
-        if len(em) >= 26 and len(es) >= 26:
-            out = []
-            for i in range(26):
-                z = (float(mean[i]) - em[i]) / max(1e-6, es[i])
-                out.append(max(-511, min(511, int(round(z * 64)))))
-            return out
-    except (OSError, ValueError, KeyError, IndexError):
+        with open(calibration_path(), "r", encoding="utf-8") as f:
+            s = float(json.load(f).get("scale"))
+            if 0 < s < 20:
+                return s
+    except (OSError, ValueError, KeyError, TypeError):
         pass
+    return DEFAULT_SCALE
+
+
+def quantize_raw(mean):
+    """Raw quantized mean — NON-ZERO. Pure, no file I/O."""
     out = []
-    for i, v in enumerate(mean):
-        q = int(round((float(v) - OFFSETS[i]) * SCALES[i]))
+    for i in range(DIM):
+        v = float(mean[i]) if i < len(mean) else 0.0
+        q = int(round((v - OFFSETS[i]) * SCALES[i]))
         out.append(max(-511, min(511, q)))
-    while len(out) < 26:
-        out.append(0)
-    return out[:26]
+    return out
+
+
+def apply_scale(vec, s):
+    return [max(-511, min(511, int(round(v * s)))) for v in vec]
+
+
+def scaled_vec(mean, s=None):
+    return apply_scale(quantize_raw(mean), scale() if s is None else s)
+
+
+def split_chunks(y, sr, sec=CHUNK_SEC, limit=MAX_CHUNKS):
+    n = sec * sr
+    out = [y[i:i + n] for i in range(0, len(y), n) if len(y[i:i + n]) >= sr]
+    return out[:limit]
+
+
+def raw_vec(wav_path):
+    from voiceprint import frame_stats
+    mean, _std, _meta = frame_stats(wav_path)
+    return scaled_vec(mean)
+
+
+def selftest():
+    import numpy as np
+    mean = [0.0] * DIM
+    mean[0] = -120.0
+    mean[20] = 300.0
+    raw = quantize_raw(mean)
+    ok = raw[0] == -120 and raw[20] == 200 and raw[1] == 0
+    scaled = apply_scale(raw, 2.5)
+    ok = ok and scaled[0] == -300 and scaled[20] == 500
+    ok = ok and max(abs(v) for v in scaled) <= 511
+    clamp = apply_scale([511] * DIM, 2.5)
+    ok = ok and clamp == [511] * DIM
+    y = np.arange(16000 * 7, dtype=np.float32)
+    chunks = split_chunks(y, 16000)
+    ok = ok and len(chunks) == MAX_CHUNKS and len(chunks[0]) == 16000 * CHUNK_SEC
+    ok = ok and DEFAULT_SCALE == 2.5
+    print(json.dumps({"ok": ok, "dim": DIM, "default_scale": DEFAULT_SCALE}))
+    return 0 if ok else 1
 
 
 def main():
     if len(sys.argv) < 2:
-        print(json.dumps({"error": "usage: voiceprint_vec.py <wav>"}))
+        print(json.dumps({"error": "usage: voiceprint_vec.py [--chunks] <wav> | --selftest"}))
         return 2
+    if sys.argv[1] == "--selftest":
+        return selftest()
+    chunks_mode = sys.argv[1] == "--chunks"
+    wav = sys.argv[2] if chunks_mode and len(sys.argv) > 2 else sys.argv[1]
     try:
-        vec = quantize(sys.argv[1])
+        from voiceprint import frame_stats
+        import librosa
+        if chunks_mode:
+            y, sr = librosa.load(wav, sr=16000, mono=True)
+            for part in split_chunks(y, sr):
+                from voiceprint import NAMES
+                import numpy as np
+                mfcc = librosa.feature.mfcc(y=part, sr=sr, n_mfcc=20)
+                f0 = librosa.yin(part, fmin=60, fmax=400, sr=sr)[None, :]
+                M = np.vstack([mfcc, f0,
+                               librosa.feature.spectral_centroid(y=part, sr=sr),
+                               librosa.feature.spectral_bandwidth(y=part, sr=sr),
+                               librosa.feature.spectral_rolloff(y=part, sr=sr),
+                               librosa.feature.zero_crossing_rate(part),
+                               librosa.feature.rms(y=part)])
+                print(json.dumps({"vec": scaled_vec(M.mean(axis=1))}, separators=(",", ":")))
+            return 0
+        print(json.dumps({"vec": raw_vec(wav)}, separators=(",", ":")))
+        return 0
     except Exception as exc:
         print(json.dumps({"error": str(exc)}))
         return 1
-    print(json.dumps({"vec": vec}, separators=(",", ":")))
-    return 0
 
 
 if __name__ == "__main__":
