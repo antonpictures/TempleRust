@@ -49,6 +49,15 @@ pub const VOICE_THRESHOLD: i32 = 500;
 pub const MAX_STRANGER_DIST: i32 = 8000;
 pub const DEPOSIT: i32 = 1600;
 
+// r19c OWNER lock hysteresis (integer Schmitt trigger, Ring 0).
+// Measured live: George's face d1 = 328..1846; a different face/object in
+// frame = 3031..4365. Acquire stays strict at FACE_THRESHOLD. Only a NARROW
+// band above it is held while locked, so a genuinely different face is never
+// mislabelled OWNER. `face none` releases immediately so BATH/SLEEP still work.
+pub const OWNER_LOCK_FRAMES: u8 = 3;
+pub const OWNER_UNLOCK_FRAMES: u8 = 2;
+pub const OWNER_HOLD_DIST: i32 = 2600;
+
 static mut FIELD: [[i32; CHEM]; CELLS] = [[0; CHEM]; CELLS];
 static mut SLOTS: [BioSlot; MAX_SLOTS] = [EMPTY_SLOT; MAX_SLOTS];
 static mut KIN_PREV_X: i32 = -1;
@@ -82,6 +91,12 @@ pub const DMN_COOLDOWN_SEC: i64 = 900;
 pub const WAKE_MAX_THOUGHTS: i64 = 1;
 static mut DMN_DONE_UNTIL: i64 = 0;
 static mut ABSENT_FORCED: bool = false;
+// r19c: OWNER lock state. Pure integers, no heap, no floats.
+static mut OWNER_STREAK: u8 = 0;
+static mut OWNER_STRIKES: u8 = 0;
+static mut OWNER_LOCKED: bool = false;
+
+pub fn owner_locked() -> bool { unsafe { OWNER_LOCKED } }
 
 // ~50 ms between evaporation steps. RDTSC must be read as a full 64-bit
 // counter; reading only EDX (high word) makes this interval ~28 minutes.
@@ -246,14 +261,37 @@ pub fn observe_face(bytes: &[u8]) {
             let deposit = (DEPOSIT * gain) / 100;
             // Open-set margin: a confident match must beat the runner-up.
             let confident = d1 <= FACE_THRESHOLD && (d2 == i32::MAX || d2 - d1 >= 350);
-            if confident {
-                if slot == 0 {
-                    label = 1;
-                    FIELD[ci][CHEM_OWNER] = clamp_field(FIELD[ci][CHEM_OWNER] + deposit);
-                } else {
-                    label = LABEL_FRIEND;
-                    FIELD[ci][CHEM_FRIEND] = clamp_field(FIELD[ci][CHEM_FRIEND] + deposit);
-                }
+            let owner_core = slot == 0 && confident;
+
+            // r19c hysteresis. A strict owner frame builds the lock; a narrow
+            // marginal band (d1 <= OWNER_HOLD_DIST) keeps it warm without a
+            // deposit; anything farther needs OWNER_UNLOCK_FRAMES consecutive
+            // frames before it is allowed to flash STRANGER.
+            if owner_core {
+                OWNER_STREAK = OWNER_STREAK.saturating_add(1);
+                OWNER_STRIKES = 0;
+                if OWNER_STREAK >= OWNER_LOCK_FRAMES { OWNER_LOCKED = true; }
+            } else if OWNER_LOCKED && slot == 0 && d1 <= OWNER_HOLD_DIST {
+                OWNER_STREAK = 0;
+                OWNER_STRIKES = 0;   // bad head angle, not a different person
+            } else if OWNER_LOCKED {
+                OWNER_STREAK = 0;
+                OWNER_STRIKES = OWNER_STRIKES.saturating_add(1);
+                if OWNER_STRIKES >= OWNER_UNLOCK_FRAMES { OWNER_LOCKED = false; }
+            }
+
+            // A frame in the narrow hold band, or a still-locked strike, keeps
+            // the previous OWNER label with NO pheromone deposit: the gold
+            // trail evaporates naturally, no red scar appears for one bad frame.
+            let holding = OWNER_LOCKED && !owner_core && d1 <= MAX_STRANGER_DIST;
+            if owner_core {
+                label = 1;
+                FIELD[ci][CHEM_OWNER] = clamp_field(FIELD[ci][CHEM_OWNER] + deposit);
+            } else if confident {
+                label = LABEL_FRIEND;
+                FIELD[ci][CHEM_FRIEND] = clamp_field(FIELD[ci][CHEM_FRIEND] + deposit);
+            } else if holding {
+                label = 1;
             } else if d1 <= MAX_STRANGER_DIST {
                 label = 2;
                 FIELD[ci][CHEM_STRANGER] = clamp_field(FIELD[ci][CHEM_STRANGER] + deposit);
@@ -290,6 +328,7 @@ pub fn observe_face(bytes: &[u8]) {
         serial::puts(" slot="); serial::put_hex(slot as u64);
         serial::puts(" dist="); serial::put_hex(LAST_FACE_DIST.max(0) as u64);
         serial::puts(" cell="); serial::put_hex(ci as u64);
+        serial::puts(" lock="); serial::put_hex(OWNER_LOCKED as u64);
         serial::puts("\r\n");
     }
 }
@@ -300,8 +339,13 @@ pub fn observe_none() {
     unsafe {
         LAST_LABEL = 0;
         SPOOF_STREAK = 0;
+        // r19c: absence always releases the lock immediately, otherwise
+        // ABSENT_SEC could never grow and BATH/SLEEP would never fire.
+        OWNER_LOCKED = false;
+        OWNER_STREAK = 0;
+        OWNER_STRIKES = 0;
     }
-    serial::puts("[STIGMERGY] face label=UNKNOWN no_face\r\n");
+    serial::puts("[STIGMERGY] face label=UNKNOWN no_face lock=0\r\n");
 }
 
 /// Host pushes a voice observation: `voice <26 ints>`.
@@ -450,6 +494,7 @@ pub fn report() {
     serial::puts(" cycles="); serial::put_hex(tsc);
     serial::puts(" dwell="); serial::put_hex(temporal(4) as u64);
     serial::puts(" absent="); serial::put_hex(temporal(5) as u64);
+    serial::puts(" lock="); serial::put_hex(owner_locked() as u64);
     serial::puts("\r\n");
 }
 

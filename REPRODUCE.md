@@ -58,6 +58,16 @@ Exorcist before promotion), then `dmn done` starts a 15 minute cooldown and
 SLEEP drops sensor polling from 2 s to 10 s (~0% NPU). On owner re-entry at most
 one thought is spoken. No loop, no repeated reflection.
 
+r19c OWNER lock: measured live, George's face scores `d1 = 328..1846` against
+slot 0, while a different face/object in the frame scores `3031..4365`
+(`FACE_THRESHOLD = 2200`, `MAX_STRANGER_DIST = 8000`). Ring-0 now runs an
+integer Schmitt trigger: 3 consecutive confident owner frames acquire the
+lock; a marginal frame with `d1 <= OWNER_HOLD_DIST (2600)` keeps the label
+OWNER with no new pheromone deposit, so one bad head angle cannot flash red;
+2 consecutive frames beyond that band release the lock and allow STRANGER.
+`face none` releases immediately so `ABSENT_SEC`, BATH and SLEEP still fire.
+Both `stigmergy` and every `face` receipt now carry `lock=0x...1/0`.
+
 r19b live-use fixes (host-side only, no kernel image change): boot now replays
 the OWNER face/voice mean templates into ring-0 slot 0 (`vault show` ->
 `enroll face` / `enroll voice`), so `label=OWNER` and the gold trail work from
@@ -111,7 +121,7 @@ shasum -a 256 target/temple-rust.img
 Expected Milestone 5 release image SHA-256 (JIT-rendered `varoom` + 2 KiB JIT slots + telemetry + games):
 
 ```
-311f186388ea385e8f51e20afa7b296cdb0ecfd63fcc652d6d85e7318df5bbfc  target/temple-rust.img  (r19: DMN bath/sleep states)
+63b6c581dc5d4caf3aeeffb4ce52a1c4588958f09449265b93acf8a7add0a708  target/temple-rust.img  (r19c: OWNER lock hysteresis)
 
 Historical anchors: r18 = 8809678b0416576619b15d50f193c2645dddf0ac49453f2c85359aaace2b4b92,
 r17 = 0b6ed6a735e6d7e2ee9a3b7bbd926ffa63a3be485c8434cd2bfed6fc42f8c75d,

@@ -55,7 +55,7 @@ Build artifacts (`target/`), the TempleOS ISO (`iso/`), the extracted filesystem
 | `drivers/mod.rs` | Drivers module root |
 | `drivers/ata.rs` | Bare-metal ATA PIO driver, LBA28 READ SECTORS |
 | `rtc.rs` | Ring-0 wall clock via MC146818 CMOS ports `0x70`/`0x71`: `YYYY-MM-DD HH:MM:SS`, epoch seconds, `host(12,...)` temporal accessor |
-| `stigmergy.rs` | Ring-0 biometric arena: 4 identity slots (OWNER + 3 friends), open-set margin matching, 16x12x5 evaporating field with `CHEM_FRIEND` green trails, spatial kinematics, CMOS temporal state, REFLEX/BATH/SLEEP default-mode states (5 min absence, 15 min cooldown, one-thought wake), 60 FPS heatmap painter, `host(11/12,...)` JIT accessors, and a pheromone lease gating Ring-0 self-modification |
+| `stigmergy.rs` | Ring-0 biometric arena: 4 identity slots (OWNER + 3 friends), open-set margin matching, r19c OWNER lock hysteresis (integer Schmitt trigger: 3 frames to lock, narrow 2600 hold band, 2 strikes to unlock, `face none` releases immediately), 16x12x5 evaporating field with `CHEM_FRIEND` green trails, spatial kinematics, CMOS temporal state, REFLEX/BATH/SLEEP default-mode states (5 min absence, 15 min cooldown, one-thought wake), 60 FPS heatmap painter, `host(11/12,...)` JIT accessors, and a pheromone lease gating Ring-0 self-modification |
 
 ## Binaries — `src/bin/` (4 files)
 

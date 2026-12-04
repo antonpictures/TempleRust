@@ -257,6 +257,53 @@ def main():
             send_raw(sock, "enroll face " + nums, 0.4)
             out = send_raw(sock, "face 80 60 3 " + nums, 0.6)
             results.append(("owner_replay_vector_recognized", "label=OWNER" in out))
+
+            # r19c OWNER lock hysteresis (real ring-0 Schmitt trigger).
+            # Measured live: owner d1 = 328..1846, different face = 3031..4365.
+            send_raw(sock, "face none", 0.3)   # deterministic cold start
+            send_raw(sock, "enroll face " + nums, 0.4)
+            for _ in range(3):
+                send_raw(sock, "face 80 60 3 " + nums, 0.3)
+            out = send_raw(sock, "stigmergy", 0.3)
+            results.append(("owner_lock_acquired", "lock=0x0000000000000001" in out))
+
+            # Marginal owner frame: d1 = 2400 (> FACE_THRESHOLD 2200, inside the
+            # 2600 hold band) must NOT flicker to STRANGER.
+            marg = [min(511, int(v) + 150) if i < 16 else int(v)
+                    for i, v in enumerate(owner_face)]
+            mnums = " ".join(str(x) for x in marg)
+            out = send_raw(sock, "face 80 60 3 " + mnums, 0.4)
+            results.append(("owner_lock_no_stranger_flicker",
+                            "label=OWNER" in out and "label=STRANGER" not in out))
+            out = send_raw(sock, "face 80 60 3 " + mnums, 0.4)
+            results.append(("owner_lock_holds_across_frames", "label=OWNER" in out))
+            out = send_raw(sock, "stigmergy", 0.3)
+            results.append(("owner_lock_still_warm", "lock=0x0000000000000001" in out))
+
+            # A genuinely different face must still break the lock and turn red.
+            other = [min(511, int(v) + 150) for v in owner_face]
+            onums = " ".join(str(x) for x in other)
+            outs = [send_raw(sock, "face 80 60 3 " + onums, 0.35) for _ in range(3)]
+            results.append(("stranger_detected_after_unlock_strikes",
+                            "label=STRANGER" in outs[-1]))
+            out = send_raw(sock, "stigmergy", 0.3)
+            results.append(("owner_lock_released_by_stranger",
+                            "lock=0x0000000000000000" in out))
+
+            # Open-set guard: a vector far from EVERY template is not a stranger.
+            far = " ".join(["-500"] * 32)
+            out = send_raw(sock, "face 80 60 3 " + far, 0.4)
+            results.append(("open_set_far_vector_not_stranger",
+                            "label=STRANGER" not in out))
+
+            # Absence releases immediately so BATH/SLEEP can still fire.
+            out = send_raw(sock, "face none", 0.3)
+            results.append(("no_face_releases_owner_lock",
+                            "no_face" in out and "lock=0" in out))
+
+            src = open(os.path.join(ROOT, "src", "stigmergy.rs"), encoding="utf-8").read()
+            results.append(("owner_lock_frames_constant", "OWNER_LOCK_FRAMES: u8 = 3" in src))
+            results.append(("owner_hold_band_narrow", "OWNER_HOLD_DIST: i32 = 2600" in src))
             sock.close()
         finally:
             qemu.terminate()
