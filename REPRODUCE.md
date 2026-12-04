@@ -58,6 +58,36 @@ Exorcist before promotion), then `dmn done` starts a 15 minute cooldown and
 SLEEP drops sensor polling from 2 s to 10 s (~0% NPU). On owner re-entry at most
 one thought is spoken. No loop, no repeated reflection.
 
+r19e measurement instrumentation (host-side only, no kernel image change): every
+daemon line now ends in ` ts=<epoch_ms>` appended as a SUFFIX, so `grep "face
+label=OWNER"` and any anchored parser keep working while latency becomes
+measurable. Every line of a multi-line Ring-0 reply is stamped individually —
+appending once to the whole reply left the `face`/`voice` record undated and put
+the clock on the trailing `holy>` prompt; `presence_metrics.py` also binds that
+legacy shape to the record above it. `[mutate] > mark T1-start` writes a `#MARK T1-start ts=...` line to
+`~/.sifta-logs/temple-daemon.log` and goes nowhere else — not Ring-0, not
+Bonsai, not speech. `tools/presence_metrics.py <log>` splits on the marks and
+reports frames, frames/min (camera health), label histogram, lock fraction,
+d1 min/med/p95/max, acquisition frames, longest locked run, absence
+announcements, and — separately — the count of frames in the `2200 < d1 <=
+2600` hysteresis hold band. That band is deliberately unlabelled by Ring-0, so
+it is reported as *unmeasured*, never as "no errors". Copy the raw log to
+`~/.sifta-logs/sessions/` first; analysis runs on the copy.
+
+The same host-only fold adds three trial-operator fixes. A bare `T4c-start` /
+`T12-END` is now accepted as a mark (previously it fell through to Bonsai and
+silently produced no marker), and `auto <script>` emits both endpoints itself at
+machine-timed offsets: `auto T6` (360 s), `auto T5` (48 s), `auto subgrace` /
+`auto T4c` (15 s), `auto T4b` (22 s), `auto gate` (200 ms CI fixture), or the
+generic `auto <label> <seconds>`. Type it once and walk away; only `mark` steps
+may run inside a script. Absence grace is now a 40 s wall-clock gate latched to
+one `face none` per absence (live trials put the old count-of-4 trigger at
+35.8-35.9 s with a ~9 s camera cadence), re-armed by the next face. Finally, the
+`[NOVELTY] …` line that was previously stderr-only is written to the daemon log
+too, so `presence_metrics.py`'s absence column is no longer structurally zero.
+All of this lives in the host bridge plus `src/presence.rs` (not declared in
+`src/main.rs`), so `target/temple-rust.img` stays at `63b6c58…`.
+
 r19d camera grace (host-side only, no kernel image change): the SENSE daemon
 (`glance_ram`) and the stigmergy daemon (`stig_capture_face`) both opened
 `avfoundation` device `0` with ffmpeg on 3 s loops. Concurrent grabs collided,

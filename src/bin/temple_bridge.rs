@@ -30,6 +30,11 @@ use reflex::*;
 #[path = "../crypto.rs"]
 mod crypto;
 
+// r19e: pure host-only presence logic (trial marks, timed replay, absence
+// grace). NOT declared in src/main.rs, so the ring-0 image is unchanged.
+#[path = "../presence.rs"]
+mod presence;
+
 const SOCK_PATH: &str = "/tmp/temple-com1.sock";
 const FFMPEG_BIN: &str = "/opt/homebrew/bin/ffmpeg";
 /// Dedicated laptop audio device — locks to built-in MacBook Pro mic and rejects iPhone/Continuity devices.
@@ -1340,23 +1345,29 @@ static DMN_THOUGHT: Mutex<String> = Mutex::new(String::new());
 // simultaneous grabs collide and Vision returns faces:0, which was being read
 // as "George left the frame". One mutex serializes every camera consumer.
 static CAMERA_LOCK: Mutex<()> = Mutex::new(());
-// A run of dropped frames must not announce "I don't see you". 4 consecutive
-// misses (~12 s at the 3 s cadence) before `face none`; the novelty speech
-// fires off that label change, so it inherits the same grace. 12 s is
-// negligible against the 300 s BATH threshold, so absence still works.
-pub const FACE_MISS_GRACE: u8 = 4;
-static FACE_MISSES: AtomicU8 = AtomicU8::new(0);
+// r19e: wall-clock absence gate, latched once per absence. Live trials put the
+// first `face none` at 35.8-35.9 s after the last OWNER frame (4 captures at a
+// measured ~9 s cadence), so 40 s expresses the real intent. The old count-of-4
+// constant also re-emitted `face none` on EVERY miss past the 4th (5 receipts
+// in T5, 2 in T4b); the gate fires once and re-arms only on a real face.
+pub const FACE_MISS_MS: u64 = presence::AbsenceGate::DEFAULT_GRACE_MS;
+static ABSENCE: Mutex<presence::AbsenceGate> = Mutex::new(presence::AbsenceGate::new());
+
+fn now_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64).unwrap_or(0)
+}
 
 fn stig_face_seen(stream_lock: &Arc<Mutex<UnixStream>>, x: i32, y: i32, jitter: i32, vec: &[i32]) {
-    FACE_MISSES.store(0, Ordering::Relaxed);
+    ABSENCE.lock().unwrap().seen(now_ms());
     let nums = vec.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(" ");
     let out = stig_send(stream_lock, &format!("face {} {} {} {}", x, y, jitter, nums));
     daemon_log(&out);
 }
 
 fn stig_face_missed(stream_lock: &Arc<Mutex<UnixStream>>) {
-    let n = FACE_MISSES.fetch_add(1, Ordering::Relaxed) + 1;
-    if n >= FACE_MISS_GRACE {
+    let fire = ABSENCE.lock().unwrap().miss(now_ms(), FACE_MISS_MS);
+    if fire {
         let out = stig_send(stream_lock, "face none");
         daemon_log(&out);
     }
@@ -1628,8 +1639,48 @@ fn daemon_log(line: &str) {
     let _ = fs::create_dir_all(&dir);
     if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true)
         .open(dir.join("temple-daemon.log")) {
-        let _ = writeln!(f, "{}", line.trim_end());
+        // r19e: a suffix, not a prefix. Every existing `face label=` grep and
+        // any anchored log parser keep working; the clock is for latency math.
+        let ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        // A Ring-0 reply is MULTI-LINE: "[STIGMERGY] face ...\r\nholy> ".
+        // Appending once to the whole string stamped only the trailing `holy>`
+        // line, leaving the face/voice record undated. Stamp each line instead.
+        for ln in line.lines() {
+            if ln.trim().is_empty() { continue; }
+            let _ = writeln!(f, "{} ts={}", ln.trim_end(), ms);
+        }
     }
+}
+
+/// The one and only trial-marker sink. `mark X`, bare `T4c-start`, and the
+/// `auto` replay all land here: host log + local echo, never COM1 or Bonsai.
+fn emit_mark(label: &str) {
+    daemon_log(&format!("#MARK {}", label));
+    println!("[MARK] {}", label);
+}
+
+/// Terry's `Auto` idea: stuff a timed script into stdin. The bridge emits the
+/// marks itself at exact offsets, so the operator can walk away without
+/// fighting a stopwatch. Only `mark` steps are allowed inside a script.
+fn run_auto(steps: &[presence::AutoStep]) {
+    let t0 = Instant::now();
+    let total_ms = steps.last().map(|s| s.delay_ms).unwrap_or(0);
+    println!("[AUTO] {} marks over {} ms -- leave the frame now", steps.len(), total_ms);
+    for step in steps {
+        let target = Duration::from_millis(step.delay_ms);
+        let wait = target.saturating_sub(t0.elapsed());
+        if !wait.is_zero() {
+            thread::sleep(wait);
+        }
+        match presence::classify_mark(&step.command) {
+            Some(label) => emit_mark(&label),
+            None => println!("[AUTO] refused unsafe step: {}", step.command),
+        }
+    }
+    println!("[AUTO] done in {} ms", t0.elapsed().as_millis());
 }
 
 // ---- Persistent multi-sample biometric VLookup ----
@@ -2181,6 +2232,10 @@ fn novelty_cortex_wakeup(
             push_creature_frame(stream_lock, CREATURE_FRAME);
         }
         eprintln!("[NOVELTY] {} -> {}", reason, clean);
+        // r19e: the terminal line above was stderr-only, so the daemon log
+        // never contained it and presence_metrics' absence column was always
+        // zero even when the creature spoke. Same suffix as every other line.
+        daemon_log(&format!("[NOVELTY] {} -> {}", reason, clean));
     }
     CORTEX_BUSY.store(false, Ordering::Relaxed);
 }
@@ -2882,6 +2937,25 @@ fn main() {
             save_persistence();
             println!("[BRIDGE] Exiting.");
             break;
+        }
+
+        // r19e: Terry's `Auto` -- machine-timed mark replay. Type once, walk
+        // away; the bridge emits both endpoints itself. The stdin loop is
+        // blocked for the script duration while all daemon threads keep running.
+        if goal_lower == "auto" || goal_lower.starts_with("auto ") {
+            match presence::auto_script(&goal[4..]) {
+                Some(steps) => run_auto(&steps),
+                None => println!("[AUTO] unknown script: {}", goal[4..].trim()),
+            }
+            continue;
+        }
+
+        // r19e: trial delimiter for tools/presence_metrics.py. `mark X` and
+        // bare `T4c-start` both work. Never sent to Ring-0 or Bonsai, never
+        // spoken -- it only marks the daemon log.
+        if let Some(label) = presence::classify_mark(goal) {
+            emit_mark(&label);
+            continue;
         }
 
         if goal_lower.starts_with("photo ") || goal_lower == "photo" || goal_lower == "terry" {

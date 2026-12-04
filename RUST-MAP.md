@@ -7,7 +7,7 @@ Build artifacts (`target/`), the TempleOS ISO (`iso/`), the extracted filesystem
 (`extracted_templeos/`), mutable ledgers (`data/*.jsonl`) and the dead patch file
 (`attic/gr-primitives.rs`) are intentionally **not** uploaded.
 
-## Kernel core — `src/` (44 files)
+## Kernel core — `src/` (45 files)
 
 `no_std`, integer-only, no heap. Runs in ring 0.
 
@@ -56,17 +56,18 @@ Build artifacts (`target/`), the TempleOS ISO (`iso/`), the extracted filesystem
 | `drivers/ata.rs` | Bare-metal ATA PIO driver, LBA28 READ SECTORS |
 | `rtc.rs` | Ring-0 wall clock via MC146818 CMOS ports `0x70`/`0x71`: `YYYY-MM-DD HH:MM:SS`, epoch seconds, `host(12,...)` temporal accessor |
 | `stigmergy.rs` | Ring-0 biometric arena: 4 identity slots (OWNER + 3 friends), open-set margin matching, r19c OWNER lock hysteresis (integer Schmitt trigger: 3 frames to lock, narrow 2600 hold band, 2 strikes to unlock, `face none` releases immediately), 16x12x5 evaporating field with `CHEM_FRIEND` green trails, spatial kinematics, CMOS temporal state, REFLEX/BATH/SLEEP default-mode states (5 min absence, 15 min cooldown, one-thought wake), 60 FPS heatmap painter, `host(11/12,...)` JIT accessors, and a pheromone lease gating Ring-0 self-modification |
+| `presence.rs` | r19e host-only pure logic (NOT in the kernel crate): `AbsenceGate` (40 s wall-clock grace, latched once, re-armed by `seen()`), `classify_mark` (`mark X` + bare `T<n>[a-z]?-(start\|end)`), and `auto_script` built-ins (`T4b`, `subgrace`/`T4c`, `T5`, `T6`, `gate`) plus generic `auto <label> <seconds>`. Shared with `tools/presence_gate.rs` so it is gate-testable without QEMU |
 
 ## Binaries — `src/bin/` (4 files)
 
 | File | What it does |
 |---|---|
-| `temple_bridge.rs` | Native host bridge (3.1k lines): camera, microphone and Ollama cortex ↔ ring-0 OS over COM1; r19b restores OWNER vault replay at boot, logs daemon telemetry to `~/.sifta-logs/temple-daemon.log`, and passes `dmn`/`time`/`heatmap`/numeric-enroll straight to Ring-0; r19d serializes both ffmpeg camera consumers behind `CAMERA_LOCK` and requires 4 consecutive misses before `face none` |
+| `temple_bridge.rs` | Native host bridge (3.1k lines): camera, microphone and Ollama cortex ↔ ring-0 OS over COM1; r19b restores OWNER vault replay at boot, logs daemon telemetry to `~/.sifta-logs/temple-daemon.log`, and passes `dmn`/`time`/`heatmap`/numeric-enroll straight to Ring-0; r19d serializes both ffmpeg camera consumers behind `CAMERA_LOCK`; r19e appends `ts=<epoch_ms>` to daemon lines, logs `[NOVELTY]` to the daemon log, latches `face none` once per absence via `AbsenceGate`, accepts bare `T4c-start` trial marks, and runs `auto <script>` timed replay |
 | `cortex_hud.rs` | Floating borderless desktop HUD — talking face and persistent subtitles (egui) |
 | `make_image.rs` | Host tool: kernel ELF → bootable BIOS disk image (`cargo image`) |
 | `test_reflex.rs` | Reflex probe binary |
 
-## Host tools — `tools/` (17 files)
+## Host tools — `tools/` (24 files)
 
 Host-side, `std`, outside the kernel. Probes and differential test gates.
 
@@ -89,6 +90,7 @@ Host-side, `std`, outside the kernel. Probes and differential test gates.
 | `m5_slice2_gate.rs` | HolyC string/runtime truth-vector gate |
 | `m5_slice3_gate.rs` | Transpiler lexer/parser/codegen gate |
 | `m5_slice4_gate.rs` | No-trig integer transpiler gate |
+| `presence_gate.rs` | r19e rustc gate for `src/presence.rs`: 39.999 s stays silent, 40 s announces once, latch holds, `seen()` re-arms; mark aliases and `auto` built-ins |
 
 ## Tests — 1 file
 
@@ -102,6 +104,8 @@ Host-side, `std`, outside the kernel. Probes and differential test gates.
   experiment loop (`autonomous.py`, `llm_loop.py`, `vlm_agent.py`, `sense_bridge.py`, …).
 - `tools/*.py` — boot-greeting generator, capture, packaging, `voiceprint_vec.py` (26 x i16 variance-normalized voice descriptor: z-scores vs enrolled mean/std, rejects other speakers), `biometric_vault.py` (persistent multi-sample face/voice VLookup, mode 0600, mean vector replay at boot) and helper scripts.
 - `tools/retina_face.swift` — compiled with `swiftc -O` to `target/debug/retina_face`. Apple Vision face geometry → 32 x i16 integer descriptor; one frame in memory, discarded immediately. Pixels never enter QEMU.
-- `engine/test_stigmergy_hardware.py` — 40th gate suite: integer field math mirror, persistent VLookup mean-vector checks, and live ring-0 `enroll face` / `face` / `voice` / `stigmergy` receipts and spoof contradiction test.
+- `tools/presence_metrics.py` — r19e log analyzer (`--selftest` fixture included): marks, frames/min, label histogram, lock fraction, d1 stats, censored hold band, acquisition, longest run, absence announcements.
+- `engine/test_stigmergy_hardware.py` — gate suite: integer field math mirror, persistent VLookup mean-vector checks, live ring-0 `enroll face` / `face` / `voice` / `stigmergy` receipts and spoof contradiction test; r19e adds timestamp/host-mark/grace/novelty-log assertions.
+- `engine/test_presence_host.py` — 41st gate suite: compiles `tools/presence_gate.rs`, checks the analyzer's absence column, and verifies bridge wiring for marks, `auto`, grace and `[NOVELTY]` logging.
 - `docs/` — milestone writeups, COM1 protocol, verifier claims, video guide.
-- `run.sh`, `verify.sh` — launcher and release gate (39 suites + image/manifest hashes).
+- `run.sh`, `verify.sh` — launcher and release gate (41 suites + image/manifest hashes).

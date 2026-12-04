@@ -247,10 +247,44 @@ def main():
             results.append(("camera_mutex_serializes_both_grabs",
                             "static CAMERA_LOCK: Mutex<()>" in br
                             and br.count("CAMERA_LOCK.lock()") >= 2))
-            results.append(("face_miss_grace_is_4_frames",
-                            "FACE_MISS_GRACE: u8 = 4" in br))
-            results.append(("no_immediate_absence_announcement",
-                            "n >= FACE_MISS_GRACE" in br))
+            presence_rs = open(os.path.join(ROOT, "src", "presence.rs"),
+                               encoding="utf-8").read()
+            results.append(("face_miss_grace_is_40_seconds",
+                            "DEFAULT_GRACE_MS: u64 = 40_000" in presence_rs
+                            and "FACE_MISS_MS" in br))
+            results.append(("absence_latched_once_per_absence",
+                            "ABSENCE.lock().unwrap().miss(now_ms(), FACE_MISS_MS)" in br
+                            and "ABSENCE.lock().unwrap().seen(now_ms())" in br))
+
+            # r19e: timestamps are a SUFFIX (existing greps must survive), marks
+            # are host-only, and the analyzer must parse a fixture correctly.
+            results.append(("daemon_log_timestamp_suffix",
+                            "duration_since(std::time::UNIX_EPOCH)" in br
+                            and '"{} ts={}"' in br))
+            results.append(("daemon_log_stamps_every_reply_line",
+                            "for ln in line.lines()" in br
+                            and '"{} ts={}", ln.trim_end(), ms' in br))
+            results.append(("mark_is_host_only",
+                            "presence::classify_mark(goal)" in br
+                            and 'daemon_log(&format!("#MARK {}", label))' in br))
+            results.append(("bare_label_alias_exists",
+                            "is_bare_trial(&lower)" in presence_rs
+                            and 'matches!(&lower[i..], "-start" | "-end")' in presence_rs))
+            results.append(("auto_timed_replay_wired",
+                            "presence::auto_script(&goal[4..])" in br
+                            and "fn run_auto" in br))
+            results.append(("novelty_reaches_daemon_log",
+                            'daemon_log(&format!("[NOVELTY] {} -> {}", reason, clean))' in br))
+            analyzer = os.path.join(ROOT, "tools", "presence_metrics.py")
+            analyzer_ok = False
+            if os.path.isfile(analyzer):
+                try:
+                    ar = subprocess.run([sys.executable, analyzer, "--selftest"],
+                                        capture_output=True, text=True, timeout=20)
+                    analyzer_ok = ar.returncode == 0 and json.loads(ar.stdout).get("ok") is True
+                except Exception:
+                    analyzer_ok = False
+            results.append(("presence_metrics_fixture", analyzer_ok))
 
             # Functional: the exact mean vector the bridge replays at boot must
             # be accepted by Ring-0 and yield label=OWNER. This catches a
