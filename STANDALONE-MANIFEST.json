@@ -59,7 +59,7 @@
     "src/bin/engine_autonomous.rs": "b36acf0ea15e00ec38081b3aba1b04d2e723fbd660ee8d78029df837bf16b231",
     "src/bin/engine_experiment.rs": "125cd51f0af3351406a4806368139cde665c3cc9badd1140823b25a4e57f0e46",
     "src/bin/engine_heldout.rs": "6e6b1b8ffbbba218ad7699965f82b46205ccd24c6b26380e90fcae2baa111e22",
-    "src/bin/engine_llm_loop.rs": "57663ae263612041ec23de0f5fb87aa47702241ecbc15a015e5db444c1a4afa7",
+    "src/bin/engine_llm_loop.rs": "f1df2b12bff32818902cecbdaa1d2c86cca83abace1ada3e8cda3e2126f53e42",
     "src/bin/engine_multi_model_handoff.rs": "c955eb9325f84ecbc4e3d92cebb55c6910369e6c7b69b1a5022e76a346739803",
     "src/bin/engine_policy.rs": "0f6de1c491986329c547a9408ab4278232b265cddccd61b502ec411bba972c9c",
     "src/bin/engine_protocol.rs": "d6df0f5a358a74d2eccc22cbf15dab543a6367d16624aecc8c7ed11fda392bf2",
@@ -80,9 +80,9 @@
     "src/bin/overnight_logger.rs": "26a0c0b30bfccdc472b9273c0c6fea6e6b97961812dc0d88465625aca29c3705",
     "src/bin/presence_metrics.rs": "27e01770303e205e3ff102b121364780ab60f199abab5cf92479689c24d4062f",
     "src/bin/retina_face.rs": "affeb34f30b00f87aef2ba148b039a837236492e514e5bef0057312a59271d37",
-    "src/bin/run_llm_loop.rs": "92cacdc1dd726262829062a2aa2bf04fcf05dc889ca6dfc497e8c024db9eed74",
+    "src/bin/run_llm_loop.rs": "2cab5e1d9a6cb0ab6598cf77f74548a7bfe9b803b71758df1c978c6518c8cf4a",
     "src/bin/sense_bridge.rs": "16d6c94683bbc3d394e5742c0b5acf95d5c2e0faa62e1a266a95f55c79f26b88",
-    "src/bin/temple_bridge.rs": "54c7afa7eab47c1872009b0cb8ad68c01d2308c0ed349d07ca996b04a43f6d63",
+    "src/bin/temple_bridge.rs": "6645a7ab48767ce95e7b120d6738c319d4f109787de085569640b40cafaa16a9",
     "src/bin/test_reflex.rs": "677ab165b134721c7482b58be54302bdebf4c23746744a153775b017f7a5a87e",
     "src/bin/tool_analyze_overnight.rs": "bc0028c160b8aa5350525147e2ac0b073a670fc70d1600c49499c35d96d81806",
     "src/bin/tool_self_improve_tick.rs": "893ed56da6cf6e1cc73cfe44b4e1ae1a8370a57918fe88c672c44e66edb910e1",
@@ -160,5 +160,5 @@
     "tools/vad_segment_gate.rs": "b642fa687e630fdb4d97ab6dad28da853dfc6535da438df35d89690916175999"
   },
   "image_sha256": "fb25e0b5c913da3b2219a5d30ebb26ad6cd9e4a99d0aa85d0790910993d5ef01",
-  "snapshot_sha256": "72e84a7f06d7e1c29160d2e0c816506a9facd74a15a8da849a4643aede61a2d3"
+  "snapshot_sha256": "f3e8368fd630445fac41d7be6819bd359a967c7d9b6fe65d501af08a61ffb0db"
 }

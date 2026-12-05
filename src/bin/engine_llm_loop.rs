@@ -145,12 +145,15 @@ pub fn extract_source(raw: &str) -> String {
     } else { s.to_string() };
     let lines: Vec<String> = s.lines().map(|l| l.trim().trim_matches('`').trim().to_string()).filter(|l| !l.is_empty()).collect();
     if lines.is_empty() { return String::new(); }
+    let strip_comment = |line: &str| -> String {
+        line.split("//").next().unwrap_or(line).trim().to_string()
+    };
     for line in &lines {
         if line.contains("host(") || line.contains("while(") || line.contains(';') {
-            return line.clone();
+            return strip_comment(line);
         }
     }
-    lines[0].clone()
+    strip_comment(&lines[0])
 }
 
 pub fn validate_source(src: &str) -> Vec<String> {
@@ -161,6 +164,12 @@ pub fn validate_source(src: &str) -> Vec<String> {
     if src.contains('"') || src.contains('\'') || src.contains('`') { errors.push("string_literals_unsupported".to_string()); }
     if src.matches('(').count() != src.matches(')').count() { errors.push("unbalanced_()".to_string()); }
     if src.matches('{').count() != src.matches('}').count() { errors.push("unbalanced_{}".to_string()); }
+    if src.contains("||") || src.contains("&&") {
+        errors.push("logical_operators_unsupported".to_string());
+    }
+    if src.contains(">>") || src.contains("<<") {
+        errors.push("shift_operators_unsupported".to_string());
+    }
     let lowered = src.to_lowercase();
     for bad in ["save ", "patch ", "jit ", "promote", "revert", "reset_scratch", "@th1", "@tr1"] {
         if lowered.contains(bad) { errors.push("shell_or_protocol_command_not_source".to_string()); }

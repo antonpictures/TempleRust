@@ -1794,6 +1794,14 @@ fn query_fly_status(stream_lock: &Arc<Mutex<UnixStream>>) -> String {
 /// Mirrors ring-0 `LAST_LABEL`: 0 unknown, 1 owner, 2 stranger.
 static STIG_LABEL: AtomicU8 = AtomicU8::new(0);
 static PREV_STIG_LABEL: AtomicU8 = AtomicU8::new(0);
+// Label debounce: guest classification flickers OWNER<->UNKNOWN<->STRANGER
+// while the owner moves/waves (descriptor drift). A raw transition must hold
+// for STIG_LABEL_STABLE_MS before it can fire novelty events, otherwise a
+// single UNKNOWN frame reads as "George left" (UNKNOWN maps to 0, same as
+// nobody-in-frame). Real departures still fire, ~15 s late.
+static STABLE_STIG_LABEL: AtomicU8 = AtomicU8::new(0);
+static STIG_CANDIDATE: Mutex<(u8, u64)> = Mutex::new((0, 0));
+pub const STIG_LABEL_STABLE_MS: u64 = 15_000;
 // r19: at most one thought is spoken when the owner returns.
 static DMN_THOUGHT: Mutex<String> = Mutex::new(String::new());
 // r19d: the SENSE daemon (glance_ram) and the stigmergy daemon
@@ -1868,6 +1876,18 @@ fn note_stig_label(out: &str) {
     if out.contains("label=OWNER") { STIG_LABEL.store(1, Ordering::Relaxed); }
     else if out.contains("label=STRANGER") { STIG_LABEL.store(2, Ordering::Relaxed); }
     else if out.contains("label=UNKNOWN") { STIG_LABEL.store(0, Ordering::Relaxed); }
+}
+
+fn debounced_stig_label() -> u8 {
+    let raw = STIG_LABEL.load(Ordering::Relaxed);
+    let now = now_ms();
+    let mut cand = STIG_CANDIDATE.lock().unwrap();
+    if cand.0 != raw {
+        *cand = (raw, now);
+    } else if now.saturating_sub(cand.1) >= STIG_LABEL_STABLE_MS {
+        STABLE_STIG_LABEL.store(raw, Ordering::Relaxed);
+    }
+    STABLE_STIG_LABEL.load(Ordering::Relaxed)
 }
 
 fn stig_json_int(s: &str, key: &str) -> Option<i32> {
@@ -4634,7 +4654,7 @@ fn main() {
             // Novelty-triggered cortex wakeup (>=15s cooldown).
             // Presence comes from the ring-0 stigmergy identity label, not the
             // old motion-only SEE byte — so leaving the frame says "I don't see you".
-            let label_now = STIG_LABEL.load(Ordering::Relaxed);
+            let label_now = debounced_stig_label();
             let label_prev = PREV_STIG_LABEL.swap(label_now, Ordering::Relaxed);
             if label_now == 1 && label_prev == 0 {
                 let thought = std::mem::take(&mut *DMN_THOUGHT.lock().unwrap());

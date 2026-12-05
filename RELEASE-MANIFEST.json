@@ -1,5 +1,5 @@
 {
-  "count": 111,
+  "count": 112,
   "files": {
     ".cargo/config.toml": "90d957f52f5acc0f63ce52c1365464e8795c3bbd6b09d4fbed2b6687bbd5c083",
     "Cargo.lock": "adb6b6de69adccb5c82fcc38b1db1498360edaae8aebd9014d727c27f5477b86",
@@ -54,8 +54,9 @@
     "src/bin/llm_bridge.rs": "8886bd7dcb2fc2a407550d5d39ddfe703acd31ff8e0ce87fa8abc6c5fb1a4083",
     "src/bin/presence_metrics.rs": "27e01770303e205e3ff102b121364780ab60f199abab5cf92479689c24d4062f",
     "src/bin/retina_face.rs": "affeb34f30b00f87aef2ba148b039a837236492e514e5bef0057312a59271d37",
+    "src/bin/run_llm_loop.rs": "2cab5e1d9a6cb0ab6598cf77f74548a7bfe9b803b71758df1c978c6518c8cf4a",
     "src/bin/sense_bridge.rs": "16d6c94683bbc3d394e5742c0b5acf95d5c2e0faa62e1a266a95f55c79f26b88",
-    "src/bin/temple_bridge.rs": "54c7afa7eab47c1872009b0cb8ad68c01d2308c0ed349d07ca996b04a43f6d63",
+    "src/bin/temple_bridge.rs": "6645a7ab48767ce95e7b120d6738c319d4f109787de085569640b40cafaa16a9",
     "src/bin/test_reflex.rs": "677ab165b134721c7482b58be54302bdebf4c23746744a153775b017f7a5a87e",
     "src/bin/voiceprint_cli.rs": "0e6e717d37b94b06101db7e9e3964372f0adae9e5a493da0fe7ebaf718b60c92",
     "src/bin/web_search.rs": "d3a926e6f074150ddfaf9ae188f6ebea561233620250d88d8399bd750f4772cb",
@@ -130,5 +131,5 @@
   "prior_tictactoe_image_sha256": "b28dd337db48ce1bf837ed82379dadc7075f4ad3fee65b1f9170561c34e10c50",
   "prior_varoom_image_sha256": "1ae75b7e4457a0bd13bcc3c76701b86c549c3bde0d9b5688f1bf50616ceda9df",
   "schema": "templerust.release/v8.8",
-  "snapshot_sha256": "b199e1458ddf8972918fbafe3c2662e39a2d253af434e600a4f984e16ed4c0a5"
+  "snapshot_sha256": "563870744824a72038af4a02855d1c33c8ac0151f33b39c34eb08210bc084053"
 }

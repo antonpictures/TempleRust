@@ -73,7 +73,29 @@ fn json_string_after(text: &str, key: &str) -> Option<String> {
             match it.next() {
                 Some('n') => out.push('\n'), Some('t') => out.push('\t'),
                 Some('r') => out.push('\r'), Some('"') => out.push('"'),
-                Some('\\') => out.push('\\'), Some(other) => out.push(other), None => break,
+                Some('\\') => out.push('\\'),
+                Some('u') => {
+                    let hex: String = it.by_ref().take(4).collect();
+                    let cp = u32::from_str_radix(&hex, 16).unwrap_or(0xfffd);
+                    if (0xd800..0xdc00).contains(&cp) {
+                        // high surrogate: expect a following \uXXXX low surrogate
+                        let mut look = it.clone();
+                        if look.next() == Some('\\') && look.next() == Some('u') {
+                            let hex2: String = look.by_ref().take(4).collect();
+                            let lo = u32::from_str_radix(&hex2, 16).unwrap_or(0xfffd);
+                            if (0xdc00..0xe000).contains(&lo) {
+                                it = look;
+                                let full = 0x10000 + ((cp - 0xd800) << 10) + (lo - 0xdc00);
+                                if let Some(ch) = char::from_u32(full) { out.push(ch); }
+                                continue;
+                            }
+                        }
+                        out.push('\u{fffd}');
+                    } else if let Some(ch) = char::from_u32(cp) {
+                        out.push(ch);
+                    }
+                }
+                Some(other) => out.push(other), None => break,
             }
         } else { out.push(c); }
     }
@@ -93,10 +115,13 @@ fn quote(s: &str) -> String {
     o
 }
 
-fn ask_llm(model: &str, goal: &str, candidate: &str) -> Option<String> {
-    let user = format!("{}\nCurrent source: {}\nReturn ONLY the improved HolyRust source, one line.", goal, candidate);
+fn ask_llm(model: &str, goal: &str, candidate: &str, feedback: &str) -> Option<String> {
+    let user = format!("{}\nCurrent source: {}\n{}\nReturn ONLY the improved HolyRust source, one line. You MUST change the code.", goal, candidate, feedback);
     let body = format!("{{\"model\":{},\"messages\":[{{\"role\":\"user\",\"content\":{}}}],\"temperature\":0.2,\"stream\":false}}", quote(model), quote(&user));
-    let out = Command::new("curl").args(["-sSL", "--max-time", "90", "-H", "Content-Type: application/json",
+    // Reasoning models can take minutes on a full-shader prompt; 90 s was
+    // too short (Nemotron needed ~102 s) and looked like "ollama_unavailable".
+    let timeout = std::env::var("OLLAMA_TIMEOUT").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(300);
+    let out = Command::new("curl").args(["-sSL", "--max-time", &timeout.to_string(), "-H", "Content-Type: application/json",
         "-d", &body, "http://localhost:11434/v1/chat/completions"])
         .output().ok()?;
     let text = String::from_utf8_lossy(&out.stdout);
@@ -163,12 +188,16 @@ fn run(goal: &str, sock: &str, image: &Path, max_attempts: usize, model: &str) -
         eprintln!("[M5] QEMU/COM1 unavailable");
         return 1;
     };
+    // Drain the boot banner/prompt first: wait_for stops at the first marker in
+    // its buffer, and a stale boot prompt would make the first round look clean.
+    let _ = wait_for(&mut client, "holy>", 12.0);
     println!("[M5] model={} endpoint=ollama key_redacted=true max_attempts={}", model, max_attempts);
     let ledger = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("data/llm-receipt.jsonl");
     let mut candidate = VAROOM_V0.to_string();
     let mut accepted = false;
+    let mut feedback = String::new();
     for i in 0..max_attempts {
-        let Some(raw) = ask_llm(model, goal, &candidate) else {
+        let Some(raw) = ask_llm(model, goal, &candidate, &feedback) else {
             println!("[M5] attempt={} status=error reason=ollama_unavailable", i + 1);
             continue;
         };
@@ -176,18 +205,27 @@ fn run(goal: &str, sock: &str, image: &Path, max_attempts: usize, model: &str) -
         let errors = validate_source(&src);
         let mut status = "rejected";
         let mut result = "reject";
-        if errors.is_empty() {
+        if src == candidate {
+            // Compiling the unchanged baseline is not an improvement.
+            feedback = "Previous attempt was rejected: source unchanged.\n".to_string();
+            println!("[M5] attempt={} rejected: source unchanged", i + 1);
+        } else if errors.is_empty() {
             // Stage + bench via COM1 (raw serial commands; no promotion).
             let sent = client.write_all(format!("patch frame {}\n", src).as_bytes()).is_ok();
             let out = if sent { wait_for(&mut client, "holy>", 20.0) } else { String::new() };
             if out.contains("[JIT_ERR]") || out.is_empty() {
                 result = "reject";
+                let err = out.split("[JIT_ERR]").nth(1).and_then(|r| r.lines().next()).unwrap_or("JIT_ERR").trim().to_string();
+                feedback = format!("Previous attempt was rejected by the kernel: {}\n", err);
             } else {
                 result = "accept";
                 status = "accepted";
                 candidate = src.clone();
                 accepted = true;
             }
+        }
+        if !errors.is_empty() {
+            feedback = format!("Previous attempt failed static validation: {}\n", errors.join(", "));
         }
         let ev = serde_json::json!({
             "kind": "llm_attempt", "attempt": i + 1, "status": status,
@@ -213,6 +251,7 @@ fn selftest() -> i32 {
     ok = ok && !validate_source("host(1)||host(2)").is_empty();
     ok = ok && !validate_source("host(1>>2)").is_empty();
     ok = ok && extract_source("```\nhost(4,0,0,0);s=1 // note\n```") == "host(4,0,0,0);s=1";
+    ok = ok && json_string_after("\"content\":\"while(y\\u003c640)\"", "\"content\"") == Some("while(y<640)".to_string());
     ok = ok && sha256("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
     println!("[SELFTEST] ok={}", ok);
     if ok { 0 } else { 1 }
