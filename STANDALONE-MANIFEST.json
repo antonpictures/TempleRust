@@ -62,7 +62,7 @@
     "src/bin/capture_game.rs": "2c5e09f3182ce99e4913bafc8b61c7ce4aa33649ab938e48c1d19711adab43e6",
     "src/bin/cortex_hud.rs": "0300f79ea452eb7c773df40e4f00b37e23a4004ccc22c9e7a408b01e4e656855",
     "src/bin/engine_authorize.rs": "150e16deec4e44f163a3630250983e3656c5add6024762fe2d4e87cb5f138621",
-    "src/bin/engine_auto_loop.rs": "44b2aacf294849a68bb9f7a89ccca7c2309dcb166480737facc47d5a5b162474",
+    "src/bin/engine_auto_loop.rs": "a3670ba5874b1a684a4beff9f516aa81d89701089b7fff0bdd7124defbdc2138",
     "src/bin/engine_autonomous.rs": "9d661f2b895aac524f0c83856335d6ad034b58b715e35cdb24d799876e75cd49",
     "src/bin/engine_experiment.rs": "125cd51f0af3351406a4806368139cde665c3cc9badd1140823b25a4e57f0e46",
     "src/bin/engine_heldout.rs": "6e6b1b8ffbbba218ad7699965f82b46205ccd24c6b26380e90fcae2baa111e22",
@@ -74,7 +74,7 @@
     "src/bin/engine_scar.rs": "81549fd3316d1044ea36c1fd607324b6347c824c51ce55443f26c9155146e496",
     "src/bin/engine_self_model.rs": "dde9c04538ad8567ce5ddf63f9a69031d7615c8495a5f7487ff80496cab4b2cd",
     "src/bin/engine_verify_chain.rs": "4421202cde70e025775fcf2b5cfbe832701a8ea071aebd7af097c36be559837b",
-    "src/bin/engine_vlm_agent.rs": "b94b43f9abc4b9f556d4ca484bd607fdce8dc9efeb57c73e3446c0d6376c8fe4",
+    "src/bin/engine_vlm_agent.rs": "482b8b1d7c6144460eb345080804b8ead51a9c5c159be22dea561fe59a2a3033",
     "src/bin/engine_voiceprint.rs": "7753e0427ae9d73e5c06e2f8d0ab5260237070a8f913c411000ef84852d802a0",
     "src/bin/final_check.rs": "3f0b622e47557f43895ea84ad90313023f97e0fb9e088460cb5a1d8e88ecff02",
     "src/bin/fly_connectome.rs": "d2a225ef54247ea87c79bf97365beb83e5c3052d14d80b2b5b656e1b1c66370d",
@@ -167,5 +167,5 @@
     "tools/vad_segment_gate.rs": "b642fa687e630fdb4d97ab6dad28da853dfc6535da438df35d89690916175999"
   },
   "image_sha256": "522a322858b88974b5eeb712a4f0e30988d6be8bab132c4e3f9f8c49c922e3a0",
-  "snapshot_sha256": "8d1f66a29d636f782daf94157e3d75e76b08894374916c97c5e27656cfd58385"
+  "snapshot_sha256": "584692d3e0a3d64d98313a1749532b9f00509258f781c99e8e09574267597491"
 }

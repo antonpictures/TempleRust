@@ -87,6 +87,82 @@ impl VlmClient {
     }
 }
 
+pub const PROMPTS: [(&str, &str); 4] = [
+    (
+        "blocks",
+        "This is a falling-block puzzle on a black background. A brown frame surrounds a 10x16 grid; \
+         one cyan piece is falling. Reply with exactly ONE lowercase key: \
+         a=move left, d=move right, w=rotate, s=drop faster, q=quit. Nothing else.",
+    ),
+    (
+        "varoom",
+        "This is a pseudo-3D road racer. A blue sky sits above a curving gray road with red/yellow curbs \
+         and a small car near the bottom. Reply with exactly ONE lowercase key: \
+         a=steer left, d=steer right, w=faster, s=slower, q=quit. Nothing else.",
+    ),
+    (
+        "flapbat",
+        "This is a one-key obstacle game on a black background. A small horizontal bat is on the left \
+         and green vertical pillars with gaps scroll right-to-left. Reply with exactly ONE lowercase key: \
+         w=flap upward (avoid pillars), q=quit. Nothing else.",
+    ),
+    (
+        "tictactoe",
+        "This is a 3x3 tic-tac-toe board. Yellow X is the human, cyan O is the kernel. \
+         Cells are numbered 1=top-left through 9=bottom-right. Reply with exactly ONE lowercase digit: \
+         1..9 to place your X in an empty cell, n for a new game, q=quit. Nothing else.",
+    ),
+];
+
+/// Port of `PROMPTS[game]` as a fallible lookup (the Python dict raises KeyError
+/// for games it does not know, e.g. "doodle" and "pong").
+pub fn prompt_for(game: &str) -> Option<&'static str> {
+    PROMPTS.iter().find(|(g, _)| *g == game).map(|(_, p)| *p)
+}
+
+pub const STAT_KEYS: [&str; 6] = [
+    "flap_frames",
+    "flap_collisions",
+    "ttt_wins",
+    "ttt_losses",
+    "ttt_draws",
+    "host_table_entries",
+];
+
+/// Port of the `stats()` counter extraction: `re.search(r"\b{key}=(\d+)", text)`.
+///
+/// Returns every key in Python dict order with its first match (or `None`).
+pub fn parse_kernel_stats(text: &str) -> Vec<(&'static str, Option<u64>)> {
+    STAT_KEYS
+        .iter()
+        .map(|&key| (key, first_counter(text, key)))
+        .collect()
+}
+
+fn first_counter(text: &str, key: &str) -> Option<u64> {
+    let needle = format!("{}=", key);
+    let bytes = text.as_bytes();
+    let mut from = 0;
+    while let Some(rel) = text[from..].find(&needle) {
+        let pos = from + rel;
+        // `\b` before the key: start of text or a non-word char precedes it.
+        let boundary = pos == 0 || !(bytes[pos - 1].is_ascii_alphanumeric() || bytes[pos - 1] == b'_');
+        if boundary {
+            let digits: String = text[pos + needle.len()..]
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            if digits.is_empty() {
+                return None;
+            }
+            return digits.parse().ok();
+        }
+        from = pos + 1;
+    }
+    None
+}
+
+
 pub fn play<F>(
     game: &str,
     steps: usize,
