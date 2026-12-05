@@ -1,0 +1,31 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  kernel:
+    # The kernel only exists for x86_64-unknown-none; build it on Linux.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-none
+      - name: Build Ring-0 kernel
+        run: cargo build --target x86_64-unknown-none --bin temple-rust
+
+  harness:
+    # The host side is macOS-targeted (Vision / Whisper / avfoundation), so the
+    # full test harness runs on a macOS runner.
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build verifier binary used by the harness
+        run: cargo build --features bridge --bin tool_verify_receipt
+      - name: Rust gate harness
+        working-directory: gate-tests
+        run: cargo test --offline || cargo test

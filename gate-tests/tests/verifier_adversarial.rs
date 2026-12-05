@@ -9,7 +9,7 @@ fn repo_root() -> String {
     // gate-tests/ lives inside the repo: the repo root is the parent.
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_string_lossy().to_string()
 }
-const SOURCE_RECEIPT: &str = "data/varoom-receipt-m5.jsonl";
+const SOURCE_RECEIPT: &str = "examples/fixtures/varoom-receipt-m5.jsonl";
 
 fn verifier() -> String { format!("{}/target/debug/tool_verify_receipt", repo_root()) }
 fn source_receipt() -> String { format!("{}/{}", repo_root(), SOURCE_RECEIPT) }

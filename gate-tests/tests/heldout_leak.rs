@@ -20,7 +20,7 @@ mod engine_self_model;
 
 use engine_heldout::{assert_no_leak, HELDOUT_INPUTS};
 
-const LEDGERS: [&str; 2] = ["data/varoom-receipt-m5.jsonl", "data/llm-receipt-m4.jsonl"];
+const LEDGERS: [&str; 2] = ["examples/fixtures/varoom-receipt-m5.jsonl", "examples/fixtures/llm-receipt-m4.jsonl"];
 // gate-tests/ lives inside the repo: the repo root is the parent.
 fn repo_root() -> String {
     // gate-tests/ lives inside the repo: the repo root is the parent.
