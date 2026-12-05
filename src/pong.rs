@@ -7,7 +7,8 @@ use crate::{console, keyboard, llama};
 
 const FIELD_LEFT: isize = 8;
 const FIELD_RIGHT: isize = 632;
-const FIELD_TOP: isize = 8;
+// Reserve a top band for the HUD so score/title never overlap the field.
+const FIELD_TOP: isize = 34;
 const FIELD_BOTTOM: isize = 712;
 const PADDLE_W: isize = 12;
 const PADDLE_H: isize = 120;
@@ -91,9 +92,9 @@ fn draw_hud() {
     let n2 = u32_dec(unsafe { SCORE_R }, &mut d2);
     for i in 0..n2 { b[n] = d2[i]; n += 1; }
     if let Ok(s) = core::str::from_utf8(&b[..n]) {
-        console::draw_text(260, 6, s, console::YELLOW);
+        console::draw_text(260, 8, s, console::YELLOW);
     }
-    console::draw_text(8, 6, "PONG  w/s left  i/k right  q quit", console::LIGHT_CYAN);
+    console::draw_text(8, 8, "PONG  w/s left  i/k right  q quit", console::LIGHT_CYAN);
 }
 
 fn reset_round() {

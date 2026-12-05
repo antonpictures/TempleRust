@@ -312,7 +312,7 @@ pub fn observe_face(bytes: &[u8]) {
             if label == 1 {
                 if !SEEN_EVER { DWELL_START = now; SEEN_EVER = true; }
                 if ABSENT_SEC >= 60 && LAST_SEEN_EPOCH != 0 {
-                    serial::puts("[STIGMERGY] WELCOME BACK GEORGE absent_sec=");
+                    serial::puts("[STIGMERGY] WELCOME BACK absent_sec=");
                     serial::put_hex(ABSENT_SEC as u64);
                     serial::puts("\r\n");
                     DWELL_START = now;

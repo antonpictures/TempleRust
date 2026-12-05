@@ -3530,11 +3530,11 @@ fn novelty_cortex_wakeup(
 
     // NO_FACE_OWNER_LEFT is deterministic — don't waste an LLM call.
     if reason == "NO_FACE_OWNER_LEFT" {
-        let cmd = "say I DON'T SEE YOU GEORGE".to_string();
+        let cmd = "say I DON'T SEE YOU".to_string();
         if let Ok(mut s) = stream_lock.lock() {
             let _ = writeln!(s, "{}", cmd);
         }
-        if speak_enabled { speak("I DON'T SEE YOU GEORGE", voice); }
+        if speak_enabled { speak("I DON'T SEE YOU", voice); }
         push_creature_frame(stream_lock, CREATURE_FRAME);
         eprintln!("[NOVELTY] {} -> {}", reason, cmd);
         daemon_log(&format!("[NOVELTY] {} -> {}", reason, cmd));
@@ -3694,10 +3694,7 @@ fn sanitize_llm_cmd(cmd: &str) -> String {
 }
 
 fn boot_greeting_prompt() -> String {
-    format!(
-        "Situation: TempleRust just booted. Owner: {}. Generate ONE short FIRST-PERSON spoken greeting (4-7 words, ALL UPPERCASE) for George. Reply with ONLY: say <GREETING>.",
-        get_owner_name()
-    )
+    "Situation: TempleRust just booted. Generate ONE short FIRST-PERSON spoken greeting (4-7 words, ALL UPPERCASE). NEVER use a person's name. Reply with ONLY: say <GREETING>.".to_string()
 }
 
 static CONVERSATION: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
@@ -3962,7 +3959,7 @@ fn record_boot_count() -> i64 {
 fn get_owner_name() -> String {
     env::var("USER")
         .or_else(|_| env::var("LOGNAME"))
-        .unwrap_or_else(|_| "GEORGE".into())
+        .unwrap_or_else(|_| "OWNER".into())
         .to_uppercase()
 }
 
@@ -4565,9 +4562,9 @@ fn main() {
     // Boot glance & immediate canvas push (zero latency)
     let boot_count = record_boot_count();
     let boot_fallback = if boot_count == 1 {
-        format!("say HELLO {} I AM AWAKE", get_owner_name())
+        "say HELLO I AM AWAKE".to_string()
     } else {
-        "say WELCOME BACK GEORGE".to_string()
+        "say WELCOME BACK".to_string()
     };
     let boot_cmd = if test_mode {
         boot_fallback.clone()
@@ -4687,8 +4684,8 @@ fn main() {
                 // Bonsai back-brain: for major events, set a bridge line that
                 // will be injected into LFM3's next turn (THIS TURN ONLY).
                 let bonsai_line = match reason.as_str() {
-                    "NO_FACE_OWNER_LEFT" => Some("George left the frame. Say you don't see him, dryly.".to_string()),
-                    r if r.starts_with("SEE_CHANGE 0->1") => Some("George just returned. Welcome him back, dryly.".to_string()),
+                    "NO_FACE_OWNER_LEFT" => Some("The owner left the frame. Say you don't see them, dryly.".to_string()),
+                    r if r.starts_with("SEE_CHANGE 0->1") => Some("The owner just returned. Welcome them back, dryly.".to_string()),
                     r if r.starts_with("SEE_CHANGE") && r.ends_with("->2") => Some("A stranger appeared. Be cautious.".to_string()),
                     _ => None,
                 };
@@ -5752,12 +5749,12 @@ fn main() {
             let r = glance_ram(true, true);
             println!("[WAVE] Sensing room: MOTION={} HEAR={}...", r.scratch[2], r.scratch[5]);
             let prompt = format!(
-                "George just waved at the organism (senses: motion={}, hear={}, see={}). React with a short first-person spoken answer to the wave. Reply with ONE: say <UPPERCASE ANSWER>",
+                "Someone just waved at the organism (senses: motion={}, hear={}, see={}). React with a short first-person spoken answer to the wave. Reply with ONE: say <UPPERCASE ANSWER>",
                 r.scratch[2], r.scratch[5], r.scratch[1]
             );
             let t0 = Instant::now();
             let ans = ask_ollama(&current_model, &prompt, SYSTEM_PROMPT)
-                .unwrap_or_else(|| "say I SEE YOU WAVING GEORGE".into());
+                .unwrap_or_else(|| "say I SEE YOU WAVING".into());
             let dt = t0.elapsed().as_secs_f64();
             println!("[WAVE] Talk-back answered in {:.2}s -> {}", dt, ans);
 

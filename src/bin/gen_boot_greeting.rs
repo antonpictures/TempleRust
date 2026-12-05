@@ -194,7 +194,7 @@ fn main() {
         Err(e) => { eprintln!("[greet] {}", e); std::process::exit(1); }
     };
     println!("[greet] local model: {}", model);
-    let text = value("--text").unwrap_or_else(|| "HELLO GEORGE".into());
+    let text = value("--text").unwrap_or_else(|| "HELLO".into());
     match generate(&model, &text, 4) {
         Ok(cmd) => {
             println!("[greet] greeting source: {}", cmd);
