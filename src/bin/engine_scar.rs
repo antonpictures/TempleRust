@@ -36,25 +36,140 @@ pub fn sanitize_holyrust(cmd: &str) -> String {
         s = s.trim_matches('`').trim().to_string();
         let lower = s.to_lowercase();
         if lower.starts_with("holyrust") || lower.starts_with("holyc") {
-            s = s.split_once('\n').map(|(_, rest)| rest.trim().to_string()).unwrap_or_default();
+            // Python: s.split("\n", 1)[-1].strip() -- with no newline the whole
+            // string is the last element, so it is kept (stripped).
+            s = match s.split_once('\n') {
+                Some((_, rest)) => rest.trim().to_string(),
+                None => s.trim().to_string(),
+            };
         }
     }
     if s.contains('\n') {
         s = s.lines().next().unwrap_or("").trim().to_string();
     }
-    // Strip // comments
     if let Some(idx) = s.find("//") {
         s = s[..idx].trim().to_string();
     }
-    // Compact redundant whitespace around punctuation
-    s = s.replace("; ", ";");
-    s = s.replace(" ;", ";");
-    s = s.replace("( ", "(");
-    s = s.replace(" )", ")");
-    s = s.replace(", ", ",");
-    s = s.replace(" ,", ",");
-    s = s.replace("  ", " ");
-    s.trim().to_string()
+    let s = compact_punctuation(&s);
+    let s = collapse_whitespace(&s);
+    expand_c_isms(&s)
+}
+
+/// Mirror of `re.sub(r"\s*([;{},=<>+*/-])\s*", r"\1", s)`.
+fn compact_punctuation(s: &str) -> String {
+    fn is_punct(c: char) -> bool {
+        matches!(c, ';' | '{' | '}' | ',' | '=' | '<' | '>' | '+' | '*' | '/' | '-')
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if is_punct(c) {
+            while out.ends_with(char::is_whitespace) {
+                out.pop();
+            }
+            out.push(c);
+            while chars.peek().map(|c| c.is_whitespace()).unwrap_or(false) {
+                chars.next();
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Mirror of `re.sub(r"\s+", " ", s).strip()`.
+fn collapse_whitespace(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut pending_space = false;
+    for c in s.chars() {
+        if c.is_whitespace() {
+            pending_space = true;
+        } else {
+            if pending_space && !out.is_empty() {
+                out.push(' ');
+            }
+            pending_space = false;
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn expand_c_isms(s: &str) -> String {
+    let s = rewrite_incdec(s, '+');
+    let s = rewrite_incdec(&s, '-');
+    let s = rewrite_compound(&s, '+');
+    let s = rewrite_compound(&s, '-');
+    s.replace("||", "|").replace("&&", "&")
+}
+
+/// Mirror of `re.sub(r"([a-z])\s*\+\+", r"\1=\1+1", s)` (and the `--` variant).
+fn rewrite_incdec(s: &str, op: char) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c.is_ascii_lowercase() {
+            let mut j = i + 1;
+            while j < chars.len() && chars[j].is_whitespace() {
+                j += 1;
+            }
+            if j + 1 < chars.len() && chars[j] == op && chars[j + 1] == op {
+                // Replacement text is not rescanned, matching re.sub.
+                out.push(c);
+                out.push('=');
+                out.push(c);
+                out.push(op);
+                out.push('1');
+                i = j + 2;
+                continue;
+            }
+        }
+        out.push(c);
+        i += 1;
+    }
+    out
+}
+
+/// Mirror of `re.sub(r"([a-z])\s*\+=\s*([^;}]+)", r"\1=\1+\2", s)` (and `-=`).
+fn rewrite_compound(s: &str, op: char) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c.is_ascii_lowercase() {
+            let mut j = i + 1;
+            while j < chars.len() && chars[j].is_whitespace() {
+                j += 1;
+            }
+            if j + 1 < chars.len() && chars[j] == op && chars[j + 1] == '=' {
+                let mut k = j + 2;
+                while k < chars.len() && chars[k].is_whitespace() {
+                    k += 1;
+                }
+                // `[^;}]+` is greedy up to the first ';' or '}' (or end).
+                let mut end = k;
+                while end < chars.len() && chars[end] != ';' && chars[end] != '}' {
+                    end += 1;
+                }
+                if end > k {
+                    out.push(c);
+                    out.push('=');
+                    out.push(c);
+                    out.push(op);
+                    out.extend(&chars[k..end]);
+                    i = end;
+                    continue;
+                }
+            }
+        }
+        out.push(c);
+        i += 1;
+    }
+    out
 }
 
 pub fn validate_holyrust(cmd: &str) -> (bool, String) {
@@ -512,4 +627,70 @@ pub fn render_stigmergy_hud(slot_states: &[serde_json::Value], proof_line: &str)
         cmds.push(format!("jit {}0", glyphs));
     }
     cmds
+}
+
+// ---------------------------------------------------------------------------
+// Tests: expected values generated by the Python original
+// (engine/sifta_scar.py::sanitize_holyrust).
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod sanitize_tests {
+    use super::*;
+
+    fn check(input: &str, expected: &str) {
+        assert_eq!(sanitize_holyrust(input), expected, "input: {:?}", input);
+    }
+
+    #[test]
+    fn strips_markdown_fences() {
+        check("```holyrust\nhost(0,x,y,c);\n```", "host(0,x,y,c);");
+        check("```holyc\nif (a) { b = c + 1; }\n```", "if (a){b=c+1;}");
+        check("```\nhost(3, 0, 0, 10, 2);\n```", "host(3,0,0,10,2);");
+    }
+
+    #[test]
+    fn fence_without_newline_keeps_text() {
+        // Python: "holyrust host(...)".split("\n", 1)[-1] == the whole string.
+        check("```holyrust host(0,0,0,1)", "holyrust host(0,0,0,1)");
+    }
+
+    #[test]
+    fn strips_comments_and_extra_lines() {
+        check("host(0,x,y,c);  // draw pixel", "host(0,x,y,c);");
+        check("host(1,2,3,4);\nhost(5,6,7,8);", "host(1,2,3,4);");
+    }
+
+    #[test]
+    fn compacts_punctuation_and_whitespace() {
+        check("if ( a ) { b = c + 1 ; }", "if ( a ){b=c+1;}");
+        check("  host( 1 , 2 , 3 )  ", "host( 1,2,3 )");
+        check("foo    bar", "foo bar");
+        check("\t a\t=\tb \t", "a=b");
+        check("if(a>=b){c=a/b;}", "if(a>=b){c=a/b;}");
+    }
+
+    #[test]
+    fn expands_increment_and_decrement() {
+        check("x++;", "x=x+1;");
+        check("x -- ;", "x=x-1;");
+        check("while( x < 10 ) { x ++ ; }", "while( x<10 ){x=x+1;}");
+        check("x+++y", "x=x+1+y");
+        check("x++--", "x=x+1--");
+        // Uppercase identifiers are not touched by the [a-z] pattern.
+        check("A++ B--", "A++B--");
+    }
+
+    #[test]
+    fn expands_compound_assignment() {
+        check("a+=b;c-=2;", "a=a+b;c=c-2;");
+        check("x += y*z;", "x=x+y*z;");
+        check("a-=b;", "a=a-b;");
+        check("```holyrust\nwhile(x<2){ x += 1; }\n```", "while(x<2){x=x+1;}");
+    }
+
+    #[test]
+    fn logical_operators_reduced() {
+        check("a || b && c", "a | b & c");
+    }
 }

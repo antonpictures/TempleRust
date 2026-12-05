@@ -26,7 +26,7 @@ pub fn receipt_hash(receipt: &serde_json::Value) -> String {
     out
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct ReceiptError(pub String);
 impl std::fmt::Display for ReceiptError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "{}", self.0) }
@@ -88,25 +88,42 @@ impl<'a> MutationLog<'a> {
         Ok(g)
     }
 
+    /// seq 0 is anchored to a freshly reset kernel state.
+    pub fn anchor(&mut self) -> Result<String, ReceiptError> {
+        self.client
+            .sock
+            .write_all(b"reset\n")
+            .map_err(|e| ReceiptError(e.to_string()))?;
+        self.wait_prompt(10.0)?;
+        let g = self.state_crc()?;
+        self.genesis = Some(g.clone());
+        Ok(g)
+    }
+
     pub fn record(&mut self, command: &str) -> Result<serde_json::Value, ReceiptError> {
-        let pre = if let Some(last) = self.receipts.last() {
-            last.get("post").and_then(|v| v.as_str()).unwrap_or("").to_string()
-        } else if let Some(g) = &self.genesis {
-            g.clone()
-        } else {
-            self.begin()?
+        let Some(genesis) = self.genesis.clone() else {
+            return Err(ReceiptError("call anchor() first".to_string()));
         };
-        let seq = self.client.seq_counter();
+        let pre = self.state_crc()?;
+        let seq = self.receipts.len() as u64 + 1;
         let mut cmd_bytes = command.as_bytes().to_vec();
         cmd_bytes.push(b'\n');
         self.client.sock.write_all(&cmd_bytes).map_err(|e| ReceiptError(e.to_string()))?;
         self.wait_prompt(10.0)?;
         let post = self.state_crc()?;
+        let prev = self
+            .receipts
+            .last()
+            .and_then(|r| r.get("hash"))
+            .and_then(|v| v.as_str())
+            .map(String::from)
+            .unwrap_or(genesis);
         let mut receipt = serde_json::json!({
             "seq": seq,
             "command": command,
             "pre": pre,
             "post": post,
+            "prev": prev,
         });
         let h = receipt_hash(&receipt);
         receipt["hash"] = serde_json::json!(h);
@@ -118,29 +135,138 @@ impl<'a> MutationLog<'a> {
         self.record("land")
     }
 
+    /// Contiguous pre/post chain from the genesis anchor (port of
+    /// `MutationLog.verify`): prev links, receipt hashes, post/pre continuity
+    /// and seq+1 continuity.
     pub fn verify_chain(&self) -> Result<bool, ReceiptError> {
         let Some(genesis) = &self.genesis else {
-            return Err(ReceiptError("no genesis receipt".to_string()));
+            return Err(ReceiptError("empty chain or missing anchor".to_string()));
         };
-        let mut prev = genesis.clone();
-        let mut seen: std::collections::HashSet<u64> = std::collections::HashSet::new();
-        for r in &self.receipts {
-            let seq = r.get("seq").and_then(|v| v.as_u64()).unwrap_or(0);
-            if seen.contains(&seq) {
-                return Err(ReceiptError(format!("duplicate seq: {}", seq)));
-            }
-            seen.insert(seq);
-            let pre = r.get("pre").and_then(|v| v.as_str()).unwrap_or("");
-            if pre != prev {
-                return Err(ReceiptError(format!("chain break before seq {}", seq)));
-            }
-            let h = receipt_hash(r);
-            let got = r.get("hash").and_then(|v| v.as_str()).unwrap_or("");
-            if got != h {
-                return Err(ReceiptError(format!("receipt hash mismatch at seq {}", seq)));
-            }
-            prev = r.get("post").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        verify_receipts(&self.receipts, genesis)
+    }
+
+    /// Last post-state fingerprint, or the genesis anchor for an empty chain.
+    pub fn final_hash(&self) -> Option<String> {
+        self.receipts
+            .last()
+            .and_then(|r| r.get("post"))
+            .and_then(|v| v.as_str())
+            .map(String::from)
+            .or_else(|| self.genesis.clone())
+    }
+}
+
+/// Pure chain verifier (testable without a socket).
+pub fn verify_receipts(receipts: &[serde_json::Value], genesis: &str) -> Result<bool, ReceiptError> {
+    if receipts.is_empty() {
+        return Err(ReceiptError("empty chain or missing anchor".to_string()));
+    }
+    let first_pre = receipts[0].get("pre").and_then(|v| v.as_str()).unwrap_or("");
+    if first_pre != genesis {
+        return Ok(false);
+    }
+    let mut expected_prev = genesis.to_string();
+    let mut seen: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    for r in receipts {
+        let seq = r.get("seq").and_then(|v| v.as_u64()).unwrap_or(0);
+        if seen.contains(&seq) {
+            return Err(ReceiptError(format!("duplicate seq: {}", seq)));
         }
-        Ok(true)
+        seen.insert(seq);
+        let prev = r.get("prev").and_then(|v| v.as_str()).unwrap_or("");
+        if prev != expected_prev {
+            return Ok(false);
+        }
+        let h = receipt_hash(r);
+        let got = r.get("hash").and_then(|v| v.as_str()).unwrap_or("");
+        if got != h {
+            return Ok(false);
+        }
+        expected_prev = got.to_string();
+    }
+    for pair in receipts.windows(2) {
+        let (prev, cur) = (&pair[0], &pair[1]);
+        if prev.get("post") != cur.get("pre") {
+            return Ok(false);
+        }
+        let ps = prev.get("seq").and_then(|v| v.as_u64()).unwrap_or(0);
+        let cs = cur.get("seq").and_then(|v| v.as_u64()).unwrap_or(0);
+        if cs != ps + 1 {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+#[cfg(test)]
+mod replay_tests {
+    use super::*;
+
+    const GENESIS: &str = "0123456789abcdef";
+
+    fn receipt(seq: u64, command: &str, pre: &str, post: &str, prev: &str) -> serde_json::Value {
+        let mut r = serde_json::json!({
+            "seq": seq, "command": command, "pre": pre, "post": post, "prev": prev,
+        });
+        let h = receipt_hash(&r);
+        r["hash"] = serde_json::json!(h);
+        r
+    }
+
+    fn valid_chain() -> Vec<serde_json::Value> {
+        let r1 = receipt(1, "inspect", GENESIS, "aaaaaaaaaaaaaaaa", GENESIS);
+        let p1 = r1["hash"].as_str().unwrap().to_string();
+        let r2 = receipt(2, "save foo host(0,1,2,3);", "aaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbb", &p1);
+        let p2 = r2["hash"].as_str().unwrap().to_string();
+        let r3 = receipt(3, "exec bar", "bbbbbbbbbbbbbbbb", "cccccccccccccccc", &p2);
+        vec![r1, r2, r3]
+    }
+
+    #[test]
+    fn receipt_hash_matches_python() {
+        let r = serde_json::json!({"seq": 1, "command": "inspect", "pre": "0123456789abcdef", "post": "fedcba9876543210"});
+        assert_eq!(receipt_hash(&r), "a3de19e407ff0f7a");
+        let r = serde_json::json!({"seq": 2, "command": "save foo host(0,1,2,3);", "pre": "fedcba9876543210", "post": "0000000000000000"});
+        assert_eq!(receipt_hash(&r), "9d1e22dbd6d14364");
+        let r = serde_json::json!({"seq": 3, "command": "", "pre": "", "post": ""});
+        assert_eq!(receipt_hash(&r), "22655aed3a31a857");
+    }
+
+    #[test]
+    fn valid_chain_verifies() {
+        assert_eq!(verify_receipts(&valid_chain(), GENESIS), Ok(true));
+    }
+
+    #[test]
+    fn empty_chain_is_error() {
+        assert!(verify_receipts(&[], GENESIS).is_err());
+    }
+
+    #[test]
+    fn wrong_genesis_fails() {
+        assert_eq!(verify_receipts(&valid_chain(), "ffffffffffffffff"), Ok(false));
+    }
+
+    #[test]
+    fn broken_prev_link_fails() {
+        let mut chain = valid_chain();
+        chain[2]["prev"] = serde_json::json!("deadbeefdeadbeef");
+        assert_eq!(verify_receipts(&chain, GENESIS), Ok(false));
+    }
+
+    #[test]
+    fn tampered_hash_fails() {
+        let mut chain = valid_chain();
+        chain[1]["hash"] = serde_json::json!("0000000000000000");
+        assert_eq!(verify_receipts(&chain, GENESIS), Ok(false));
+    }
+
+    #[test]
+    fn seq_discontinuity_fails() {
+        let mut chain = valid_chain();
+        chain[2]["seq"] = serde_json::json!(7);
+        let h = receipt_hash(&chain[2]);
+        chain[2]["hash"] = serde_json::json!(h);
+        assert_eq!(verify_receipts(&chain, GENESIS), Ok(false));
     }
 }

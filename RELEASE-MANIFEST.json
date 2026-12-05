@@ -94,8 +94,8 @@
     "src/audio.rs": "4bfae461f4454aa3948b4fa837101de65d6ab2c117e7b06fa9d5bb3207485d4c",
     "src/bin/engine_policy.rs": "0f6de1c491986329c547a9408ab4278232b265cddccd61b502ec411bba972c9c",
     "src/bin/engine_protocol.rs": "d6df0f5a358a74d2eccc22cbf15dab543a6367d16624aecc8c7ed11fda392bf2",
-    "src/bin/engine_replay.rs": "79165dd8f4a3e0feb7395033042eb63b0c2f561d7a8a26b5618e8ca4f85ed87e",
-    "src/bin/engine_scar.rs": "9ff8bb5fda21d71504f81e93991c39c87949411cebba658aa544232d4ef33071",
+    "src/bin/engine_replay.rs": "14db49effa52962b524ce7cc1505da4f37410099ee21a086e11b6291c3a4eb46",
+    "src/bin/engine_scar.rs": "81549fd3316d1044ea36c1fd607324b6347c824c51ce55443f26c9155146e496",
     "src/bin/fly_connectome.rs": "d2a225ef54247ea87c79bf97365beb83e5c3052d14d80b2b5b656e1b1c66370d",
     "src/bin/gen_boot_greeting.rs": "9994e808d5217019bc041247111460cc926797a62b699763772587144757076d",
     "src/bin/presence_metrics.rs": "27e01770303e205e3ff102b121364780ab60f199abab5cf92479689c24d4062f",
@@ -181,5 +181,5 @@
   "prior_tictactoe_image_sha256": "b28dd337db48ce1bf837ed82379dadc7075f4ad3fee65b1f9170561c34e10c50",
   "prior_varoom_image_sha256": "1ae75b7e4457a0bd13bcc3c76701b86c549c3bde0d9b5688f1bf50616ceda9df",
   "schema": "templerust.release/v8.8",
-  "snapshot_sha256": "513a686ac6218fe71e5a6f8255aeda4f0b1cd2a8569b026011a72e08405e55d5"
+  "snapshot_sha256": "bdba27ee3569c2b0641343f4355b99942f5545508469e788471c793e289561e6"
 }

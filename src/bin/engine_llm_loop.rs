@@ -31,6 +31,45 @@ pub struct OllamaClient {
     pub api_key: String,
 }
 
+const SYSTEM_PROMPT: &str = r#"You are a Ring-0 HolyRust code generator connected by COM1 to a
+toy Rust kernel. Reply with ONLY raw HolyRust source code: no markdown, no
+explanation, no shell command prefix, no `save`/`patch`/`jit` wrapper.
+
+HolyRust grammar (EXACT, derived from src/jit.rs -- do not use any external
+"LANG_SPEC.md" grammar; that is a different project):
+  Program ::= Stmt*
+  Stmt    ::= "if" "(" Expr ")" Block [ "else" Block ]
+            | "while" "(" Expr ")" Block
+            | "return" Expr
+            | VAR "=" Expr | Expr
+  Block   ::= "{" Stmt* "}" | Stmt
+  Expr    ::= Cmp
+  Cmp     ::= Add ( ("=="|"!="|"<="|">="|"<"|">") Add )*
+  Add     ::= Mul ( ("+"|"-") Mul )*
+  Mul     ::= Unary ( ("*"|"/"|"%"|"&"|"|"|"^") Unary )*
+  Unary   ::= "-" Unary | Primary
+  Primary ::= "(" Expr ")" | INT | "arg" | "host" "(" [Expr ("," Expr)*] ")" | VAR
+  VAR     ::= one lowercase letter a..z (26 variables; no multi-letter names)
+  INT     ::= decimal digits only (no hex, no floats, no strings)
+Whitespace and ';' are skipped everywhere. Integers only, NO floats.
+The last bare Expr (or `return`) supplies the 64-bit return value; otherwise 0.
+
+host calls (all return integers, 1..5 arguments: id, a0, a1, a2, [a3=0]):
+  host(0,x,y,color)      plot single pixel (x<632, y<712, color 0..15)
+  host(3,x0,y,x1,color)  draw horizontal span x in [x0, x1) at row y when x0 < x1
+  host(4,0,0,0)          clear the left canvas
+  host(5,angle,0,0)      sin_q8 ; host(6,angle,0,0) cos_q8 (angle 0..255)
+  host(7,0,0,0)          tick counter
+  host(8,idx,0,0)        read scratch[idx] (idx masked 0..7)
+  host(9,idx,val,0)      WRITE scratch[idx] -- the verifier detects state mutation
+                         and will REJECT any candidate that writes scratch.
+
+Rules:
+  - Source must be <= 512 ASCII bytes (compiled machine code <= 2048 bytes) and contain no string literals.
+  - Keep framebuffer output and the final return value IDENTICAL to the baseline across all `arg` inputs.
+  - Real optimizations include hoisting loop-invariant expressions out of inner pixel loops into outer scanline loops, or replacing contiguous pixel loops with `host(3,x0,y,x1,color)` spans while keeping the exact same pixel sum.
+  - Output exactly one raw HolyRust program, nothing else."#;
+
 impl OllamaClient {
     pub fn new(model: Option<&str>, base_url: Option<&str>, timeout: Option<u64>, api_key: Option<&str>, url: Option<&str>) -> Self {
         let base = base_url.unwrap_or("http://localhost:11434").trim_end_matches('/').to_string();
@@ -58,12 +97,12 @@ impl OllamaClient {
 
     pub fn ask(&self, goal: &str, feedback: &str) -> Result<String, String> {
         let user = format!("Goal: {}\n\nVerifier feedback on previous attempt:\n{}", goal, feedback);
-        let system_prompt = "You are a Ring-0 HolyRust code generator. Reply with ONLY raw HolyRust source code.";
+
         let payload = serde_json::json!({
             "model": self.model,
             "temperature": 0.2,
             "messages": [
-                {"role": "system", "content": system_prompt},
+                {"role": "system", "content": SYSTEM_PROMPT},
                 {"role": "user", "content": user},
             ],
         });

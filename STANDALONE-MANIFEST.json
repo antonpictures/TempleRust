@@ -104,17 +104,17 @@
     "src/bin/authorize_promote.rs": "d4db2ac4dac926e4e6bb805358b38544da67863a82d4c300c4aacf177685d10e",
     "src/bin/capture_game.rs": "2c5e09f3182ce99e4913bafc8b61c7ce4aa33649ab938e48c1d19711adab43e6",
     "src/bin/cortex_hud.rs": "0300f79ea452eb7c773df40e4f00b37e23a4004ccc22c9e7a408b01e4e656855",
-    "src/bin/engine_authorize.rs": "94cc9b63e3ed89f9ddff9bca316b577d64ef5f7eaa8fa59c573adeb6f963e4ee",
+    "src/bin/engine_authorize.rs": "150e16deec4e44f163a3630250983e3656c5add6024762fe2d4e87cb5f138621",
     "src/bin/engine_auto_loop.rs": "44b2aacf294849a68bb9f7a89ccca7c2309dcb166480737facc47d5a5b162474",
     "src/bin/engine_autonomous.rs": "b36acf0ea15e00ec38081b3aba1b04d2e723fbd660ee8d78029df837bf16b231",
     "src/bin/engine_experiment.rs": "125cd51f0af3351406a4806368139cde665c3cc9badd1140823b25a4e57f0e46",
     "src/bin/engine_heldout.rs": "6e6b1b8ffbbba218ad7699965f82b46205ccd24c6b26380e90fcae2baa111e22",
-    "src/bin/engine_llm_loop.rs": "d53815f9ea7bfab434af519739b1960447bba1b67f7b21dcf6e0af1ceebb3cc0",
+    "src/bin/engine_llm_loop.rs": "57663ae263612041ec23de0f5fb87aa47702241ecbc15a015e5db444c1a4afa7",
     "src/bin/engine_multi_model_handoff.rs": "c955eb9325f84ecbc4e3d92cebb55c6910369e6c7b69b1a5022e76a346739803",
     "src/bin/engine_policy.rs": "0f6de1c491986329c547a9408ab4278232b265cddccd61b502ec411bba972c9c",
     "src/bin/engine_protocol.rs": "d6df0f5a358a74d2eccc22cbf15dab543a6367d16624aecc8c7ed11fda392bf2",
-    "src/bin/engine_replay.rs": "79165dd8f4a3e0feb7395033042eb63b0c2f561d7a8a26b5618e8ca4f85ed87e",
-    "src/bin/engine_scar.rs": "9ff8bb5fda21d71504f81e93991c39c87949411cebba658aa544232d4ef33071",
+    "src/bin/engine_replay.rs": "14db49effa52962b524ce7cc1505da4f37410099ee21a086e11b6291c3a4eb46",
+    "src/bin/engine_scar.rs": "81549fd3316d1044ea36c1fd607324b6347c824c51ce55443f26c9155146e496",
     "src/bin/engine_self_model.rs": "dde9c04538ad8567ce5ddf63f9a69031d7615c8495a5f7487ff80496cab4b2cd",
     "src/bin/engine_verify_chain.rs": "4421202cde70e025775fcf2b5cfbe832701a8ea071aebd7af097c36be559837b",
     "src/bin/engine_vlm_agent.rs": "b94b43f9abc4b9f556d4ca484bd607fdce8dc9efeb57c73e3446c0d6376c8fe4",
@@ -219,5 +219,5 @@
     "verify.sh": "01f1c3ed9a735076f12036cb7c58c7b12b898d3da3f0f294f1300747f89bb0d5"
   },
   "image_sha256": "fb25e0b5c913da3b2219a5d30ebb26ad6cd9e4a99d0aa85d0790910993d5ef01",
-  "snapshot_sha256": "316fc1063b5daa0e997b93558e796470bb16ad53aab14b5d644428437a505773"
+  "snapshot_sha256": "98500fb9a22c166d04046425c79985d6937cc82af59bd5a131b5c692831c758a"
 }

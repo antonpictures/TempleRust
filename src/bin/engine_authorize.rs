@@ -63,11 +63,9 @@ pub fn authorize_promote(
     let ledger_path = ledger_path.unwrap_or(DEFAULT_LLM_LEDGER);
     let audit_ledger = audit_ledger.unwrap_or(DEFAULT_AUDIT_LEDGER);
     let lp = std::path::PathBuf::from(ledger_path);
-    if !lp.exists() {
+    if !lp.exists() || !crate::engine_self_model::chain_ok(&lp) {
         return Err(format!("ledger hash chain invalid or missing: {}", ledger_path));
     }
-    // chain_ok check - use engine_self_model
-    // (simplified: just check file exists and parseable)
 
     let records = load_jsonl(&lp);
     let target = select_attempt(&records, run_id, attempt)?;
@@ -138,7 +136,12 @@ pub fn authorize_revert(
     audit_ledger: Option<&str>,
 ) -> Result<serde_json::Value, String> {
     let audit_ledger = audit_ledger.unwrap_or(DEFAULT_AUDIT_LEDGER);
-    let expected_prev_sha = expected_prev_sha.unwrap_or("");
+    let expected_prev_sha = match expected_prev_sha {
+        Some(s) => s.to_string(),
+        // Python: hashlib.sha256(b"").hexdigest() -- the empty-slot anchor.
+        None => sha256_hex(b""),
+    };
+    let expected_prev_sha = expected_prev_sha.as_str();
 
     let st_before_frame = client.send(None, "state", "").ok_or("state query failed")?;
     let st_before = state_fields(&st_before_frame);
