@@ -38,13 +38,13 @@ python3 -m engine.verify_chain --replay examples/sample_verified_run/replay.json
 
 ### 2. Run All 20 Test Suites
 ```bash
-./verify.sh
+./target/debug/gate_runner
 ```
 
 ### 3. Boot the OS (Two Terminals)
 **Terminal 1 (QEMU):**
 ```bash
-./run.sh llm
+./target/debug/temple_launch llm
 ```
 **Terminal 2 (AI Bridge):**
 ```bash

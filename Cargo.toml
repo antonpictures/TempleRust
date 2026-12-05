@@ -113,6 +113,19 @@ path = "src/bin/llm_bridge.rs"
 required-features = ["bridge"] # serde_json + sha2
 
 [[bin]]
+name = "gate_runner"
+path = "src/bin/gate_runner.rs"
+required-features = ["bridge"] # serde_json + sha2
+
+[[bin]]
+name = "temple_launch"
+path = "src/bin/temple_launch.rs"
+
+[[bin]]
+name = "package_dmg"
+path = "src/bin/package_dmg.rs"
+
+[[bin]]
 name = "sense_bridge"
 path = "src/bin/sense_bridge.rs"
 required-features = ["bridge"] # serde_json

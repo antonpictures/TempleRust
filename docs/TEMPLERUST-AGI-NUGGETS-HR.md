@@ -118,7 +118,7 @@ lists *learned skills*, not files). Host-side `data/` + `engine/` exist outside 
 
 ## stigmergicode.com / stigmergicoin.com (requested sites)
 
-- In-repo **"stigmergicode"** = stigmergy engine above; **working + tested**. Confirm: `./verify.sh`
+- In-repo **"stigmergicode"** = stigmergy engine above; **working + tested**. Confirm: `./target/debug/gate_runner`
   (`test_sifta_stigmergy`) → ALL_PASS; `cargo run --bin test_reflex`.
 - **stigmergicode.com** and **stigmergicoin.com** both **DNS-resolve** (Cloudflare `104.21.*` /
   `172.67.*`) but currently serve **HTTP 502** from origin ("error code: 502"). I **cannot** bring them

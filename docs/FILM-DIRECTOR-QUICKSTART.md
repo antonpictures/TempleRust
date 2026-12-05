@@ -14,7 +14,7 @@ cargo +nightly image
 ## 2. Play interactively (on your Mac)
 
 ```bash
-./run.sh          # QEMU window + stdio serial
+./target/debug/temple_launch          # QEMU window + stdio serial
 ```
 
 At the `holy>` prompt (or in `src/bin/llm_bridge.rs`, where explicit `save`/`jit`/`patch` lines with `host(` now go straight to the kernel):

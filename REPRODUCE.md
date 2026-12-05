@@ -143,7 +143,7 @@ or recover from a lost vault file. Set `TEMPLE_BIOMETRIC_VAULT` to relocate it.
 
 The launcher runs QEMU with `-m 1G -smp 2`. In a JIT frame the field is readable
 as `host(11, chem, cell, 0)` — chem 0 owner, 1 stranger, 2 voice, 3 spoof.
-`./verify.sh` now runs 40 suites including `test_stigmergy_hardware`.
+`./target/debug/gate_runner` now runs 40 suites including `test_stigmergy_hardware`.
 
 ## TempleOS ISO
 

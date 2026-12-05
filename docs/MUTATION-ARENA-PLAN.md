@@ -9,7 +9,7 @@
 
 ```
 [Mac Host / Developer]
-  ├─ ./run.sh --arena          (Immediate zero-dependency ALife sandbox, NO LLM required)
+  ├─ ./target/debug/temple_launch --arena          (Immediate zero-dependency ALife sandbox, NO LLM required)
   ├─ [mutate] >                (Interactive conversational & mutation CLI via temple_bridge.rs)
   ├─ cortex_hud                (Desktop talking face + live typewriter subtitles via eframe)
   └─ COM1 Serial (@TH1 / @TR1) (Verified deterministic nerve cord, 512B frames, CRC32)
@@ -26,7 +26,7 @@
 
 ## 2. The 3 Core Deliverables (Priority Ranked)
 
-### Deliverable 1: One-Command Zero-LLM Launch (`./run.sh --arena`)
+### Deliverable 1: One-Command Zero-LLM Launch (`./target/debug/temple_launch --arena`)
 **Goal:** A developer clones the repo, runs one command, and within 3 seconds sees a live digital organism fighting for energy, mutating its own bytecode, and passing deterministic challenges without downloading Ollama or models.
 
 **File Changes:**
@@ -102,7 +102,7 @@
    - `leaderboard`: Prints local benchmark scores of all verified mutations.
 
 ### Step C: Zero-LLM Fallback Mode
-1. Ensure running `./run.sh --arena` or double-clicking `TempleRust.command` works seamlessly even if Ollama is not installed or running.
+1. Ensure running `./target/debug/temple_launch --arena` or double-clicking `TempleRust.command` works seamlessly even if Ollama is not installed or running.
 2. If `127.0.0.1:11434` connection fails, bridge prints:
    `[BRIDGE] Ollama offline -> Running in Sovereign Local Mode (Rule engine + ALife active)` and continues without failing or hanging.
 

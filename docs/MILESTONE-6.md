@@ -22,7 +22,7 @@ Harden the Phase 1 RedSea path into a verifiable, no-heap kernel subsystem: dire
 7. **G7 - No-heap audit**: `src/fs/arc_lzw.rs` and kernel `.Z` type path contain no `alloc`, `Vec`, `Box`, or heap allocation. Verified by grep/audit test.
 8. **G8 - Mirror sync**: standalone and `/Users/ioanganton/temple-rust` have matching hashes for M6-touched source files and both manifests.
 9. **G9 - M6 test gate**: `python3 -m engine.test_milestone6` returns `MILESTONE6: ALL_PASS`. Subtests: `g7_no_alloc_arc_lzw`, `g7_no_alloc_shell_z_path`, `g5_inline_never`, `g5_size_bound`, `g4_host_differential_sample`, `g3_small_z_byte_exact`, `g3_large_z_sha256`, `g5_rsp_telemetry`, `g8_mirror_touched_files`, `g10_image_anchor`.
-10. **G10 - Release stability**: `./verify.sh` returns `RESULT: ALL_PASS` exit 0 on current anchored image; stability evidenced by 3 consecutive clean runs recorded in gate receipts.
+10. **G10 - Release stability**: `./target/debug/gate_runner` returns `RESULT: ALL_PASS` exit 0 on current anchored image; stability evidenced by 3 consecutive clean runs recorded in gate receipts.
 
 ## Non-goals / explicit limits
 - No in-kernel HolyC JIT. No heap. No silent wrong results.
@@ -80,7 +80,7 @@ Standalone 3x consecutive:
 - Run 1: `[GATE] image OK (7d2089db07df20e125a78c93db1121b3bed2e64034bced555ab7f4e67cbc5a4d)` / `RESULT: ALL_PASS` / exit=0
 - Run 2: `[GATE] image OK (7d2089db07df20e125a78c93db1121b3bed2e64034bced555ab7f4e67cbc5a4d)` / `RESULT: ALL_PASS` / exit=0
 - Run 3: `[GATE] image OK (7d2089db07df20e125a78c93db1121b3bed2e64034bced555ab7f4e67cbc5a4d)` / `RESULT: ALL_PASS` / exit=0
-Mirror: `./verify.sh` in `/Users/ioanganton/temple-rust` -> `RESULT: ALL_PASS`, exit=0.
+Mirror: `./target/debug/gate_runner` in `/Users/ioanganton/temple-rust` -> `RESULT: ALL_PASS`, exit=0.
 
 ## Track 1 — Disk DolDoc (`doc <path>`) — live-verified (extends M6)
 

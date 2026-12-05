@@ -27,7 +27,7 @@ gate is the reproducible evidence.
 
 ```bash
 cd /Users/ioanganton/temple-rust
-./run.sh
+./target/debug/temple_launch
 ```
 
 A QEMU window opens with the split framebuffer and the `holy>` shell. Type:
