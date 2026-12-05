@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 
 const VAROOM_V0: &str = "host(4,0,0,0);s=0;y=240;while(y<640){x=40;while(x<600){w=y/4-20;m=320+host(5,arg*29+y/3,0,0)/4;l=m-w;r=m+w;c=2;if(x>=l-16){if(x<r+16){c=4+((y/16+arg)&1)*10;if(x>=l){if(x<r){c=8;}}}}host(0,x,y,c);s=s+c;x=x+1;}y=y+4;}s";
 const DEFAULT_GOAL: &str = "Optimize this real HolyRust 3D road shader (varoom_v0) so it runs >=10% faster while keeping every framebuffer CRC and the return sum s identical across arg = 0,1,2,3. Hoist per-row values out of the inner x loop.";
-const DEFAULT_MODEL: &str = "eriktonon/nemotron-nano-uncensored:latest";
+const DEFAULT_MODEL: &str = "AliceG4U:latest";
 
 fn sha256(s: &str) -> String {
     let mut h = Sha256::new();
@@ -216,6 +216,7 @@ fn run(goal: &str, sock: &str, image: &Path, max_attempts: usize, model: &str) -
             if out.contains("[JIT_ERR]") || out.is_empty() {
                 result = "reject";
                 let err = out.split("[JIT_ERR]").nth(1).and_then(|r| r.lines().next()).unwrap_or("JIT_ERR").trim().to_string();
+                println!("[M5] attempt={} rejected by kernel: {}", i + 1, err);
                 feedback = format!("Previous attempt was rejected by the kernel: {}\n", err);
             } else {
                 result = "accept";

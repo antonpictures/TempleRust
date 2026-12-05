@@ -11,7 +11,7 @@ use crate::engine_protocol::{state_fields, TempleClient};
 // constants
 pub const OLLAMA_BASE: &str = "http://localhost:11434";
 pub const OLLAMA_URL: &str = "http://localhost:11434/v1/chat/completions";
-pub const DEFAULT_MODEL: &str = "eriktonon/nemotron-nano-uncensored:latest";
+pub const DEFAULT_MODEL: &str = "AliceG4U:latest";
 pub const MAX_ATTEMPTS: usize = 5;
 pub const REQUIRED_RUNS: usize = 11;
 pub const INPUTS: [i64; 4] = [0, 1, 2, 3];

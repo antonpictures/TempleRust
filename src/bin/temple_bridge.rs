@@ -4488,7 +4488,7 @@ fn main() {
     let args: Vec<String> = env::args().collect();
     let speak_enabled = args.iter().any(|a| a == "--speak");
     let voice = env::var("TEMPLE_VOICE").unwrap_or_else(|_| "Reed".into());
-    let mut current_model = env::var("TEMPLE_LLM_MODEL").unwrap_or_else(|_| "eriktonon/bonsai-2-uncensored:9b".into());
+    let mut current_model = env::var("TEMPLE_LLM_MODEL").unwrap_or_else(|_| "AliceG4U:latest".into());
     *CURRENT_CORTEX.lock().unwrap() = current_model.clone();
     let test_mode = env::var("TEMPLE_TEST_MODE").map(|v| v == "1").unwrap_or(false);
     let sock_path = env::var("TEMPLE_SOCK").unwrap_or_else(|_| SOCK_PATH.into());
