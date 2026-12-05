@@ -1237,6 +1237,8 @@ fn exec(line: &str) {
             }
         }
         "ls" => { crate::jit::skill_list(); }
+        "vlookup" => { console::puts("usage: vlookup <skill_name>\n"); }
+        cmd if cmd.starts_with("vlookup ") => { crate::jit::skill_lookup(cmd[8..].trim()); }
         // Phase 1 Step 6a: read raw contiguous non-`.Z` file bytes (no heap; fixed stack buffer).
         cmd if cmd == "type" || cmd.starts_with("type ") => {
             let path = cmd.strip_prefix("type").unwrap_or("").trim();

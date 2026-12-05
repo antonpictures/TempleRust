@@ -271,6 +271,41 @@ pub fn skill_list() {
     if !any { console::puts("  (none)\n"); serial::puts("[SKILLS] none\r\n"); }
 }
 
+/// Native VLOOKUP over the named-skill database (SKILL_PAGE): find a row by
+/// name and return its stored value (slot, size, frame flag and code).
+pub fn skill_lookup(name: &str) {
+    for i in 0..SKILL_COUNT {
+        if unsafe { name_eq(&SKILL_NAMES[i], name) } && unsafe { SKILL_LENS[i] } > 0 {
+            let len = unsafe { SKILL_LENS[i] };
+            let code = unsafe { core::slice::from_raw_parts(skill_ptr(i), len) };
+            console::puts("vlookup ");
+            console::puts(name);
+            console::puts(" -> slot=");
+            print_dec(i);
+            console::puts(" bytes=");
+            print_dec(len);
+            console::puts(if unsafe { SKILL_FRAME[i] } { " frame\n" } else { "\n" });
+            if let Ok(t) = core::str::from_utf8(code) {
+                console::puts("  ");
+                console::puts(t);
+                console::puts("\n");
+            }
+            serial::puts("[VLOOKUP] ");
+            serial::puts(name);
+            serial::puts(" slot=");
+            serial::put_hex(i as u64);
+            serial::puts(" bytes=");
+            serial::put_hex(len as u64);
+            serial::puts(" frame=");
+            serial::put_hex(unsafe { SKILL_FRAME[i] } as u64);
+            serial::puts("\r\n");
+            return;
+        }
+    }
+    console::puts("vlookup: not found\n");
+    serial::puts("[VLOOKUP] not_found\r\n");
+}
+
 pub fn demo() {
     // HolyRust demo: XOR pattern via sys_plot host call.
     let src = "w=host(1,0,0,0); h=host(2,0,0,0); y=0; while(y<h){ x=0; while(x<w){ c=((x/8)^(y/8))&15; host(0,x,y,c); x=x+4; } y=y+4; } 0";
