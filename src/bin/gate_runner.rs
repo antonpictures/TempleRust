@@ -80,13 +80,20 @@ fn utc_stamp() -> String {
     format!("{:04}{:02}{:02}T{:02}{:02}{:02}Z", y, mo + 1, d + 1, tod / 3600, (tod % 3600) / 60, tod % 60)
 }
 
-fn update_manifests(root: &Path) -> i32 {
+fn update_manifests(root: &Path, extra: &[String]) -> i32 {
     for name in ["STANDALONE-MANIFEST.json", "RELEASE-MANIFEST.json"] {
         let path = root.join(name);
         let Ok(text) = fs::read_to_string(&path) else { continue };
         let Ok(mut m) = serde_json::from_str::<serde_json::Value>(&text) else { continue };
         let Some(files) = m.get_mut("files").and_then(|v| v.as_object_mut()) else { continue };
         files.retain(|k, _| Path::new(k).is_file());
+        for rel in extra {
+            if Path::new(rel).is_file() && !files.contains_key(rel) {
+                if let Some(h) = sha256_file(Path::new(rel)) {
+                    files.insert(rel.clone(), serde_json::Value::String(h));
+                }
+            }
+        }
         for (k, v) in files.iter_mut() {
             if let Some(h) = sha256_file(Path::new(k)) {
                 *v = serde_json::Value::String(h);
@@ -113,8 +120,9 @@ fn update_manifests(root: &Path) -> i32 {
 fn run() -> i32 {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let _ = std::env::set_current_dir(&root);
-    if std::env::args().any(|a| a == "--update-manifest") {
-        return update_manifests(&root);
+    let argv: Vec<String> = std::env::args().collect();
+    if let Some(pos) = argv.iter().position(|a| a == "--update-manifest") {
+        return update_manifests(&root, &argv[pos + 1..]);
     }
 
     // Serialize gate runs (mirrors the shell mkdir-lock loop).

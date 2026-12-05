@@ -2,13 +2,13 @@
   "count": 111,
   "files": {
     ".cargo/config.toml": "90d957f52f5acc0f63ce52c1365464e8795c3bbd6b09d4fbed2b6687bbd5c083",
-    "Cargo.lock": "23b226362c430d682d7451d02dd1a8460f3899d6b9308ed9af4949b3a073b0d6",
-    "Cargo.toml": "cd16ce1c14a06cc6ce263e4f9b657a2d3a7f236b5279ba3c8abe1385d623805a",
+    "Cargo.lock": "adb6b6de69adccb5c82fcc38b1db1498360edaae8aebd9014d727c27f5477b86",
+    "Cargo.toml": "f18cf13a7b3d639193e568c3916c9d4a869f11acb48eacbda498a55e471f9847",
     "PLAN.md": "9955348825dfb01d293511f6633bc08d38584773d02f5d850832ba478f3dbe71",
     "README.md": "47a2117a6ea903f74164b832c02cef7a07794b0779257eb8b48b20e831603fe2",
     "RELEASE-MANIFEST-M1.json": "240562fd9226cd5c387b58fc594f474d02c7e6adbacc81d319283e93d0fb21a2",
-    "REPRODUCE.md": "6ec5022143aa5023881d75e880050db1b732143e7de16cdce8c15e832b5a16cb",
-    "RUST-MAP.md": "bf9ab21873e2ca8ee10068245c84879725e600327176bffd5fd732b24e54394d",
+    "REPRODUCE.md": "a7408ec9c937eb91915761a73478142612c0b7ab632e9934e1a229bcf926dd47",
+    "RUST-MAP.md": "1f352206342357cac7bb5d2b7f1a950095aa856209e9976de4fe453178e4e068",
     "docs/COM1-PROTOCOL.md": "4a14a22b6d19ad858b8eb04ac806ee9591f951da88cdccde5006bfd73125c919",
     "docs/FILM-DIRECTOR-QUICKSTART.md": "4f2eb253bb87a9efdb5681bd97dea869651efbf9847c2e495845119021a77de3",
     "docs/GAME-TOOM-HOMAGE.md": "1f2f209e9d480a3660a2d6a578f645020aae67191ee3ed02d9ac55806d964932",
@@ -53,6 +53,7 @@
     "src/bin/gen_boot_greeting.rs": "9994e808d5217019bc041247111460cc926797a62b699763772587144757076d",
     "src/bin/llm_bridge.rs": "8886bd7dcb2fc2a407550d5d39ddfe703acd31ff8e0ce87fa8abc6c5fb1a4083",
     "src/bin/presence_metrics.rs": "27e01770303e205e3ff102b121364780ab60f199abab5cf92479689c24d4062f",
+    "src/bin/retina_face.rs": "affeb34f30b00f87aef2ba148b039a837236492e514e5bef0057312a59271d37",
     "src/bin/sense_bridge.rs": "16d6c94683bbc3d394e5742c0b5acf95d5c2e0faa62e1a266a95f55c79f26b88",
     "src/bin/temple_bridge.rs": "54c7afa7eab47c1872009b0cb8ad68c01d2308c0ed349d07ca996b04a43f6d63",
     "src/bin/test_reflex.rs": "677ab165b134721c7482b58be54302bdebf4c23746744a153775b017f7a5a87e",
@@ -109,7 +110,6 @@
     "tools/m5_slice3_gate.rs": "829b5c17611a245752bccaf62412d5d86f2451202ffe0260cca59c23598dd7be",
     "tools/m5_slice4_gate.rs": "06174a76c037865466d0de287f72f4a6b331ab7922ee4ec949947fb56748edb9",
     "tools/presence_gate.rs": "c0d027dd0b9b8a4de6835de27f2069ea13a9d478d295bfb74c784caa4c1139d9",
-    "tools/retina_face.swift": "9581c3995355507eac987c1c37d4eef7fc4cefbf0ce38135612106940670aaa7",
     "tools/slice4_integer_gr.HC": "362d79d979ea496b6e9d2693ede228932ddc2641940c52bf35cdebb800f8be26",
     "tools/vad_segment_gate.rs": "b642fa687e630fdb4d97ab6dad28da853dfc6535da438df35d89690916175999"
   },
@@ -130,5 +130,5 @@
   "prior_tictactoe_image_sha256": "b28dd337db48ce1bf837ed82379dadc7075f4ad3fee65b1f9170561c34e10c50",
   "prior_varoom_image_sha256": "1ae75b7e4457a0bd13bcc3c76701b86c549c3bde0d9b5688f1bf50616ceda9df",
   "schema": "templerust.release/v8.8",
-  "snapshot_sha256": "0c3a87c61cb816a41ad442c47d01ffb59c414c724093cbee39642538391fab0d"
+  "snapshot_sha256": "b199e1458ddf8972918fbafe3c2662e39a2d253af434e600a4f984e16ed4c0a5"
 }

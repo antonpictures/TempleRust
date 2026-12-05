@@ -17,7 +17,7 @@ Host-side retina/cochlea produce tiny quantized integer vectors; pixels and
 audio never enter QEMU. Build the retina once, then enroll and observe:
 
 ```bash
-swiftc -O tools/retina_face.swift -o target/debug/retina_face
+cargo build --features face --bin retina_face
 cargo build --bin temple_bridge --features bridge
 ./target/debug/temple_bridge          # or the Desktop TempleRust.command
 # at the [mutate] prompt:

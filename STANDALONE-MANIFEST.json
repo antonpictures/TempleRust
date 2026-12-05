@@ -3,14 +3,14 @@
   "files": {
     ".cargo/config.toml": "90d957f52f5acc0f63ce52c1365464e8795c3bbd6b09d4fbed2b6687bbd5c083",
     ".gitignore": "8f7dce37945e30f5d823a138cf65d37e01649f91257314cb8f93ba81d0bafa41",
-    "Cargo.lock": "23b226362c430d682d7451d02dd1a8460f3899d6b9308ed9af4949b3a073b0d6",
-    "Cargo.toml": "cd16ce1c14a06cc6ce263e4f9b657a2d3a7f236b5279ba3c8abe1385d623805a",
+    "Cargo.lock": "adb6b6de69adccb5c82fcc38b1db1498360edaae8aebd9014d727c27f5477b86",
+    "Cargo.toml": "f18cf13a7b3d639193e568c3916c9d4a869f11acb48eacbda498a55e471f9847",
     "LAYA-ROADMAP.md": "2d2f6ad814aff42ca1c6154cc4d1b0601100bf355caa4fd60ea43491873a5fbc",
     "LICENSE": "7affbee88b1dddb1a8e59c7638f2b2ae4d020b0aed95b826c509e0ff2d9c18f0",
     "PLAN.md": "9955348825dfb01d293511f6633bc08d38584773d02f5d850832ba478f3dbe71",
     "README.md": "47a2117a6ea903f74164b832c02cef7a07794b0779257eb8b48b20e831603fe2",
-    "REPRODUCE.md": "6ec5022143aa5023881d75e880050db1b732143e7de16cdce8c15e832b5a16cb",
-    "RUST-MAP.md": "bf9ab21873e2ca8ee10068245c84879725e600327176bffd5fd732b24e54394d",
+    "REPRODUCE.md": "a7408ec9c937eb91915761a73478142612c0b7ab632e9934e1a229bcf926dd47",
+    "RUST-MAP.md": "1f352206342357cac7bb5d2b7f1a950095aa856209e9976de4fe453178e4e068",
     "docs/COM1-PROTOCOL.md": "4a14a22b6d19ad858b8eb04ac806ee9591f951da88cdccde5006bfd73125c919",
     "docs/FILM-DIRECTOR-QUICKSTART.md": "4f2eb253bb87a9efdb5681bd97dea869651efbf9847c2e495845119021a77de3",
     "docs/GAME-TOOM-HOMAGE.md": "1f2f209e9d480a3660a2d6a578f645020aae67191ee3ed02d9ac55806d964932",
@@ -79,6 +79,7 @@
     "src/bin/make_image.rs": "819bfcd69d2e1a13e60397b608a9321ad2862e63797b03f27d56acb6b66f5613",
     "src/bin/overnight_logger.rs": "26a0c0b30bfccdc472b9273c0c6fea6e6b97961812dc0d88465625aca29c3705",
     "src/bin/presence_metrics.rs": "27e01770303e205e3ff102b121364780ab60f199abab5cf92479689c24d4062f",
+    "src/bin/retina_face.rs": "affeb34f30b00f87aef2ba148b039a837236492e514e5bef0057312a59271d37",
     "src/bin/run_llm_loop.rs": "92cacdc1dd726262829062a2aa2bf04fcf05dc889ca6dfc497e8c024db9eed74",
     "src/bin/sense_bridge.rs": "16d6c94683bbc3d394e5742c0b5acf95d5c2e0faa62e1a266a95f55c79f26b88",
     "src/bin/temple_bridge.rs": "54c7afa7eab47c1872009b0cb8ad68c01d2308c0ed349d07ca996b04a43f6d63",
@@ -154,11 +155,10 @@
     "tools/m5_slice4_gate.rs": "06174a76c037865466d0de287f72f4a6b331ab7922ee4ec949947fb56748edb9",
     "tools/presence_gate.rs": "c0d027dd0b9b8a4de6835de27f2069ea13a9d478d295bfb74c784caa4c1139d9",
     "tools/redsea_probe.rs": "1ae53e46931f1ad1c84a0b8dbb6e2ad19ea474a753c9af3519ea6e58f4fe028d",
-    "tools/retina_face.swift": "9581c3995355507eac987c1c37d4eef7fc4cefbf0ce38135612106940670aaa7",
     "tools/slice4_integer_gr.HC": "362d79d979ea496b6e9d2693ede228932ddc2641940c52bf35cdebb800f8be26",
     "tools/unredsea.rs": "0e8754891b723b3ae42552c499b41c3f5db04e8cb883bae24a423c84ae507a1d",
     "tools/vad_segment_gate.rs": "b642fa687e630fdb4d97ab6dad28da853dfc6535da438df35d89690916175999"
   },
   "image_sha256": "fb25e0b5c913da3b2219a5d30ebb26ad6cd9e4a99d0aa85d0790910993d5ef01",
-  "snapshot_sha256": "5113c8d169fc32be8f06d23add3d4f187ae13cd80382c038410ea482aba73d0b"
+  "snapshot_sha256": "72e84a7f06d7e1c29160d2e0c816506a9facd74a15a8da849a4643aede61a2d3"
 }

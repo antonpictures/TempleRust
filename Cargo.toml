@@ -15,11 +15,23 @@ serde_json = { version = "1", optional = true }
 sha2 = { version = "0.11", optional = true }
 whisper-rs = { version = "0.16", optional = true, features = ["metal"] }
 
+# Host-only face retina (macOS Vision). Never compiled for the kernel target.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = { version = "0.6.5", optional = true }
+objc2-foundation = { version = "0.3.2", optional = true }
+objc2-vision = { version = "0.3.2", optional = true }
+objc2-core-graphics = { version = "0.3.2", optional = true }
+objc2-core-foundation = { version = "0.3.2", optional = true }
+objc2-image-io = { version = "0.3.2", optional = true }
+core-foundation = { version = "0.10", optional = true }
+core-graphics = { version = "0.23", optional = true }
+
 [features]
 host-tools = ["dep:bootloader"]
 bridge = ["dep:serde_json", "dep:sha2"]
 whisper = ["dep:whisper-rs", "bridge"]
 hud = ["dep:eframe"]
+face = ["dep:objc2", "dep:objc2-foundation", "dep:objc2-vision", "dep:objc2-core-graphics", "dep:objc2-core-foundation", "dep:objc2-image-io", "dep:core-foundation", "dep:core-graphics", "bridge"]
 
 [[bin]]
 name = "temple-rust"
@@ -120,6 +132,11 @@ required-features = ["bridge"] # serde_json + sha2
 [[bin]]
 name = "temple_launch"
 path = "src/bin/temple_launch.rs"
+
+[[bin]]
+name = "retina_face"
+path = "src/bin/retina_face.rs"
+required-features = ["face"]
 
 [[bin]]
 name = "package_dmg"
