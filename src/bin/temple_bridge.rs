@@ -170,6 +170,8 @@ static LAST_HEALTH: AtomicI64 = AtomicI64::new(0);
 static LAST_CORTEX_WAKEUP_MS: AtomicI64 = AtomicI64::new(0);
 static AWARENESS_SEQ: AtomicI64 = AtomicI64::new(0);
 static LAST_HUMAN_UTTERANCE: Mutex<String> = Mutex::new(String::new());
+/// Most recent room utterance transcribed by Whisper: (text, host-ms timestamp).
+static LAST_ROOM_UTTERANCE: Mutex<(String, i64)> = Mutex::new((String::new(), 0));
 static LAST_OWNER_WALL_MS: Mutex<i64> = Mutex::new(0);
 static LAST_REPLY_LATENCY_MS: Mutex<u64> = Mutex::new(0);
 static LAST_CORTEX_ACTION: Mutex<String> = Mutex::new(String::new());
@@ -254,6 +256,7 @@ SENSORY BANK (SCRATCH[1..7] pushed from host MacBook eyes/ears/battery into Ring
   host(8,6,0,0) = ENERGY (0..100 MacBook battery percentage)
   host(8,7,0,0) = EVAL_HEALTH (1=GREEN fresh sensor receipt <=30s, 0=RED stale)
 Truth Gate law: if EVAL_HEALTH==0 or SEE==0, NEVER claim to see the room; state honestly that the eye is RED/stale.
+SENSORY QUESTIONS: if the owner asks what you hear/see, answer ONLY from the SENSORY BANK values and any ROOM SPEECH transcript in the Situation. NEVER echo the question back. If no speech was transcribed, say NO WORDS HEARD (or NO SOUND IN THE ROOM when HEAR is 0). A loud TV is background audio: when owner_in_frame=false, attribute the transcript to BACKGROUND AUDIO, not to the owner.
 
 You are a Ring-0 HolyRust code generator connected via COM1 to temple-rust.
 Reply with ONLY one valid shell command, no markdown, no explanation.
@@ -2010,6 +2013,11 @@ fn live_turn(stream_lock: &Arc<Mutex<UnixStream>>, wav_path: &str, bonsai_line: 
     let bridge = bonsai_line.unwrap_or("");
     // Transcribe audio for web search (Bonsai back-brain)
     let transcript = whisper_transcribe(wav_path).unwrap_or_default();
+    if !transcript.trim().is_empty() {
+        if let Ok(mut lr) = LAST_ROOM_UTTERANCE.lock() {
+            *lr = (transcript.trim().chars().take(240).collect(), now_millis());
+        }
+    }
     if !transcript.trim().is_empty() {
         if let Ok(mut s) = stream_lock.lock() {
             let _ = writeln!(s, "fly mood alert");
@@ -5940,6 +5948,24 @@ fn main() {
             since_last_ms as f64 / 1000.0, last_latency_ms as f64 / 1000.0,
             ring0_uptime_s, frame_tick, fly_tick, skew_ms,
             fly_ink_age, fly_target_age);
+        // Room speech context: the last Whisper transcript from the continuous
+        // ear, with age and owner-in-frame attribution (a loud TV is audio the
+        // owner's face does not move with).
+        {
+            let (room_txt, room_ts) = LAST_ROOM_UTTERANCE.lock().map(|v| v.clone()).unwrap_or_default();
+            let room_age_s = if room_ts == 0 { 9999 } else { now.saturating_sub(room_ts) / 1000 };
+            let owner_in_frame = STIG_LABEL.load(Ordering::Relaxed) == 1;
+            let hear_now = current_masked_state().hear;
+            if !room_txt.is_empty() && room_age_s <= 30 {
+                situation.push_str(&format!(
+                    "\nROOM SPEECH (whisper, {}s ago, owner_in_frame={}, hear={}): \"{}\"",
+                    room_age_s, owner_in_frame, hear_now, room_txt));
+            } else {
+                situation.push_str(&format!(
+                    "\nROOM SPEECH: none transcribed in the last 30s (hear level={}, owner_in_frame={})",
+                    hear_now, owner_in_frame));
+            }
+        }
         if goal_lower.contains("time") || goal_lower.contains("how long") || goal_lower.contains("seconds") || goal_lower.contains("alive") || goal_lower.contains("uptime") || goal_lower.contains("latency") {
             situation.push_str(&format!("\nGROUND TRUTH (answer with these exact values): time={}, elapsed={:.1}s, last_latency={:.1}s, ring0_uptime={:.1}s, fly_tick=0x{:x}. ANSWER WITH THE TIME VALUE, DO NOT ECHO THE QUESTION.", wall_time, since_last_ms as f64 / 1000.0, last_latency_ms as f64 / 1000.0, ring0_uptime_s, fly_tick));
         }
@@ -5998,12 +6024,30 @@ fn main() {
                 && !clean_cmd.starts_with("draw ") && !clean_cmd.starts_with("canvas ") {
                 clean_cmd = format!("say {}", clean_cmd.replace('\n', " "));
             }
+            // Echo guard: a `say` that just repeats the question is not an answer.
+            // Answer from the room transcript or the HEAR sensor instead.
+            let norm_q = goal.trim().trim_end_matches('?').to_lowercase();
+            let norm_r = clean_cmd.trim().to_lowercase().trim_start_matches("say ").to_string();
+            let is_echo = !norm_q.is_empty() && (norm_r == norm_q || norm_r.ends_with(&norm_q));
+            if is_echo {
+                let (room_txt, room_ts) = LAST_ROOM_UTTERANCE.lock().map(|v| v.clone()).unwrap_or_default();
+                let fresh = room_ts != 0 && now_millis().saturating_sub(room_ts) <= 30_000 && !room_txt.is_empty();
+                let owner = STIG_LABEL.load(Ordering::Relaxed) == 1;
+                let hear_now = current_masked_state().hear;
+                clean_cmd = if fresh && owner {
+                    format!("say I HEARD: {}", room_txt.to_uppercase())
+                } else if fresh {
+                    format!("say BACKGROUND AUDIO (OWNER NOT IN FRAME): {}", room_txt.to_uppercase())
+                } else if hear_now > 0 {
+                    format!("say I HEAR LEVEL {} OF 100, NO WORDS", hear_now)
+                } else {
+                    "say NO SOUND IN THE ROOM RIGHT NOW".to_string()
+                };
+                println!("[ECHO-GUARD] question echoed; honest sensor answer -> {}", clean_cmd);
+            }
             println!("[CORTEX] ({:.2}s) -> {}", dt, clean_cmd);
             // Rust-only live pixel diagnostic: push timing/echo state to Ring-0.
             {
-                let norm_q = goal.trim().trim_end_matches('?').to_lowercase();
-                let norm_r = clean_cmd.trim().to_lowercase().trim_start_matches("say ").to_string();
-                let is_echo = !norm_q.is_empty() && (norm_r == norm_q || norm_r.ends_with(&norm_q));
                 let lat_ms = (dt * 1000.0) as u32;
                 let skew_ms = (now_millis() as i64) - (query_frame_tick(&stream_lock) as f64 * 1000.0 / 60.0) as i64;
                 let cmd = format!("diag_loop {} {} {} 0 -1 -1", lat_ms, skew_ms, u8::from(is_echo));

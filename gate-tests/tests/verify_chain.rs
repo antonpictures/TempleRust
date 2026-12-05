@@ -1,23 +1,23 @@
 //! Port of engine/test_verify_chain.py — standalone chain verifier detects
 //! tampering, forgeries, bad causality. No QEMU, no Python.
 
-#[path = "../src/bin/engine_verify_chain.rs"]
+#[path = "../../src/bin/engine_verify_chain.rs"]
 mod engine_verify_chain;
-#[path = "../src/bin/engine_replay.rs"]
+#[path = "../../src/bin/engine_replay.rs"]
 mod engine_replay;
-#[path = "../src/bin/engine_scar.rs"]
+#[path = "../../src/bin/engine_scar.rs"]
 mod engine_scar;
-#[path = "../src/bin/engine_autonomous.rs"]
+#[path = "../../src/bin/engine_autonomous.rs"]
 mod engine_autonomous;
-#[path = "../src/bin/engine_experiment.rs"]
+#[path = "../../src/bin/engine_experiment.rs"]
 mod engine_experiment;
-#[path = "../src/bin/engine_policy.rs"]
+#[path = "../../src/bin/engine_policy.rs"]
 mod engine_policy;
-#[path = "../src/bin/engine_protocol.rs"]
+#[path = "../../src/bin/engine_protocol.rs"]
 mod engine_protocol;
-#[path = "../src/bin/engine_self_model.rs"]
+#[path = "../../src/bin/engine_self_model.rs"]
 mod engine_self_model;
-#[path = "../src/crypto.rs"]
+#[path = "../../src/crypto.rs"]
 pub mod crypto;
 
 use engine_replay::receipt_hash;

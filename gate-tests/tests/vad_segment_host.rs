@@ -1,7 +1,7 @@
 //! Port of engine/test_vad_segment_host.py — host-only gate for the VAD
 //! segmenter state machine. No QEMU, no Python. Includes the real source.
 
-include!("../src/vad_segment.rs");
+include!("../../src/vad_segment.rs");
 
 #[test]
 fn vad_segment_host_gate() {

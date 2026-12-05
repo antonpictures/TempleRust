@@ -1,21 +1,21 @@
 //! Port of engine/test_handoff.py — multi-model stigmergic handoff +
 //! pheromone evaporation / GC. No QEMU, no Python.
 
-#[path = "../src/bin/engine_multi_model_handoff.rs"]
+#[path = "../../src/bin/engine_multi_model_handoff.rs"]
 mod engine_multi_model_handoff;
-#[path = "../src/bin/engine_autonomous.rs"]
+#[path = "../../src/bin/engine_autonomous.rs"]
 mod engine_autonomous;
-#[path = "../src/bin/engine_experiment.rs"]
+#[path = "../../src/bin/engine_experiment.rs"]
 mod engine_experiment;
-#[path = "../src/bin/engine_policy.rs"]
+#[path = "../../src/bin/engine_policy.rs"]
 mod engine_policy;
-#[path = "../src/bin/engine_protocol.rs"]
+#[path = "../../src/bin/engine_protocol.rs"]
 mod engine_protocol;
-#[path = "../src/bin/engine_scar.rs"]
+#[path = "../../src/bin/engine_scar.rs"]
 mod engine_scar;
-#[path = "../src/bin/engine_self_model.rs"]
+#[path = "../../src/bin/engine_self_model.rs"]
 mod engine_self_model;
-#[path = "../src/crypto.rs"]
+#[path = "../../src/crypto.rs"]
 pub mod crypto;
 
 use engine_multi_model_handoff::run_handoff;

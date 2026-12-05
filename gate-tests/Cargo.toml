@@ -1,0 +1,15 @@
+[package]
+name = "gate-tests"
+version = "0.1.0"
+edition = "2021"
+
+# Standalone harness: NOT part of the kernel package. The kernel binary only
+# compiles for x86_64-unknown-none, so `cargo test` at the repo root can never
+# build it on a host. This subcrate #[path]-includes the host-side engine
+# modules and owns the Rust gate suites.
+
+[dependencies]
+serde_json = "1"
+sha2 = "0.11"
+
+[workspace]

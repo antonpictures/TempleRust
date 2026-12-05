@@ -1,7 +1,7 @@
 //! Port of engine/test_self_model_chain.py — genesis / restart / tamper gate
 //! for the SELF_MODEL event ledger. No QEMU, no Python.
 
-#[path = "../src/bin/engine_self_model.rs"]
+#[path = "../../src/bin/engine_self_model.rs"]
 mod engine_self_model;
 
 use engine_self_model::{append_event, chain_ok};

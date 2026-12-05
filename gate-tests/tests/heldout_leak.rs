@@ -1,30 +1,34 @@
 //! Port of engine/test_heldout_leak.py — held-out input schedule must never
 //! enter proposer context. No QEMU, no Python.
 
-#[path = "../src/crypto.rs"]
+#[path = "../../src/crypto.rs"]
 pub mod crypto;
-#[path = "../src/bin/engine_heldout.rs"]
+#[path = "../../src/bin/engine_heldout.rs"]
 mod engine_heldout;
-#[path = "../src/bin/engine_autonomous.rs"]
+#[path = "../../src/bin/engine_autonomous.rs"]
 mod engine_autonomous;
-#[path = "../src/bin/engine_experiment.rs"]
+#[path = "../../src/bin/engine_experiment.rs"]
 mod engine_experiment;
-#[path = "../src/bin/engine_policy.rs"]
+#[path = "../../src/bin/engine_policy.rs"]
 mod engine_policy;
-#[path = "../src/bin/engine_protocol.rs"]
+#[path = "../../src/bin/engine_protocol.rs"]
 mod engine_protocol;
-#[path = "../src/bin/engine_scar.rs"]
+#[path = "../../src/bin/engine_scar.rs"]
 mod engine_scar;
-#[path = "../src/bin/engine_self_model.rs"]
+#[path = "../../src/bin/engine_self_model.rs"]
 mod engine_self_model;
 
 use engine_heldout::{assert_no_leak, HELDOUT_INPUTS};
 
 const LEDGERS: [&str; 2] = ["data/varoom-receipt-m5.jsonl", "data/llm-receipt-m4.jsonl"];
-const ROOT: &str = env!("CARGO_MANIFEST_DIR");
+// gate-tests/ lives inside the repo: the repo root is the parent.
+fn repo_root() -> String {
+    // gate-tests/ lives inside the repo: the repo root is the parent.
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_string_lossy().to_string()
+}
 
 fn repo(path: &str) -> String {
-    format!("{}/{}", ROOT, path)
+    format!("{}/{}", repo_root(), path)
 }
 
 fn extract_system_prompt(py: &str) -> String {
@@ -50,8 +54,8 @@ fn live_goal() -> String {
 
 #[test]
 fn heldout_leak_gate() {
-    let llm_py = std::fs::read_to_string(repo("engine/llm_loop.py")).unwrap_or_default();
-    let system_prompt = extract_system_prompt(&llm_py);
+    let llm_rs = std::fs::read_to_string(repo("src/bin/engine_llm_loop.rs")).unwrap_or_default();
+    let system_prompt = extract_system_prompt(&llm_rs);
     let mut contexts: Vec<String> = vec![system_prompt, live_goal()];
 
     for rel in LEDGERS {
@@ -82,5 +86,5 @@ fn heldout_leak_gate() {
     assert!(assert_no_leak(&with_leak).is_err(), "leak guard did not fire");
 
     // runtime guard wired into proposer loop before each LLM call
-    assert!(llm_py.contains("ho.assert_no_leak([goal, feedback])"), "runtime guard not wired in llm_loop");
+    assert!(llm_rs.contains("assert_no_leak(&[goal.to_string(), feedback.clone()])"), "runtime guard not wired in llm_loop");
 }

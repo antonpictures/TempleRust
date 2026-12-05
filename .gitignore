@@ -10,3 +10,4 @@ __pycache__/
 /iso/
 models/
 test_include.rs
+/gate-tests/target/

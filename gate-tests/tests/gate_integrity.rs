@@ -8,7 +8,7 @@
 //! and failure-log archiving. Pure predicates are unit-tested; process-killing
 //! helpers are thin IO wrappers that tests never invoke.
 
-#[path = "../src/bin/engine_self_model.rs"]
+#[path = "../../src/bin/engine_self_model.rs"]
 mod engine_self_model;
 
 use std::collections::BTreeMap;

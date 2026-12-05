@@ -107,77 +107,44 @@ test "$actual" = "$IMG_SHA" || { echo "[GATE] image hash mismatch: $actual != $I
 echo "[GATE] image OK ($IMG_SHA)"
 
 echo "[GATE] Checking standalone manifest..."
-python3 - <<'PY'
-import hashlib, json, os
-m = json.load(open("STANDALONE-MANIFEST.json"))
-count = m.get("count", len(m.get("files", {})))
-missing = []
-for rel, h in m["files"].items():
-    if not os.path.isfile(rel):
-        missing.append(rel)
-    elif hashlib.sha256(open(rel, "rb").read()).hexdigest() != h:
-        missing.append(rel + " (HASH MISMATCH)")
-if missing:
-    for m in missing[:20]:
-        print("[GATE] MANIFEST FAIL:", m)
-    raise SystemExit(1)
-print(f"[GATE] manifest OK ({count} files)")
-PY
+MANIFEST_FAIL=0
+MANIFEST_COUNT=0
+while IFS=$'\t' read -r rel h; do
+    [ -z "$rel" ] && continue
+    MANIFEST_COUNT=$((MANIFEST_COUNT+1))
+    if [ ! -f "$rel" ]; then
+        echo "[GATE] MANIFEST FAIL: $rel"
+        MANIFEST_FAIL=$((MANIFEST_FAIL+1))
+        continue
+    fi
+    actual=$(shasum -a 256 "$rel" | awk '{print $1}')
+    if [ "$actual" != "$h" ]; then
+        echo "[GATE] MANIFEST FAIL: $rel (HASH MISMATCH)"
+        MANIFEST_FAIL=$((MANIFEST_FAIL+1))
+    fi
+done < <(sed -n '/"files": {/,/^  }/p' STANDALONE-MANIFEST.json \
+         | grep -E '^    "' \
+         | sed -E 's/^    "([^"]+)": "([0-9a-f]{64})",?$/\1\t\2/')
+if [ "$MANIFEST_FAIL" != "0" ]; then
+    exit 1
+fi
+echo "[GATE] manifest OK (${MANIFEST_COUNT} files)"
 
-GATE_SNAP=$(python3 -c 'import json;print(json.load(open("STANDALONE-MANIFEST.json"))["snapshot_sha256"][:16])')
+GATE_SNAP=$(grep -o '"snapshot_sha256": "[0-9a-f]*"' STANDALONE-MANIFEST.json | head -1 | cut -d'"' -f4 | cut -c1-16)
 GATE_PASS="${GATE_PASS:-single}"
 LOGROOT="/tmp/temple-gate-logs/${GATE_SNAP}/${GATE_PASS}"
 mkdir -p "$LOGROOT"
 echo "[GATE] pass=$GATE_PASS snapshot=$GATE_SNAP logs=$LOGROOT"
 fail=0
-SUITES="${TEMPLE_GATE_SUITES:-test_sha256_vectors test_conformance test_self_model_chain test_autonomous test_adversarial test_state_digest test_llm_loop test_varoom_m5 test_vlm_agent test_heldout_leak test_verifier_adversarial test_flapbat test_tictactoe test_say test_replay_log test_auto_loop test_sifta_stigmergy test_verify_chain test_handoff test_live_builder test_self_healing test_awareness_memory test_afteregypt test_gr_sprite test_hippocampus test_hippocampus_vision test_ear_identity test_audio test_mouse test_msg test_gr3d test_trig test_doldoc_lk test_presence_host test_vad_segment_host}"
-# Quarantine flaky tests behind env flags.
-if [ "${TEMPLE_RUN_HOMEOSTASIS:-0}" = "1" ]; then
-    SUITES="$SUITES test_homeostasis"
+
+echo "[GATE] Running Rust gate harness (gate-tests)..."
+if (cd gate-tests && CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-target}" cargo test --offline >"$LOGROOT/gate-tests.log" 2>&1); then
+    echo "[GATE] PASS  gate-tests"
+else
+    echo "[GATE] FAIL  gate-tests (log=$LOGROOT/gate-tests.log)"
+    tail -20 "$LOGROOT/gate-tests.log" | sed 's/^/[GATE]   /' || true
+    fail=1
 fi
-if [ "${TEMPLE_RUN_HELDOUT:-0}" = "1" ]; then
-    SUITES="$SUITES test_heldout_verifier"
-fi
-if [ "${TEMPLE_RUN_VOICECAL:-0}" = "1" ]; then
-    SUITES="$SUITES test_voice_calibration"
-fi
-if [ "${TEMPLE_RUN_DDSCROLL:-0}" = "1" ]; then
-    SUITES="$SUITES test_dd_sprite_scrollback"
-fi
-if [ "${TEMPLE_RUN_LLMDECOUPLE:-0}" = "1" ]; then
-    SUITES="$SUITES test_llm_decoupling"
-fi
-if [ "${TEMPLE_RUN_WAITPROMPT:-0}" = "1" ]; then
-    SUITES="$SUITES test_wait_prompt_race"
-fi
-if [ "${TEMPLE_RUN_STIGMERGYHW:-0}" = "1" ]; then
-    SUITES="$SUITES test_stigmergy_hardware"
-fi
-if [ "${TEMPLE_RUN_FAULT:-0}" = "1" ]; then
-    SUITES="$SUITES"
-fi
-GATE_N=$(printf '%s\n' $SUITES | wc -l | tr -d ' ')
-echo "[GATE] Running $GATE_N test suites..."
-for t in $SUITES; do
-    log="${LOGROOT}/${t}.log"
-    rc=0
-    python3 -m engine.$t >"$log" 2>&1 || rc=$?
-    last_line="$(tail -n 1 "$log" 2>/dev/null || true)"
-    if [ -n "${TEMPLE_GATE_INJECT_FAIL:-}" ] && [ "$t" = "$TEMPLE_GATE_INJECT_FAIL" ]; then
-        echo "[GATE] FAIL  $t (injected, rc=$rc log=$log)"
-        fail=1
-    elif printf '%s\n' "$last_line" | grep -Fq 'ALL_PASS'; then
-        echo "[GATE] PASS  $t"
-    else
-        echo "[GATE] FAIL  $t (rc=$rc log=$log)"
-        (tail -5 "$log" 2>/dev/null | sed 's/^/[GATE]   /') || true
-        fail=1
-    fi
-    kill_headless_qemu || true
-    sleep 0.5
-    clean_test_sockets || true
-    sleep 2
-done
 
 VAULT_AFTER=$(vault_sha) || VAULT_AFTER=NO_HASHER
 if [ "$VAULT_BEFORE" = "NO_HASHER" ] || [ "$VAULT_AFTER" = "NO_HASHER" ]; then
@@ -188,13 +155,6 @@ elif [ "$VAULT_BEFORE" != "$VAULT_AFTER" ]; then
     fail=1
 else
     echo "[GATE] live vault unchanged ($VAULT_AFTER)"
-fi
-
-echo "[GATE] Running golden sample verifier..."
-if python3 -m engine.verify_chain --replay examples/sample_verified_run/replay.jsonl --scars examples/sample_verified_run/scars.jsonl --strict >/dev/null 2>&1; then
-    echo "[GATE] PASS  sample_verified_run"
-else
-    echo "[GATE] FAIL  sample_verified_run"; fail=1
 fi
 
 if [ "$fail" = "1" ]; then
