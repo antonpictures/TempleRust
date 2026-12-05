@@ -295,8 +295,8 @@ fn polygon(base: &[u8], ox: i32, oy: i32, color: u8) {
     let c = cos_q24_terry(angle_step_q16);
     let s12 = sin_q24(rot_q16);
     let c2 = cos_q24_terry(rot_q16);
-    let mut x: i64 = (rx as i64) << GR_SCALE2_BITS;
-    let mut y: i64 = 0;
+    let x: i64 = (rx as i64) << GR_SCALE2_BITS;
+    let y: i64 = 0;
     let mut x2p = x;
     let mut y2p = y;
     let mut y1p = y2p * (ry as i64) / (rx as i64);
@@ -382,7 +382,6 @@ pub struct SpritePlotResult {
 pub fn sprite3(elems: &[u8], ox: i32, oy: i32) -> SpritePlotResult {
     let mut off: usize = 0;
     let mut color: u8 = 15; // white default
-    let mut thick: i32 = 1;
     let mut tx = ox;
     let mut ty = oy;
     let mut transform_on = false;
@@ -406,7 +405,7 @@ pub fn sprite3(elems: &[u8], ox: i32, oy: i32) -> SpritePlotResult {
         match t {
             SPT_COLOR => { color = rd_u8(e, 1) & 0x0F; }
             SPT_DITHER_COLOR => { color = rd_u8(e, 1) & 0x0F; }
-            SPT_THICK => { thick = rd_i32(e, 1).max(1); let _ = thick; }
+            SPT_THICK => { let thick = rd_i32(e, 1).max(1); let _ = thick; }
             SPT_TRANSFORM_ON => {
                 if !transform_on { xform_dx = 0; xform_dy = 0; }
                 transform_on = true;

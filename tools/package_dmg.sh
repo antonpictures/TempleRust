@@ -7,13 +7,13 @@ rm -rf "$STAGE"
 mkdir -p "$STAGE"
 cp -R ~/Desktop/TempleRust.app "$STAGE/" 2>/dev/null || true
 cp "$ROOT/target/temple-rust.img" "$STAGE/" 2>/dev/null || true
-cp "$ROOT/tools/llm_bridge.py" "$STAGE/" 2>/dev/null || true
+cp "$ROOT/target/debug/llm_bridge" "$STAGE/" 2>/dev/null || true
 cp "$ROOT/run.sh" "$STAGE/" 2>/dev/null || true
 cat > "$STAGE/README.txt" <<'TXT'
 TempleRust (toy Ring-0 stunt)
 - Requires QEMU: brew install qemu
 - Run TempleRust.app or: ./run.sh llm (COM1 unix socket /tmp/temple-com1.sock)
-- Optional LLM bridge: python3 llm_bridge.py /tmp/temple-com1.sock (auto-detects installed Ollama model)
+- Optional LLM bridge: ./llm_bridge /tmp/temple-com1.sock (auto-detects installed Ollama model)
 - Kernel boots with rotating 3D cube already active on the left pane
 - In holy>: cube, oracle GOD SAYS, jit 1+2*3, save wave <code>, ls, wave, patch frame ..., reset
 - TLMA4 weights: 3-layer DIM=96 transformer, i16 quantized, i64 Q15 residual stream, zero floats

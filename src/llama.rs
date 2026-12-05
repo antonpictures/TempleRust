@@ -193,7 +193,7 @@ pub fn oracle(prompt:&str) {
                     }
                     softmax(&mut scores[..qpos+1], qpos+1);
                     if l==0 {
-                        for t in 0..=qpos { attn[h*MAX_S+qpos][t]=(scores[t].min(255) as u8); }
+                        for t in 0..=qpos { attn[h*MAX_S+qpos][t] = scores[t].min(255) as u8; }
                         for t in qpos+1..MAX_S { attn[h*MAX_S+qpos][t]=0; }
                     }
                     for i in 0..hd { aout[qpos][base+i]=0; }
@@ -229,7 +229,7 @@ pub fn oracle(prompt:&str) {
             weights[i]=p.saturating_mul(p).saturating_mul(p);
             total=weights[i].saturating_add(total);
         }
-        if total==0 { total=1; weights[0]=1; }
+        if total==0 { weights[0]=1; }
         let mut r=0u64; // greedy for clean temple prophecy
         let mut pick=top[0].0;
         for i in 0..5 { if r<weights[i] {pick=top[i].0; break;} r=r.saturating_sub(weights[i]); }

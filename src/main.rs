@@ -1,5 +1,6 @@
 #![no_std]
 #![no_main]
+#![allow(dead_code)]
 
 mod console;
 mod afteregypt;
@@ -36,6 +37,8 @@ mod drivers;
 mod fs;
 mod rtc;
 mod stigmergy;
+mod fly;
+mod time_diag;
 
 use bootloader_api::config::{BootloaderConfig, Mapping};
 use bootloader_api::{entry_point, BootInfo};
@@ -75,6 +78,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     jit::init(phys_off);
     slots::init_boot_id();
     idt::init();
+    idt::timer_init();
     crate::mouse::init();
 
     // Boot-time auto-recovery: if the last JIT frame crashed, roll back.

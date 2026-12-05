@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Gate: held-out input schedule never enters proposer context."""
-import importlib.util
 import json
 import os
+import re
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -19,11 +19,9 @@ LEDGERS = [
 
 
 def load_live_goal():
-    path = os.path.join(ROOT, "tools", "run_llm_loop.py")
-    spec = importlib.util.spec_from_file_location("temple_live_m5", path)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod.DEFAULT_GOAL
+    src = open(os.path.join(ROOT, "src", "bin", "run_llm_loop.rs"),
+              encoding="utf-8").read()
+    return re.search(r'DEFAULT_GOAL: &str = "([^"]+)"', src).group(1)
 
 
 def main() -> int:

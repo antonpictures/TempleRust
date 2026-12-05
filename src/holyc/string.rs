@@ -26,8 +26,6 @@
 //! insensitive / match) exist in source but are intentionally OUT of Slice 2.
 //! `ClampU64` etc. unaffected. `Sin`/`Cos` unaffected.
 
-#![no_std]
-
 /// No silent wrong results. Caller violations are reported, never silently clamped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HolyCStrErr {

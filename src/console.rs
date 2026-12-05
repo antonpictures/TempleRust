@@ -169,6 +169,15 @@ pub fn clear_left_canvas() {
     draw_left_border();
 }
 
+/// Clear only the top banner region (for say/reply) so drawings below survive.
+pub fn clear_banner() {
+    with_console(|c| {
+        for y in 8..240usize {
+            for x in 8..SPLIT_X.saturating_sub(8) { c.put_pixel(x, y, BLACK); }
+        }
+    });
+}
+
 fn draw_left_border() {
     with_console(|c| {
         let max_x = SPLIT_X.saturating_sub(1);
@@ -251,7 +260,7 @@ pub fn plot_line(x0: isize, y0: isize, x1: isize, color: u8) {
     });
 }
 
-fn palette(idx: u8) -> Color {
+pub fn palette(idx: u8) -> Color {
     match idx & 15 {
         0 => BLACK, 1 => BLUE, 2 => GREEN, 3 => CYAN, 4 => RED, 5 => MAGENTA, 6 => BROWN, 7 => LIGHT_GRAY,
         8 => DARK_GRAY, 9 => LIGHT_BLUE, 10 => LIGHT_GREEN, 11 => LIGHT_CYAN, 12 => LIGHT_RED, 13 => LIGHT_MAGENTA, 14 => YELLOW, _ => WHITE,
@@ -291,6 +300,42 @@ pub fn peek(x: isize, y: isize) -> u8 {
         let c = fb.get_color(xu, yu);
         color_to_idx(c)
     })
+}
+
+/// Draw a small mouse cursor (crosshair) at the given position.
+static mut MOUSE_LAST_X: i32 = 0;
+static mut MOUSE_LAST_Y: i32 = 0;
+static mut MOUSE_LAST_SET: bool = false;
+
+fn paint_cross(x: i32, y: i32, color: Color) {
+    with_console(|fb| {
+        let xu = x as usize; let yu = y as usize;
+        if xu >= fb.width || yu >= fb.height { return; }
+        for dx in -4..=4isize {
+            let px = xu as isize + dx;
+            if px >= 0 && (px as usize) < fb.width {
+                fb.put_pixel(px as usize, yu, color);
+            }
+        }
+        for dy in -4..=4isize {
+            let py = yu as isize + dy;
+            if py >= 0 && (py as usize) < fb.height {
+                fb.put_pixel(xu, py as usize, color);
+            }
+        }
+    });
+}
+
+pub fn draw_mouse_cursor(x: i32, y: i32) {
+    unsafe {
+        if MOUSE_LAST_SET {
+            paint_cross(MOUSE_LAST_X, MOUSE_LAST_Y, Color(0, 0, 0));
+        }
+        paint_cross(x, y, Color(255, 255, 255));
+        MOUSE_LAST_X = x;
+        MOUSE_LAST_Y = y;
+        MOUSE_LAST_SET = true;
+    }
 }
 
 /// Draw one ASCII glyph on the left canvas using a 0..15 palette index.
@@ -387,7 +432,7 @@ impl FbConsole {
             match self.format {
                 PixelFormat::Rgb => { *p = r; *p.add(1) = g; *p.add(2) = b; }
                 PixelFormat::Bgr => { *p = b; *p.add(1) = g; *p.add(2) = r; }
-                PixelFormat::U8 => { *p = (r / 3 + g / 3 + b / 3); }
+                PixelFormat::U8 => { *p = r / 3 + g / 3 + b / 3; }
                 _ => { *p = r; *p.add(1) = g; *p.add(2) = b; }
             }
             if self.bpp >= 4 { *p.add(3) = 0; }

@@ -17,7 +17,7 @@ cargo +nightly image
 ./run.sh          # QEMU window + stdio serial
 ```
 
-At the `holy>` prompt (or in `tools/llm_bridge.py`, where explicit `save`/`jit`/`patch` lines with `host(` now go straight to the kernel):
+At the `holy>` prompt (or in `src/bin/llm_bridge.rs`, where explicit `save`/`jit`/`patch` lines with `host(` now go straight to the kernel):
 
 | Command | Visual | Keys |
 |---|---|---|

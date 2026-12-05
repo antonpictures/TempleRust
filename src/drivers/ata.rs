@@ -1,8 +1,6 @@
 //! Bare-metal ATA PIO driver (x86_64 `in`/`out`), `#![no_std]`, no-alloc.
 //! Primary master, ports 0x1F0..0x1F7, LBA28, READ SECTORS PIO (0x20), 512-byte sectors.
 //! `mod drivers;` wired in `src/main.rs`. LBA28 **master `0xE0`**; **slave `0xF0`** helper added for QEMU second IDE drive. NOT claimed QEMU-tested.
-#![no_std]
-
 pub const ATA_PRIMARY_BASE: u16 = 0x1F0;
 const ATA_DATA: u16 = ATA_PRIMARY_BASE;
 const ATA_SECTOR_COUNT: u16 = ATA_PRIMARY_BASE + 2;

@@ -275,11 +275,11 @@ def main():
                             and "fn run_auto" in br))
             results.append(("novelty_reaches_daemon_log",
                             'daemon_log(&format!("[NOVELTY] {} -> {}", reason, clean))' in br))
-            analyzer = os.path.join(ROOT, "tools", "presence_metrics.py")
+            analyzer = os.path.join(ROOT, "target", "debug", "presence_metrics")
             analyzer_ok = False
             if os.path.isfile(analyzer):
                 try:
-                    ar = subprocess.run([sys.executable, analyzer, "--selftest"],
+                    ar = subprocess.run([analyzer, "--selftest"],
                                         capture_output=True, text=True, timeout=20)
                     analyzer_ok = ar.returncode == 0 and json.loads(ar.stdout).get("ok") is True
                 except Exception:

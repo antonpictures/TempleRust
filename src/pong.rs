@@ -180,10 +180,112 @@ pub fn pong_loop() {
         draw_paddle(RIGHT_X, unsafe { RIGHT_Y }, 12);
         draw_ball(unsafe { BALL_X }, unsafe { BALL_Y }, 14);
         draw_hud();
+        let (mx, my, _) = crate::mouse::pos();
+        crate::console::draw_mouse_cursor(mx, my);
 
         let t0 = llama::rdtsc();
         while llama::rdtsc().wrapping_sub(t0) < 12_000_000 {}
     }
     console::clear_canvas();
     console::puts("pong exited\n");
+}
+
+// Fly-opponent Pong: the Ring-0 fly plays the left paddle, human plays right.
+pub fn pong_loop_fly() {
+    unsafe {
+        LEFT_Y = 300;
+        RIGHT_Y = 300;
+        SCORE_L = 0;
+        SCORE_R = 0;
+    }
+    crate::fly::erase_footprint();
+    crate::fly::set_on(true);  // ensure fly on
+    crate::fly::set_target(320, 360);
+    reset_round();
+    console::puts("PONG vs FLY - i/k right paddle, q quit (fly plays left)\n");
+    loop {
+        if let Some(ch) = keyboard::poll_char_ps2() {
+            match ch {
+                b'q' | b'Q' => break,
+                b'i' | b'I' => unsafe { RIGHT_Y = (RIGHT_Y - 18).max(FIELD_TOP as i64 + 4); },
+                b'k' | b'K' => unsafe { RIGHT_Y = (RIGHT_Y + 18).min(FIELD_BOTTOM as i64 - PADDLE_H as i64 - 4); },
+                _ => {}
+            }
+        }
+
+        unsafe {
+            // Auto-play right paddle tracks ball as backup
+            if RIGHT_Y + (PADDLE_H as i64) / 2 < BALL_Y - 4 {
+                RIGHT_Y = (RIGHT_Y + 8).min(FIELD_BOTTOM as i64 - PADDLE_H as i64 - 4);
+            } else if RIGHT_Y + (PADDLE_H as i64) / 2 > BALL_Y + 4 {
+                RIGHT_Y = (RIGHT_Y - 8).max(FIELD_TOP as i64 + 4);
+            }
+
+            // Fly chases the ball: target = predicted ball position
+            let pred_y = BALL_Y + VY * 8;
+            crate::fly::set_target(BALL_X as i32, pred_y as i32);
+            // Boost fly speed for the game
+            crate::fly::tick_forced();
+
+            // Left paddle follows fly's body
+            let fy = crate::fly::pos().1;
+            LEFT_Y = (fy as i64 - PADDLE_H as i64 / 2).clamp(FIELD_TOP as i64 + 4, FIELD_BOTTOM as i64 - PADDLE_H as i64 - 4);
+
+            BALL_X += VX;
+            BALL_Y += VY;
+
+            // wall bounces
+            if BALL_Y <= FIELD_TOP as i64 + 4 { VY = VY.abs(); BALL_Y = FIELD_TOP as i64 + 5; }
+            if BALL_Y >= FIELD_BOTTOM as i64 - BALL_SIZE as i64 - 4 { VY = -VY.abs(); BALL_Y = FIELD_BOTTOM as i64 - BALL_SIZE as i64 - 5; }
+
+            // left paddle collision
+            if VX < 0 && BALL_X <= LEFT_X as i64 + PADDLE_W as i64 + 2
+                && BALL_Y + BALL_SIZE as i64 > LEFT_Y
+                && BALL_Y < LEFT_Y + PADDLE_H as i64 {
+                VX = VX.abs();
+                BALL_X = LEFT_X as i64 + PADDLE_W as i64 + 3;
+                VY += (BALL_Y - LEFT_Y - PADDLE_H as i64 / 2) / 12;
+                if VY > 8 { VY = 8; }
+                if VY < -8 { VY = -8; }
+                if VX == 0 { VX = 2; }
+            }
+            // right paddle collision
+            if VX > 0 && BALL_X + BALL_SIZE as i64 >= RIGHT_X as i64 - 2
+                && BALL_Y + BALL_SIZE as i64 > RIGHT_Y
+                && BALL_Y < RIGHT_Y + PADDLE_H as i64 {
+                VX = -VX.abs();
+                BALL_X = RIGHT_X as i64 - BALL_SIZE as i64 - 3;
+                VY += (BALL_Y - RIGHT_Y - PADDLE_H as i64 / 2) / 12;
+                if VY > 8 { VY = 8; }
+                if VY < -8 { VY = -8; }
+                if VX == 0 { VX = -2; }
+            }
+
+            // scoring
+            if BALL_X < FIELD_LEFT as i64 {
+                SCORE_R += 1;
+                reset_round();
+            } else if BALL_X > FIELD_RIGHT as i64 - BALL_SIZE as i64 {
+                SCORE_L += 1;
+                reset_round();
+            }
+        }
+
+        console::clear_canvas();
+        draw_field();
+        draw_paddle(LEFT_X, unsafe { LEFT_Y }, 11);
+        draw_paddle(RIGHT_X, unsafe { RIGHT_Y }, 12);
+        draw_ball(unsafe { BALL_X }, unsafe { BALL_Y }, 14);
+        // Draw fly spectator on top
+        crate::fly::erase_footprint();
+        crate::fly::draw_fly_pub();
+        draw_hud();
+        let (mx, my, _) = crate::mouse::pos();
+        crate::console::draw_mouse_cursor(mx, my);
+
+        let t0 = llama::rdtsc();
+        while llama::rdtsc().wrapping_sub(t0) < 12_000_000 {}
+    }
+    console::clear_canvas();
+    console::puts("pong vs fly exited\n");
 }

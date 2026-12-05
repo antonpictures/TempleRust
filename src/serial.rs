@@ -33,14 +33,22 @@ pub fn init() {
     }
 }
 
+static mut SERIAL_TX_BYTES: u32 = 0;
+static mut SERIAL_RX_BYTES: u32 = 0;
+
 pub fn put_byte(byte: u8) {
     unsafe {
         while inb(LSR) & THR_EMPTY == 0 {
             core::hint::spin_loop();
         }
         outb(COM1, byte);
+        SERIAL_TX_BYTES = SERIAL_TX_BYTES.wrapping_add(1);
     }
 }
+
+pub fn tx_count() -> u32 { unsafe { SERIAL_TX_BYTES } }
+pub fn rx_count() -> u32 { unsafe { SERIAL_RX_BYTES } }
+pub fn rx_byte_count_inc() { unsafe { SERIAL_RX_BYTES = SERIAL_RX_BYTES.wrapping_add(1); } }
 
 pub fn puts(text: &str) {
     for byte in text.bytes() {

@@ -102,8 +102,9 @@ Host-side, `std`, outside the kernel. Probes and differential test gates.
 ## Non-Rust support
 
 - `engine/*.py` — the 30 `test_*.py` gate suites `verify.sh` runs, plus the LLM/vision
-  experiment loop (`autonomous.py`, `llm_loop.py`, `vlm_agent.py`, `sense_bridge.py`, …).
-- `tools/*.py` — boot-greeting generator, capture, packaging, `voiceprint_vec.py` (r20: 26 x i16 **non-null** descriptor — raw quantized MFCC mean scaled by the ROC-calibrated 2.5, with `--chunks` for multi-sample enrollment; the old self-z-score produced an all-zero template), `voice_calibrate.py` (ROC/AUC over recorded utterances and room-audio negatives), `biometric_vault.py` (persistent multi-sample face/voice VLookup, mode 0600, mean vector replay at boot) and helper scripts.
+  experiment loop (`autonomous.py`, `llm_loop.py`, `vlm_agent.py`, …). The COM1 cortex bridge
+  and host senses are Rust: `src/bin/llm_bridge.rs`, `src/bin/sense_bridge.rs`.
+- `tools/*.rs` / `src/bin/*.rs` — the r20 voice descriptor lives in `src/bin/engine_voiceprint.rs` (26 x i16 **non-null** descriptor: raw quantized MFCC mean scaled by the ROC-calibrated 2.5, multi-chunk enrollment via `voiceprint_cli chunks`); ROC/AUC calibration is `src/bin/voice_calibrate.rs`. The persistent biometric vault lives in `src/bin/temple_bridge.rs` (`vault_add`, mode 0600, mean vector replay at boot).
 - `tools/retina_face.swift` — compiled with `swiftc -O` to `target/debug/retina_face`. Apple Vision face geometry → 32 x i16 integer descriptor; one frame in memory, discarded immediately. Pixels never enter QEMU.
 - `tools/presence_metrics.py` — r19e log analyzer (`--selftest` fixture included): marks, frames/min, label histogram, lock fraction, d1 stats, censored hold band, acquisition, longest run, absence announcements.
 - `engine/test_stigmergy_hardware.py` — gate suite: integer field math mirror, persistent VLookup mean-vector checks, live ring-0 `enroll face` / `face` / `voice` / `stigmergy` receipts and spoof contradiction test; r19e adds timestamp/host-mark/grace/novelty-log assertions.

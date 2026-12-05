@@ -112,7 +112,7 @@ static mut MAZE_A: i64 = 0;     // Q8 angle, +x at 0
 
 fn wall_at(cx: i64, cy: i64) -> bool {
     if cx < 0 || cy < 0 || cx >= 16 || cy >= 16 { return true; }
-    unsafe { MAZE[cy as usize][cx as usize] != 0 }
+    MAZE[cy as usize][cx as usize] != 0
 }
 
 /// One fixed-point DDA raycast frame. No floating point, no arrays of rays.
@@ -131,7 +131,7 @@ fn maze_render() {
     let mut sx = 12isize;
     while sx < 628 {
         // Q8 field of view ~= 64 degrees: +-32 Q8 units across the pane.
-        let offset = (((sx - 320) as i64 * 64) / 308);
+        let offset = ((sx - 320) as i64 * 64) / 308;
         let a = (pa + offset).rem_euclid(256);
         let (s, c) = sin_cos_q8(a as i32);
         let (sa, ca) = (s as i64, c as i64); // Q8 unit vector

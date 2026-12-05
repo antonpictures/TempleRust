@@ -68,7 +68,7 @@ goal + verifier feedback
         -> accept (stop) or feedback into next bounded attempt
 ```
 
-`tools/llm_bridge.py`'s system prompt was updated with `host(8,...)`/`host(9,...)`
+`src/bin/llm_bridge.rs`'s system prompt was updated with `host(8,...)`/`host(9,...)`
 scratch semantics and an explicit "promotion is never automatic" note, so the
 existing interactive bridge and the new loop give the model consistent rules.
 

@@ -116,3 +116,45 @@ pub fn read_char_blocking() -> u8 {
         unsafe { asm!("pause", options(nostack)) };
     }
 }
+
+/// PS/2-only poll (no COM1 serial). Use during games so background bridge
+/// traffic doesn't inject paddle moves or quit commands.
+pub fn poll_char_ps2() -> Option<u8> {
+    unsafe {
+        let status = inb(STATUS);
+        if status & 1 == 0 { return None; }      // output buffer empty
+        if status & (1 << 5) != 0 {               // mouse/AUX packet
+            let b = inb(DATA);
+            crate::mouse::push_byte(b);
+            return None;
+        }
+        let sc = inb(DATA);
+        // (simplified: reuse the same scancode table via a static extended flag)
+        static mut SHIFT: bool = false;
+        static mut EXTENDED: bool = false;
+        if sc == 0xE0 { EXTENDED = true; return None; }
+        let extended = EXTENDED;
+        EXTENDED = false;
+        let released = sc & 0x80 != 0;
+        let code = sc & 0x7F;
+        match code {
+            0x2A | 0x36 => { SHIFT = !released; return None; }
+            _ if released => return None,
+            _ if extended => return None,
+            _ => {}
+        }
+        let shift = SHIFT;
+        let ch = match (code, shift) {
+            (0x10, false) => b'q', (0x10, true) => b'Q',
+            (0x11, false) => b'w', (0x11, true) => b'W',
+            (0x1F, false) => b's', (0x1F, true) => b'S',
+            (0x17, false) => b'i', (0x17, true) => b'I',
+            (0x25, false) => b'k', (0x25, true) => b'K',
+            (0x1C, _) => b'\n',
+            (0x39, _) => b' ',
+            _ => return None,
+        };
+        crate::msg::push(crate::msg::MSG_KEY_DOWN, ch as i64, 0);
+        Some(ch)
+    }
+}

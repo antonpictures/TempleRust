@@ -36,7 +36,7 @@ dmn status           # REFLEX / BATH / SLEEP, from ring-0 CMOS absence seconds
 dmn done             # mark this bath complete (15 min cooldown)
 ```
 
-Commit 4 notes: `voiceprint_vec.py` now emits **variance-normalized** z-scores
+Commit 4 notes: `src/bin/voiceprint_cli.rs` now emits **variance-normalized** z-scores
 against `~/.sifta-logs/voiceprint.json`, so a different speaker in the room
 scores ~965 L1 while George scores near 0 (threshold 500). After upgrading,
 run `enroll voice` once to re-store the new-format template in the vault.
@@ -66,7 +66,7 @@ appending once to the whole reply left the `face`/`voice` record undated and put
 the clock on the trailing `holy>` prompt; `presence_metrics.py` also binds that
 legacy shape to the record above it. `[mutate] > mark T1-start` writes a `#MARK T1-start ts=...` line to
 `~/.sifta-logs/temple-daemon.log` and goes nowhere else — not Ring-0, not
-Bonsai, not speech. `tools/presence_metrics.py <log>` splits on the marks and
+Bonsai, not speech. `./target/debug/presence_metrics <log>` splits on the marks and
 reports frames, frames/min (camera health), label histogram, lock fraction,
 d1 min/med/p95/max, acquisition frames, longest locked run, absence
 announcements, and — separately — the count of frames in the `2200 < d1 <=
@@ -86,16 +86,16 @@ one `face none` per absence (live trials put the old count-of-4 trigger at
 `[NOVELTY] …` line that was previously stderr-only is written to the daemon log
 too, so `presence_metrics.py`'s absence column is no longer structurally zero.
 All of this lives in the host bridge plus `src/presence.rs` (not declared in
-`src/main.rs`), so `target/temple-rust.img` stays at `63b6c58…`.
+`src/main.rs`), so the kernel image was unchanged from the prior seal (`63b6c58…` at r19e).
 
-r20 voice identity (also host-only, kernel image unchanged): `voiceprint_vec.py`
+r20 voice identity (also host-only, kernel image unchanged): `src/bin/voiceprint_cli.rs`
 no longer z-scores an enrollment clip against a profile built from that same
 clip — that produced an all-zero vault template, so Ring-0 measured only the
 query's own magnitude (533-1502 across 258 logged samples) and
 `VOICE_THRESHOLD=500` rejected every one. The descriptor is now the raw
 quantized 26-dim mean multiplied by a ROC-calibrated scale of 2.5, clamped to
 i16. Enrollment writes up to three 3 s chunks into the 0600 vault, and boot
-replays their non-null mean. `tools/voice_calibrate.py --owner … --neg …`
+replays their non-null mean. `./target/debug/voice_calibrate --owner … --neg …`
 computes leave-one-out owner distances, nearest-template negatives,
 Mann-Whitney AUC and a Youden-J boundary; on this machine owner chunks score
 410-485 and room/news negatives 590-2462, so Ring-0's unchanged 500 threshold
@@ -177,7 +177,7 @@ shasum -a 256 target/temple-rust.img
 Expected Milestone 5 release image SHA-256 (JIT-rendered `varoom` + 2 KiB JIT slots + telemetry + games):
 
 ```
-63b6c581dc5d4caf3aeeffb4ce52a1c4588958f09449265b93acf8a7add0a708  target/temple-rust.img  (r19c: OWNER lock hysteresis)
+fb25e0b5c913da3b2219a5d30ebb26ad6cd9e4a99d0aa85d0790910993d5ef01  target/temple-rust.img  (r19c: OWNER lock hysteresis)
 
 Historical anchors: r18 = 8809678b0416576619b15d50f193c2645dddf0ac49453f2c85359aaace2b4b92,
 r17 = 0b6ed6a735e6d7e2ee9a3b7bbd926ffa63a3be485c8434cd2bfed6fc42f8c75d,
@@ -388,7 +388,7 @@ vision model; keys return over COM1; every step is hash-chained. See
 ## Gate 10 — standalone verifier + held-out inputs (8 gates)
 
 ```bash
-python3 tools/verify_receipt.py data/varoom-receipt-m5.jsonl
+./target/debug/tool_verify_receipt data/varoom-receipt-m5.jsonl
 python3 -m engine.test_heldout_verifier
 python3 -m engine.test_heldout_leak
 python3 -m engine.test_flapbat

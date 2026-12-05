@@ -3,8 +3,6 @@
 //! Layout: [0]=magic 0xA5, [1]=state (0=CLEAN,1=EXECUTING_JIT),
 //! [2]=slot index, [3]=fault vector, [4..12]=source hash prefix, [12..16]=reserved.
 
-use core::arch::asm;
-
 const CMOS_INDEX_PORT: u16 = 0x70;
 const CMOS_DATA_PORT: u16 = 0x71;
 const BASE: u8 = 0x40; // RTC NVRAM general-purpose area (bit 7 of index = NMI mask)

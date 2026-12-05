@@ -1,4 +1,5 @@
 #![cfg(not(target_os = "none"))]
+#![allow(dead_code)]
 //! TempleRust Native Host Bridge — Pure Rust (no Python).
 //! Connects host Mac senses, camera, microphone, and Ollama cortex to Ring-0 OS.
 //!
@@ -30,12 +31,105 @@ use reflex::*;
 #[path = "../crypto.rs"]
 mod crypto;
 
+#[path = "engine_protocol.rs"]
+mod engine_protocol;
+
+#[path = "engine_policy.rs"]
+mod engine_policy;
+
+#[path = "engine_scar.rs"]
+mod engine_scar;
+
+#[path = "engine_replay.rs"]
+mod engine_replay;
+
+#[path = "engine_experiment.rs"]
+mod engine_experiment;
+
+#[path = "engine_auto_loop.rs"]
+mod engine_auto_loop;
+
+#[path = "engine_authorize.rs"]
+mod engine_authorize;
+
+#[path = "engine_multi_model_handoff.rs"]
+mod engine_multi_model_handoff;
+
+#[path = "engine_verify_chain.rs"]
+mod engine_verify_chain;
+
+#[path = "engine_vlm_agent.rs"]
+mod engine_vlm_agent;
+
+#[path = "engine_voiceprint.rs"]
+mod engine_voiceprint;
+
+#[path = "tool_verify_receipt.rs"]
+mod tool_verify_receipt;
+
+#[path = "tool_analyze_overnight.rs"]
+mod tool_analyze_overnight;
+
+#[path = "tool_self_improve_tick.rs"]
+mod tool_self_improve_tick;
+
+#[path = "overnight_logger.rs"]
+mod overnight_logger;
+
+#[path = "fly_tools.rs"]
+mod fly_tools;
+
+#[path = "engine_heldout.rs"]
+mod engine_heldout;
+
+#[path = "engine_llm_loop.rs"]
+mod engine_llm_loop;
+
+#[path = "engine_autonomous.rs"]
+mod engine_autonomous;
+
+#[path = "engine_self_model.rs"]
+mod engine_self_model;
+
 // r19e: pure host-only presence logic (trial marks, timed replay, absence
 // grace). NOT declared in src/main.rs, so the ring-0 image is unchanged.
 #[path = "../presence.rs"]
 mod presence;
 
+// Live voice VAD segmenter (host-only). Ported from ANTON_SIFTA/!facetoface.
+#[path = "../vad_segment.rs"]
+mod vad_segment;
+
+#[path = "../fly_connectome.rs"]
+mod fly_connectome;
+
 const SOCK_PATH: &str = "/tmp/temple-com1.sock";
+const QMP_SOCK: &str = "/tmp/temple-mon.sock";
+
+/// Capture a QEMU screendump to a PPM file via QMP.
+fn qmp_screendump(path: &str) -> bool {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+    let mut stream = match UnixStream::connect(QMP_SOCK) {
+        Ok(s) => s,
+        Err(_) => return false,
+    };
+    stream.set_read_timeout(Some(Duration::from_secs(3))).ok();
+    // Read greeting
+    let mut buf = [0u8; 4096];
+    let _ = stream.read(&mut buf);
+    // Negotiate capabilities
+    let _ = stream.write_all(b"{\"execute\":\"qmp_capabilities\"}\n");
+    thread::sleep(Duration::from_millis(100));
+    let _ = stream.read(&mut buf);
+    // Send screendump
+    let cmd = format!(r#"{{"execute":"screendump","arguments":{{"filename":"{}"}}}}"#, path);
+    if stream.write_all(format!("{}\n", cmd).as_bytes()).is_err() { return false; }
+    thread::sleep(Duration::from_millis(500));
+    let _ = stream.read(&mut buf);
+    stream.shutdown(std::net::Shutdown::Both).ok();
+    std::path::Path::new(path).exists()
+}
 const FFMPEG_BIN: &str = "/opt/homebrew/bin/ffmpeg";
 /// Dedicated laptop audio device — locks to built-in MacBook Pro mic and rejects iPhone/Continuity devices.
 const AUDIO_DEVICE: &str = ":MacBook Pro Microphone";
@@ -76,6 +170,8 @@ static LAST_HEALTH: AtomicI64 = AtomicI64::new(0);
 static LAST_CORTEX_WAKEUP_MS: AtomicI64 = AtomicI64::new(0);
 static AWARENESS_SEQ: AtomicI64 = AtomicI64::new(0);
 static LAST_HUMAN_UTTERANCE: Mutex<String> = Mutex::new(String::new());
+static LAST_OWNER_WALL_MS: Mutex<i64> = Mutex::new(0);
+static LAST_REPLY_LATENCY_MS: Mutex<u64> = Mutex::new(0);
 static LAST_CORTEX_ACTION: Mutex<String> = Mutex::new(String::new());
 static CURRENT_CORTEX: Mutex<String> = Mutex::new(String::new());
 static MEM_SEQ: Mutex<i64> = Mutex::new(0);
@@ -185,7 +281,15 @@ Valid draw example (circle):
 
 Rules: reply with exactly one command, no explanation, code <400 chars.
 If the user asks a question or chats, reply with: say <short UPPERCASE ANSWER>
-If the user asks to draw/animate/teach, reply with save/jit/patch code.";
+If the user asks to draw/animate/teach, reply with save/jit/patch code.
+
+TIME AWARENESS: Situation contains Current time, Elapsed since last owner turn,
+Last reply latency, Ring-0 uptime (seconds + ticks), Fly ink/target age.
+If asked the time, answer with the EXACT Current time value.
+If asked how long since last message, answer with Elapsed value.
+If asked how long your last answer took, answer with Last reply latency.
+If asked fly age/uptime, answer with Ring-0 uptime value.
+Never echo the question. Always include the number and unit.";
 
 struct SensoryReading {
     scratch: [i64; 8],
@@ -501,7 +605,31 @@ fn http_post_bytes(path: &str, payload: &str, timeout_secs: u64) -> Option<Vec<u
     let split = raw.windows(4).position(|w| w == b"\r\n\r\n")? + 4;
     let head = String::from_utf8_lossy(&raw[..split]).to_lowercase();
     if !head.starts_with("http/1.1 200") && !head.starts_with("http/1.0 200") { return None; }
-    Some(raw[split..].to_vec())
+    let body = &raw[split..];
+    // Handle chunked transfer encoding
+    if head.contains("transfer-encoding: chunked") {
+        let mut result = Vec::new();
+        let mut pos = 0;
+        while pos < body.len() {
+            // Find chunk size line
+            let size_end = match body[pos..].iter().position(|&b| b == b'\n') {
+                Some(i) => pos + i + 1,
+                None => break,
+            };
+            let size_str = String::from_utf8_lossy(&body[pos..size_end]).trim().to_string();
+            let size_str = size_str.trim_end_matches('\r');
+            let chunk_size = usize::from_str_radix(size_str, 16).unwrap_or(0);
+            if chunk_size == 0 { break; }
+            let data_start = size_end;
+            let data_end = data_start + chunk_size;
+            if data_end > body.len() { break; }
+            result.extend_from_slice(&body[data_start..data_end]);
+            pos = data_end + 2; // skip trailing \r\n
+        }
+        Some(result)
+    } else {
+        Some(body.to_vec())
+    }
 }
 
 /// The single voice of the organism: LFM3-Omni's native 24 kHz speech.
@@ -514,7 +642,7 @@ fn speak(text: &str, _voice: &str) {
 
     let test_mode = env::var("TEMPLE_TEST_MODE").map(|v| v == "1").unwrap_or(false);
     let spoken = naturalize(clean);
-    let payload = format!(r#"{{"model":"lfm3-omni:latest","input":{}}}"#, json_quote(&spoken));
+    let payload = format!(r#"{{"model":"lfm3-omni:latest","input":{},"voice":"female-american-english"}}"#, json_quote(&spoken));
     let wav = if !test_mode { http_post_bytes("/v1/audio/speech", &payload, 8) } else { None };
 
     if let Some(mut wav) = wav {
@@ -533,9 +661,12 @@ fn speak(text: &str, _voice: &str) {
             return;
         }
     }
-    // Gates and offline fallback: keep the classic macOS voice.
+    // Gates and offline fallback: LFM3-Omni is the sole voice. If its
+    // /v1/audio/speech endpoint fails, we still need to speak. Use a female
+    // macOS voice so the fallback doesn't sound like the old robotic Reed.
+    eprintln!("[VOICE] LFM3-Omni speech failed for {:?}; falling back to say -v Samantha", clean.chars().take(60).collect::<String>());
     note_tts_speaking(clean);
-    let _ = Command::new("say").args(["-v", _voice, clean])
+    let _ = Command::new("say").args(["-v", "Samantha", clean])
         .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
 }
 
@@ -620,26 +751,75 @@ fn record_wav(duration_secs: u32, wav_path: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn whisper_transcribe(wav_path: &str) -> Option<String> {
-    let py_script = format!(r#"
-import whisper, sys
-try:
-    m = whisper.load_model("tiny.en")
-    res = m.transcribe("{}", fp16=False)
-    text = res.get("text", "").strip()
-    if text:
-        sys.stdout.write(text)
-except Exception:
-    pass
-"#, wav_path);
-    let out = Command::new("python3")
-        .args(["-c", &py_script])
-        .stdin(Stdio::null())
-        .output()
-        .ok()?;
-    let heard = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if heard.is_empty() { None } else { Some(heard) }
+// ---- Whisper (pure Rust via whisper-rs / whisper.cpp, Metal) ----------------
+#[cfg(feature = "whisper")]
+fn whisper_model_path() -> Option<PathBuf> {
+    if let Ok(p) = env::var("TEMPLE_WHISPER_MODEL") {
+        let p = PathBuf::from(p);
+        return if p.exists() { Some(p) } else { None };
+    }
+    let home = env::var("HOME").ok()?;
+    for name in ["ggml-base.en.bin", "ggml-tiny.en.bin"] {
+        let p = PathBuf::from(&home).join(".sifta-models").join("whisper").join(name);
+        if p.exists() { return Some(p); }
+    }
+    None
 }
+
+#[cfg(feature = "whisper")]
+fn whisper_ctx() -> Option<&'static whisper_rs::WhisperContext> {
+    use std::sync::OnceLock;
+    static CTX: OnceLock<Option<whisper_rs::WhisperContext>> = OnceLock::new();
+    CTX.get_or_init(|| {
+        let path = whisper_model_path()?;
+        let mut cp = whisper_rs::WhisperContextParameters::default();
+        cp.use_gpu = true; // Metal backend when built with the `metal` feature
+        whisper_rs::WhisperContext::new_with_params(path.to_str()?, cp).ok()
+    }).as_ref()
+}
+
+#[cfg(feature = "whisper")]
+fn is_whisper_non_speech(s: &str) -> bool {
+    let t = s.trim();
+    t.is_empty()
+        || (t.starts_with('[') && t.ends_with(']'))
+        || (t.starts_with('(') && t.ends_with(')'))
+        || t == "..."
+}
+
+#[cfg(feature = "whisper")]
+fn whisper_transcribe(wav_path: &str) -> Option<String> {
+    use whisper_rs::{FullParams, SamplingStrategy};
+    let ctx = whisper_ctx()?;
+    // 16 kHz mono f32 in [-1, 1]; handles the existing WAV formats.
+    let pcm = engine_voiceprint::load_wav_16k(std::path::Path::new(wav_path)).ok()?;
+    if pcm.len() < 1600 { return None; } // < 100 ms of audio
+
+    let mut state = ctx.create_state().ok()?;
+    let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
+    let threads: i32 = env::var("TEMPLE_WHISPER_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(4);
+    params.set_n_threads(threads);
+    params.set_translate(false);
+    params.set_language(Some("en"));
+    params.set_print_special(false);
+    params.set_print_progress(false);
+    params.set_print_realtime(false);
+    params.set_print_timestamps(false);
+
+    state.full(params, &pcm).ok()?;
+    let n = state.full_n_segments();
+    let mut text = String::new();
+    for i in 0..n {
+        if let Some(seg) = state.get_segment(i) {
+            if let Ok(t) = seg.to_str() { text.push_str(t); }
+        }
+    }
+    let text = text.trim().to_string();
+    if text.is_empty() || is_whisper_non_speech(&text) { None } else { Some(text) }
+}
+
+#[cfg(not(feature = "whisper"))]
+fn whisper_transcribe(_wav_path: &str) -> Option<String> { None } // no Python in the hot path
 
 fn transcribe_microphone(duration_secs: u32) -> Option<String> {
     let wav_path = "/tmp/temple_ear.wav";
@@ -664,13 +844,6 @@ fn voiceprint_path() -> PathBuf {
     })
 }
 
-fn voiceprint_tool() -> PathBuf {
-    env::var("TEMPLE_VOICEPRINT_TOOL").map(PathBuf::from).unwrap_or_else(|_| {
-        env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
-            .join("tools").join("voiceprint.py")
-    })
-}
-
 fn json_float_field(line: &str, key: &str) -> Option<f64> {
     let needle = format!("\"{}\":", key);
     let start = line.find(&needle)? + needle.len();
@@ -684,12 +857,23 @@ fn json_float_field(line: &str, key: &str) -> Option<f64> {
 }
 
 fn run_voiceprint(args: &[&str]) -> Option<String> {
-    let tool = voiceprint_tool();
-    if !tool.exists() { eprintln!("[VOICE] tool missing: {}", tool.display()); return None; }
-    let out = Command::new("python3").arg(tool).args(args)
-        .stdin(Stdio::null()).output().ok()?;
-    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if text.is_empty() { None } else { Some(text) }
+    // Pure Rust voiceprint (engine_voiceprint). Args: enroll/compare <wav> [--path P] [--threshold D]
+    let mut a = args.iter();
+    let cmd = a.next().copied().unwrap_or("");
+    let wav = a.next().copied().unwrap_or("");
+    let mut path: Option<String> = None;
+    let mut thr: Option<f64> = None;
+    while let Some(t) = a.next() {
+        if *t == "--path" { path = a.next().map(|s| s.to_string()); }
+        else if *t == "--threshold" { thr = a.next().and_then(|s| s.parse().ok()); }
+    }
+    let profile = path.unwrap_or_else(|| voiceprint_path().to_string_lossy().to_string());
+    let res = match cmd {
+        "enroll" => engine_voiceprint::cmd_enroll(wav, &profile, thr),
+        "compare" => engine_voiceprint::cmd_compare(wav, &profile, thr),
+        _ => return None,
+    };
+    res.ok()
 }
 
 fn voice_stub() -> bool {
@@ -707,7 +891,7 @@ fn voice_identity(wav: Option<&str>) -> Option<(bool, f64, f64)> {
     let profile = voiceprint_path();
     if !profile.exists() { return None; }
     let profile_s = profile.to_string_lossy().to_string();
-    let thr = env::var("TEMPLE_VOICE_THRESHOLD").unwrap_or_else(|_| "3.0".into());
+    let thr = env::var("TEMPLE_VOICE_THRESHOLD").unwrap_or_else(|_| "1.5".into());
     let out = run_voiceprint(&["compare", wav, "--path", &profile_s, "--threshold", &thr])?;
     let distance = json_float_field(&out, "distance")?;
     let threshold = json_float_field(&out, "threshold")?;
@@ -1335,6 +1519,275 @@ fn capture_vision_jpeg() -> Option<Vec<u8>> {
 // ---- Stigmergic live hardware: quantized retina/cochlea -> ring-0 arena ----
 
 static LAST_FACE_VEC: Mutex<Option<Vec<i32>>> = Mutex::new(None);
+
+// Bonsai bridge line: (text, expiry_ms). Injected into LFM3's system prompt
+// for exactly one turn, then cleared. Mirrors Sifta's bridgeContext/nudge.
+static BONSAI_BRIDGE_LINE: Mutex<Option<(String, i64)>> = Mutex::new(None);
+
+// Single-flight guard for Bonsai tasks (prevents concurrent research/draw).
+static BONSAI_BUSY: AtomicBool = AtomicBool::new(false);
+
+// /loop state
+static LOOP_ACTIVE: AtomicBool = AtomicBool::new(false);
+static LOOP_ABORT: AtomicBool = AtomicBool::new(false);
+
+static FLY_AUTO: AtomicBool = AtomicBool::new(false);
+static CONNECTOME_ON: AtomicBool = AtomicBool::new(false);
+static CONNECTOME_STATUS: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+static LAST_FLY_STATUS: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+// SceneMap: tracks drawn shapes for intent resolution
+#[derive(Clone, Debug)]
+struct SceneShape {
+    kind: String,       // "circle", "line", "rect", "fill", "text", "banner", "composite"
+    cx: i32,
+    cy: i32,
+    bbox: (i32, i32, i32, i32), // (x1, y1, x2, y2)
+    text: String,       // for text shapes
+    timestamp: u64,
+}
+static SCENE_MAP: std::sync::Mutex<Vec<SceneShape>> = std::sync::Mutex::new(Vec::new());
+static LAST_TARGET: std::sync::Mutex<Option<(i32, i32, String)>> = std::sync::Mutex::new(None);
+
+fn record_shape(shape: SceneShape) {
+    if let Ok(mut m) = SCENE_MAP.lock() {
+        m.push(shape.clone());
+        // Keep only last 50 shapes
+        let n = m.len();
+        if n > 50 { m.drain(0..n-50); }
+    }
+    // Update last target so pronouns bind to most recent shape
+    if shape.kind != "fly_target" {
+        if let Ok(mut last) = LAST_TARGET.lock() {
+            *last = Some((shape.cx, shape.cy, shape.kind.clone()));
+        }
+    }
+}
+
+fn record_draw_shape(cmd: &str) {
+    let parts: Vec<&str> = cmd.split_whitespace().collect();
+    if parts.len() < 2 { return; }
+    let kind = parts[1];
+    let ts = now_ms();
+    match kind {
+        "circle" => {
+            if parts.len() >= 5 {
+                let cx: i32 = parts[2].parse().unwrap_or(0);
+                let cy: i32 = parts[3].parse().unwrap_or(0);
+                let r: i32 = parts[4].parse().unwrap_or(0);
+                record_shape(SceneShape { kind: "circle".into(), cx, cy, bbox: (cx-r, cy-r, cx+r, cy+r), text: String::new(), timestamp: ts });
+            }
+        }
+        "line" => {
+            if parts.len() >= 6 {
+                let x1: i32 = parts[2].parse().unwrap_or(0);
+                let y1: i32 = parts[3].parse().unwrap_or(0);
+                let x2: i32 = parts[4].parse().unwrap_or(0);
+                let y2: i32 = parts[5].parse().unwrap_or(0);
+                record_shape(SceneShape { kind: "line".into(), cx: (x1+x2)/2, cy: (y1+y2)/2, bbox: (x1.min(x2), y1.min(y2), x1.max(x2), y1.max(y2)), text: String::new(), timestamp: ts });
+            }
+        }
+        "rect" => {
+            if parts.len() >= 6 {
+                let x: i32 = parts[2].parse().unwrap_or(0);
+                let y: i32 = parts[3].parse().unwrap_or(0);
+                let w: i32 = parts[4].parse().unwrap_or(0);
+                let h: i32 = parts[5].parse().unwrap_or(0);
+                record_shape(SceneShape { kind: "rect".into(), cx: x+w/2, cy: y+h/2, bbox: (x, y, x+w, y+h), text: String::new(), timestamp: ts });
+            }
+        }
+        "fill" => {
+            if parts.len() >= 4 {
+                let x: i32 = parts[2].parse().unwrap_or(0);
+                let y: i32 = parts[3].parse().unwrap_or(0);
+                record_shape(SceneShape { kind: "fill".into(), cx: x, cy: y, bbox: (x-5, y-5, x+5, y+5), text: String::new(), timestamp: ts });
+            }
+        }
+        "text" => {
+            // draw text x y "msg" c
+            if parts.len() >= 4 {
+                let x: i32 = parts[2].parse().unwrap_or(0);
+                let y: i32 = parts[3].parse().unwrap_or(0);
+                let msg = parts.get(4).unwrap_or(&"").trim_matches('"').to_string();
+                let w = msg.len() as i32 * 8;
+                record_shape(SceneShape { kind: "text".into(), cx: x+w/2, cy: y+4, bbox: (x, y, x+w, y+8), text: msg, timestamp: ts });
+            }
+        }
+        "clear" => {
+            // Clear scene map on clear
+            if let Ok(mut m) = SCENE_MAP.lock() { m.clear(); }
+            if let Ok(mut last) = LAST_TARGET.lock() { *last = None; }
+        }
+        _ => {}
+    }
+}
+
+fn normalize_target(name: &str) -> String {
+    let mut s = name.to_lowercase();
+    for prefix in &["the ", "a ", "an ", "that ", "this ", "my ", "your ", "word "] {
+        if let Some(rest) = s.strip_prefix(prefix) { s = rest.to_string(); }
+    }
+    // Repeat once more for "the word george" -> "george"
+    for prefix in &["the ", "a ", "an ", "that ", "this ", "my ", "your ", "word "] {
+        if let Some(rest) = s.strip_prefix(prefix) { s = rest.to_string(); }
+    }
+    s.trim().to_string()
+}
+
+fn resolve_target(name: &str) -> Option<(i32, i32)> {
+    let name = normalize_target(name);
+    // Pronoun resolution: "it", "there", "that" -> last resolved target
+    if name == "it" || name == "there" || name == "that" || name == "this" {
+        if let Ok(last) = LAST_TARGET.lock() {
+            if let Some((x, y, _)) = *last {
+                return Some((x, y));
+            }
+        }
+    }
+    let shapes = SCENE_MAP.lock().ok()?;
+    if shapes.is_empty() { return None; }
+    // Find matching shape by kind or text
+    let mut best: Option<&SceneShape> = None;
+    for s in shapes.iter().rev() {
+        let matches = match name.as_str() {
+            "circle" => s.kind == "circle" || s.kind == "fill",
+            "line" => s.kind == "line",
+            "text" | "word" | "george" => s.kind == "text" || s.kind == "banner",
+            "elephant" | "composite" => s.kind == "composite",
+            _ => s.text.to_lowercase().contains(&name) || s.kind == name,
+        };
+        if matches { best = Some(s); break; }
+    }
+    // If no kind match, try text match
+    if best.is_none() {
+        for s in shapes.iter().rev() {
+            if s.text.to_lowercase().contains(&name) { best = Some(s); break; }
+        }
+    }
+    best.map(|s| (s.cx, s.cy))
+}
+
+fn parse_fly_intent(text: &str) -> Option<(String, String)> {
+    let lower = text.to_lowercase();
+    // Patterns: "fly to X", "fly toward X", "perch on X", "circle around X", "fly near X"
+    let prefixes = ["fly to ", "fly toward ", "fly towards ", "perch on ", "circle around ", "fly near ", "go to ", "head to "];
+    for p in &prefixes {
+        // Search anywhere in the string, not just prefix
+        if let Some(idx) = lower.find(p) {
+            let rest = &lower[idx + p.len()..];
+            let target = rest.trim().trim_matches(|c: char| c == '.' || c == '!' || c == '?').to_string();
+            if !target.is_empty() {
+                // If target is a pronoun, check if the sentence mentions a shape name
+                let pronouns = ["it", "there", "that", "this"];
+                if pronouns.contains(&target.as_str()) {
+                    // Look for shape references in the full sentence
+                    let shape_names = ["george", "elephant", "circle", "line", "rect", "text", "word", "fill", "banner"];
+                    for name in &shape_names {
+                        if lower.contains(name) {
+                            return Some(("fly_to".to_string(), name.to_string()));
+                        }
+                    }
+                }
+                return Some(("fly_to".to_string(), target));
+            }
+        }
+    }
+    None
+}
+
+static LAST_SENSE: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+static PREV_SENSE: std::sync::Mutex<(u8, u8, u8)> = std::sync::Mutex::new((0, 0, 0));
+
+fn update_sense_from_text(text: &str) {
+    for line in text.lines() {
+        let l = line.trim();
+        if l.starts_with("[FLY] sense") {
+            if let Ok(mut s) = LAST_SENSE.lock() { *s = l.to_string(); }
+        }
+    }
+}
+
+fn sense_event_line() -> String {
+    let cur = LAST_SENSE.lock().ok().map(|v| v.clone()).unwrap_or_default();
+    if cur.is_empty() { return String::new(); }
+    // Parse tsc_delta, luma, motion from "[FLY] sense tsc_delta=0x.. luma=0x.. motion=0x.. serial=0x.. sense_on=.."
+    let mut tsc: u8 = 0; let mut motion: u8 = 0; let mut luma: u8 = 0;
+    for tok in cur.split_whitespace() {
+        if let Some(v) = tok.strip_prefix("tsc_delta=0x") { tsc = u8::from_str_radix(v, 16).unwrap_or(0); }
+        if let Some(v) = tok.strip_prefix("motion=0x") { motion = u8::from_str_radix(v, 16).unwrap_or(0); }
+        if let Some(v) = tok.strip_prefix("luma=0x") { luma = u8::from_str_radix(v, 16).unwrap_or(0); }
+    }
+    let mut prev = PREV_SENSE.lock().ok();
+    let mut event = String::new();
+    if let Some(ref mut p) = prev {
+        if motion > 120 && p.2 < 60 {
+            event = format!("EVENT: fly startled by screen motion (motion={})", motion);
+        } else if tsc > 180 && p.0 < 100 {
+            event = format!("EVENT: fly alert, machine load spiked (tsc_delta={})", tsc);
+        } else if motion == 0 && tsc < 40 && p.0 > 80 {
+            event = format!("EVENT: fly calming down, machine quiet (tsc_delta={})", tsc);
+        }
+        p.0 = tsc; p.1 = luma; p.2 = motion;
+    }
+    event
+}
+
+fn update_fly_status_from_text(text: &str) {
+    for line in text.lines() {
+        let l = line.trim();
+        if l.starts_with("[FLY] on=") {
+            if let Ok(mut s) = LAST_FLY_STATUS.lock() { *s = l.to_string(); }
+        }
+    }
+}
+
+fn fly_body_line() -> String {
+    let s = LAST_FLY_STATUS.lock().ok().map(|v| v.clone()).unwrap_or_default();
+    if s.is_empty() { "BODY: fly=unknown (no status yet)".to_string() } else { format!("BODY: {}", s) }
+}
+
+fn is_time_sensitive_query(goal: &str) -> bool {
+    let g = goal.to_lowercase();
+    g.contains("time") || g.contains("how long") || g.contains("seconds")
+        || g.contains("uptime") || g.contains("elapsed") || g.contains("latency")
+        || g.contains("ago") || g.contains("alive")
+}
+
+fn query_frame_tick(stream_lock: &Arc<Mutex<UnixStream>>) -> u64 {
+    // Always query fly status so LAST_FLY_STATUS (and its frames= field) is fresh.
+    let resp = if let Ok(mut s) = stream_lock.lock() {
+        let _ = writeln!(s, "fly status");
+        let _ = s.flush();
+        thread::sleep(Duration::from_millis(120));
+        drain_socket(&mut s)
+    } else { String::new() };
+    update_fly_status_from_text(&resp);
+    let s = LAST_FLY_STATUS.lock().ok().map(|v| v.clone()).unwrap_or_default();
+    parse_fly_field(&s, "frames=").unwrap_or(0)
+}
+
+fn parse_fly_field(text: &str, key: &str) -> Option<u64> {
+    for tok in text.split_whitespace() {
+        if let Some(v) = tok.strip_prefix(key) {
+            let v = v.trim_start_matches("0x").trim_start_matches("0X");
+            if let Ok(n) = u64::from_str_radix(v, 16) { return Some(n); }
+            if let Ok(n) = v.parse::<u64>() { return Some(n); }
+        }
+    }
+    None
+}
+
+fn query_fly_status(stream_lock: &Arc<Mutex<UnixStream>>) -> String {
+    let resp = if let Ok(mut s) = stream_lock.lock() {
+        let _ = writeln!(s, "fly status");
+        let _ = s.flush();
+        thread::sleep(Duration::from_millis(120));
+        drain_socket(&mut s)
+    } else { String::new() };
+    update_fly_status_from_text(&resp);
+    fly_body_line()
+}
 /// Mirrors ring-0 `LAST_LABEL`: 0 unknown, 1 owner, 2 stranger.
 static STIG_LABEL: AtomicU8 = AtomicU8::new(0);
 static PREV_STIG_LABEL: AtomicU8 = AtomicU8::new(0);
@@ -1356,6 +1809,41 @@ static ABSENCE: Mutex<presence::AbsenceGate> = Mutex::new(presence::AbsenceGate:
 fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+// Rust port of tools/web_search.py — no Python dependency.
+// Uses curl to fetch DuckDuckGo HTML and extract result snippets.
+fn web_search(query: &str) -> String {
+    if query.trim().is_empty() { return String::new(); }
+    let q = query.replace(' ', "+");
+    let url = format!("https://html.duckduckgo.com/html/?q={}", q);
+    let out = Command::new("curl")
+        .args(["-s", "-A", "Mozilla/5.0", "--max-time", "8", &url])
+        .output();
+    let html = match out {
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).to_string(),
+        _ => return String::new(),
+    };
+    // Extract result snippets: DuckDuckGo wraps snippets in <a class="result__snippet" ...>...</a>
+    let mut parts: Vec<String> = Vec::new();
+    let mut rest = html.as_str();
+    while let Some(i) = rest.find("result__snippet") {
+        rest = &rest[i..];
+        // find next '>' then '</a>'
+        if let Some(gt) = rest.find('>') {
+            rest = &rest[gt+1..];
+            if let Some(end) = rest.find("</a>") {
+                let snippet = rest[..end]
+                    .replace("<b>", "").replace("</b>", "")
+                    .replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">")
+                    .replace("&quot;", "\"").trim().to_string();
+                if !snippet.is_empty() { parts.push(snippet); }
+                rest = &rest[end+4..];
+                if parts.len() >= 3 { break; }
+            } else { break; }
+        } else { break; }
+    }
+    if parts.is_empty() { String::new() } else { parts.join(" | ") }
 }
 
 fn stig_face_seen(stream_lock: &Arc<Mutex<UnixStream>>, x: i32, y: i32, jitter: i32, vec: &[i32]) {
@@ -1429,13 +1917,12 @@ fn stig_capture_face() -> Option<(i32, i32, Vec<i32>)> {
 fn stig_capture_voice() -> Option<Vec<i32>> {
     let wav = "/tmp/temple-stigmergy.wav";
     if !record_wav(3, wav) { return None; }
-    let tool = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tools/voiceprint_vec.py");
-    if !tool.exists() { return None; }
-    let out = Command::new("python3").arg(&tool).arg(wav).stdin(Stdio::null()).output().ok()?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    let vec = stig_json_vec(&text)?;
-    if vec.len() < 26 { return None; }
-    Some(vec)
+    let y = engine_voiceprint::load_wav_16k(std::path::Path::new(wav)).ok()?;
+    let fs = engine_voiceprint::frame_stats(&y, engine_voiceprint::SR).ok()?;
+    let s = engine_voiceprint::voice_scale();
+    let v = engine_voiceprint::scaled_vec(&fs.mean, s);
+    if v.len() < 26 { return None; }
+    Some(v)
 }
 
 fn last_json_string(s: &str, key: &str) -> Option<String> {
@@ -1507,6 +1994,232 @@ fn omni_reflex_turn(
         return true;
     }
     false
+}
+
+/// Live turn: send a captured utterance WAV to LFM3-Omni (audio in) and speak
+/// the reply (audio out, female voice). Returns true if a reply was spoken.
+fn live_turn(stream_lock: &Arc<Mutex<UnixStream>>, wav_path: &str, bonsai_line: Option<&str>, speak_enabled: bool) -> bool {
+    if is_tts_muted() { return false; }
+    let wav = match std::fs::read(wav_path) { Ok(w) => w, Err(_) => return false };
+    let b64 = base64_encode(&wav);
+    let state = format!("label={} see={} hear={} absent={}",
+        STIG_LABEL.load(Ordering::Relaxed),
+        current_masked_state().see,
+        current_masked_state().hear,
+        stigmergy_temporal(5));
+    let bridge = bonsai_line.unwrap_or("");
+    // Transcribe audio for web search (Bonsai back-brain)
+    let transcript = whisper_transcribe(wav_path).unwrap_or_default();
+    if !transcript.trim().is_empty() {
+        if let Ok(mut s) = stream_lock.lock() {
+            let _ = writeln!(s, "fly mood alert");
+            let _ = writeln!(s, "fly target 408 348");
+            let _ = s.flush();
+        }
+    }
+    let search_results = if !transcript.is_empty() && transcript.len() > 3 {
+        let results = web_search(&transcript);
+        if results.is_empty() { String::new() } else { results }
+    } else {
+        String::new()
+    };
+    let search_context = if search_results.is_empty() {
+        String::new()
+    } else {
+        format!("Web search results for George's question: {}", search_results.chars().take(500).collect::<String>())
+    };
+    let body = fly_body_line();
+    let event = sense_event_line();
+    let event_str = if event.is_empty() { String::new() } else { format!("{} ", event) };
+    let system = format!(
+        "You are Temple, a living Ring-0 organism and personal assistant. Your body is the left canvas (816x696 at 8,8) and a small fly creature moving on it. \
+         Reply with ONE short spoken sentence. Never sound like a corporate receptionist. \
+         George is talking directly to you right now - respond to anything he says. \
+         Only reply IGNORE if you hear clear background TV, music, or non-speech noise. \
+         If you hear a human voice speaking, always respond, even if you are not sure what they said. \
+         When you lack facts or need time, stall with a dry observation or quick trivia - never say \
+         'let me look that up' or 'one moment please'. Be naturally witty without announcing it. \
+         When an earpiece whisper arrives (THIS TURN ONLY), deliver it casually in your own \
+         voice, pivoting smoothly from your stall into the real answer. \
+         You do NOT draw. Never output draw commands, canvas commands, or coordinates. \
+         Your backstage producer (Bonsai) handles all drawing. Just speak naturally. \
+         If an EVENT line is present, you may react to it in one short sentence - do not invent events. \
+         {} {} {} {}",
+        event_str,
+        if bridge.is_empty() { String::new() } else { format!("THIS TURN ONLY - {}", bridge) },
+        search_context,
+        body
+    );
+    let payload = format!(
+        r#"{{"model":"lfm3-omni:latest","stream":false,"messages":[{{"role":"system","content":{}}},{{"role":"user","content":[{{"type":"text","text":{}}},{{"type":"input_audio","input_audio":{{"data":{},"format":"wav"}}}}]}}]}}"#,
+        json_quote(&system), json_quote(&state), json_quote(&b64)
+    );
+    let out = match http_post_json("/v1/chat/completions", &payload, 15) { Some(o) => o, None => return false };
+    // Extract content from OpenAI-format response
+    let text = last_json_string(&out, "content").unwrap_or_default();
+    let reply = text.trim();
+    eprintln!("[LIVE] LFM3 raw response: {:?}", reply.chars().take(100).collect::<String>());
+
+    // LFM3 is mouth only - no draw commands from LFM3. Bonsai handles drawing.
+    let spoken = reply.to_string();
+
+    // Bonsai trigger: if LFM3 indicates it lacks facts, trigger Bonsai web search
+    // in the background. Bonsai will set a bridge line for the next turn.
+    let _needs_research = reply.to_lowercase().contains("don't have")
+        || reply.to_lowercase().contains("can't search")
+        || reply.to_lowercase().contains("no live")
+        || reply.to_lowercase().contains("don't know")
+        || reply.to_lowercase().contains("not sure")
+        || reply.to_lowercase().contains("i lack")
+        || (!transcript.is_empty() && (transcript.to_lowercase().contains("news")
+            || transcript.to_lowercase().contains("search")
+            || transcript.to_lowercase().contains("what")
+            || transcript.to_lowercase().contains("who")
+            || transcript.to_lowercase().contains("how")
+            || transcript.to_lowercase().contains("why")));
+    if !transcript.is_empty() && transcript.len() > 3 && !LOOP_ACTIVE.load(Ordering::Relaxed) {
+        // Single-flight guard: skip if Bonsai is already running
+        if BONSAI_BUSY.swap(true, Ordering::Relaxed) {
+            eprintln!("[BONSAI] busy, skipping trigger");
+            return true;
+        }
+        let search_q = transcript.chars().take(100).collect::<String>();
+        let stream_clone = Arc::clone(stream_lock);
+        thread::spawn(move || {
+            // Search the web
+            let results = web_search(&search_q);
+            // Generate draw commands via Bonsai (strict grammar, no markdown)
+            let draw_prompt = format!(
+                "You are a graphics choreographer for a Ring-0 OS. Given this user request, output ONLY draw commands (one per line, no markdown, no explanation, no backticks):\n\
+                 draw clear\n\
+                 draw line x1 y1 x2 y2 color\n\
+                 draw circle cx cy r color\n\
+                 draw rect x y w h color\n\
+                 draw fill x y color\n\
+                 draw pixel x y color\n\
+                 draw text x y \"msg\" color\n\
+                 Colors 0-15. Canvas 816x696 at 8,8. Work in small steps (1-3 commands).\n\
+                 User request: {}",
+                search_q
+            );
+            let draw_payload = format!(r#"{{"model":"eriktonon/bonsai-2-uncensored:9b","prompt":{},"stream":false,"options":{{"temperature":0.3}}}}"#, json_quote(&draw_prompt));
+            if let Some(resp) = http_post_json("/api/generate", &draw_payload, 10) {
+                if let Some(pos) = resp.find("\"response\":") {
+                    if let Some(ans) = extract_json_string(&resp[pos + 11..]) {
+                        // Send validated draw commands to Ring-0
+                        for line in ans.lines() {
+                            let line = line.trim().trim_matches('`').trim();
+                            if line.starts_with("draw ") && !line.contains('\n') && line.len() < 120 {
+                                // Validate: only allowed commands
+                                let valid = line.starts_with("draw clear")
+                                    || line.starts_with("draw line ")
+                                    || line.starts_with("draw circle ")
+                                    || line.starts_with("draw rect ")
+                                    || line.starts_with("draw fill ")
+                                    || line.starts_with("draw pixel ")
+                                    || line.starts_with("draw text ");
+                                if valid {
+                                    if let Ok(mut s) = stream_clone.lock() {
+                                        let _ = writeln!(s, "{}", line);
+                                        let _ = s.flush();
+                                    }
+                                    println!("[BONSAI] draw: {}", line);
+                                    daemon_log(&format!("[BONSAI] draw: {}", line));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Distill search results for bridge line (if available)
+            if !results.is_empty() && !results.starts_with("Search failed") {
+                let distilled = if Command::new("ollama").arg("list").output().is_ok() {
+                    let prompt = format!("Distill these search results into 1-2 short factual bullet points for a voice assistant to say: {}", results.chars().take(500).collect::<String>());
+                    let payload = format!(r#"{{"model":"eriktonon/bonsai-2-uncensored:9b","prompt":{},"stream":false}}"#, json_quote(&prompt));
+                    match http_post_json("/api/generate", &payload, 10) {
+                        Some(resp) => {
+                            if let Some(pos) = resp.find("\"response\":") {
+                                if let Some(ans) = extract_json_string(&resp[pos + 11..]) {
+                                    ans.trim().to_string()
+                                } else {
+                                    results.chars().take(200).collect()
+                                }
+                            } else {
+                                results.chars().take(200).collect()
+                            }
+                        }
+                        None => results.chars().take(200).collect(),
+                    }
+                } else {
+                    results.chars().take(200).collect()
+                };
+                if !distilled.is_empty() {
+                    let expiry = now_millis() + 60_000;
+                    *BONSAI_BRIDGE_LINE.lock().unwrap() = Some((distilled.clone(), expiry));
+                    println!("[BONSAI] bridge line set: {}", distilled.chars().take(80).collect::<String>());
+                    daemon_log(&format!("[BONSAI] bridge line set: {}", distilled));
+                }
+            }
+            // Clear single-flight guard
+            BONSAI_BUSY.store(false, Ordering::Relaxed);
+        });
+    }
+    if reply.is_empty() || reply.to_uppercase().starts_with("IGNORE") {
+        println!("[LIVE] IGNORE background audio");
+        return true;
+    }
+    let cmd = format!("say {}", spoken.replace('\n', " "));
+    let (ok, _) = exorcist_validate(&cmd);
+    if !ok { return false; }
+    if !spoken.is_empty() {
+        if let Ok(mut s) = stream_lock.lock() {
+            let _ = writeln!(s, "{}", cmd);
+            let _ = s.flush();
+        }
+    }
+    if speak_enabled && !spoken.is_empty() {
+        // Use LFM3-Omni's own female voice (not macOS say fallback)
+        let speech_payload = format!(r#"{{"model":"lfm3-omni:latest","input":{},"voice":"female-american-english"}}"#, json_quote(&spoken));
+        eprintln!("[LIVE] requesting TTS for: {}", reply.chars().take(60).collect::<String>());
+        let wav = http_post_bytes("/v1/audio/speech", &speech_payload, 8);
+        match &wav {
+            Some(w) => eprintln!("[LIVE] TTS returned {} bytes", w.len()),
+            None => eprintln!("[LIVE] TTS FAILED (None)"),
+        }
+        if let Some(mut w) = wav {
+            if w.len() > 44 && &w[0..4] == b"RIFF" {
+                let riff = ((w.len() - 8) as u32).to_le_bytes();
+                let data = ((w.len() - 44) as u32).to_le_bytes();
+                w[4..8].copy_from_slice(&riff);
+                w[40..44].copy_from_slice(&data);
+                let pcm = (w.len() - 44) as i64;
+                let ms = (pcm * 1000) / 48_000 + 350;
+                TTS_MUTE_UNTIL_MS.store(now_millis() + ms, Ordering::Relaxed);
+                let _ = std::fs::write("/tmp/temple_vocal.wav", &w);
+                eprintln!("[LIVE] wrote /tmp/temple_vocal.wav ({} bytes)", w.len());
+                let af_result = Command::new("afplay").arg("/tmp/temple_vocal.wav")
+                    .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).status();
+                match af_result {
+                    Ok(s) => eprintln!("[LIVE] afplay exited: {}", s),
+                    Err(e) => eprintln!("[LIVE] afplay FAILED: {}", e),
+                }
+            } else {
+                // Fallback to Samantha if WAV is invalid
+                note_tts_speaking(reply);
+                let _ = Command::new("say").args(["-v", "Samantha", reply])
+                    .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+            }
+        } else {
+            note_tts_speaking(reply);
+            let _ = Command::new("say").args(["-v", "Samantha", reply])
+                .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+        }
+    }
+    push_creature_frame(stream_lock, CREATURE_FRAME);
+    println!("[LIVE] heard -> {}", if spoken.is_empty() { "draw only" } else { &spoken });
+    daemon_log(&format!("[LIVE] heard -> {}", if spoken.is_empty() { "draw only" } else { &spoken }));
+    true
 }
 
 fn stigmergy_temporal(what: usize) -> i64 {
@@ -1582,6 +2295,14 @@ fn mood_loop(stream_lock: Arc<Mutex<UnixStream>>) {
     let model = env::var("TEMPLE_MOOD_MODEL").unwrap_or_else(|_| "lfm3-omni:latest".into());
     loop {
         thread::sleep(Duration::from_millis(2000));
+        // Poll hardware sense from Ring-0 fly
+        let sense_resp = if let Ok(mut s) = stream_lock.lock() {
+            let _ = writeln!(s, "fly sense");
+            let _ = s.flush();
+            thread::sleep(Duration::from_millis(80));
+            drain_socket(&mut s)
+        } else { String::new() };
+        update_sense_from_text(&sense_resp);
         if CORTEX_BUSY.load(Ordering::Relaxed) { continue; }
         let state = stig_send(&stream_lock, "stigmergy");
         let owner = parse_hex_field(&state, "owner").unwrap_or(0);
@@ -1685,17 +2406,254 @@ fn run_auto(steps: &[presence::AutoStep]) {
 
 // ---- Persistent multi-sample biometric VLookup ----
 
-fn vault_tool() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tools/biometric_vault.py")
+// ---- Rust-native biometric vault (replaces tools/biometric_vault.py) ----
+const VAULT_DIMS_FACE: usize = 32;
+const VAULT_DIMS_VOICE: usize = 26;
+const VAULT_MAX_SAMPLES: usize = 3;
+
+fn vault_path() -> PathBuf {
+    if let Ok(p) = env::var("TEMPLE_BIOMETRIC_VAULT") { return PathBuf::from(p); }
+    PathBuf::from(env::var("HOME").unwrap_or_else(|_| ".".into()))
+        .join(".sifta-logs").join("biometric_vault.json")
+}
+
+fn vault_load() -> serde_json::Value {
+    let p = vault_path();
+    if let Ok(data) = std::fs::read_to_string(&p) {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&data) {
+            let mut d = v;
+            if d.get("version").is_none() { d["version"] = serde_json::json!(1); }
+            if d.get("face").is_none() { d["face"] = serde_json::json!([]); }
+            if d.get("voice").is_none() { d["voice"] = serde_json::json!([]); }
+            if d.get("slots").is_none() { d["slots"] = serde_json::json!({}); }
+            return d;
+        }
+    }
+    serde_json::json!({"version":1,"face":[],"voice":[],"slots":{}})
+}
+
+fn vault_save(d: &serde_json::Value) {
+    let p = vault_path();
+    if let Some(parent) = p.parent() { let _ = std::fs::create_dir_all(parent); }
+    let mut d = d.clone();
+    d["version"] = serde_json::json!(2);
+    if let Ok(s) = serde_json::to_string(&d) {
+        let tmp = format!("{}.tmp", p.display());
+        let _ = std::fs::write(&tmp, &s);
+        #[cfg(unix)]
+        { use std::os::unix::fs::PermissionsExt; let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600)); }
+        let _ = std::fs::rename(&tmp, &p);
+        #[cfg(unix)]
+        { use std::os::unix::fs::PermissionsExt; let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)); }
+    }
+}
+
+fn vault_mean_vec(samples: &[serde_json::Value], dim: usize) -> Vec<i64> {
+    if samples.is_empty() { return vec![0; dim]; }
+    let mut out = Vec::with_capacity(dim);
+    for i in 0..dim {
+        let mut sum = 0.0f64;
+        let mut cnt = 0usize;
+        for s in samples {
+            if let Some(arr) = s.as_array() {
+                if arr.len() > i {
+                    if let Some(v) = arr[i].as_i64() { sum += v as f64; cnt += 1; }
+                }
+            }
+        }
+        let v = if cnt > 0 { sum / cnt as f64 } else { 0.0 };
+        out.push((v.round() as i64).clamp(-511, 511));
+    }
+    out
+}
+
+fn vault_digest(d: &serde_json::Value) -> String {
+    use sha2::{Sha256, Digest};
+    let face = vault_mean_vec(d.get("face").and_then(|v| v.as_array()).unwrap_or(&vec![]), VAULT_DIMS_FACE);
+    let voice = vault_mean_vec(d.get("voice").and_then(|v| v.as_array()).unwrap_or(&vec![]), VAULT_DIMS_VOICE);
+    let mut slots_canon: Vec<(String, serde_json::Value)> = Vec::new();
+    if let Some(slots) = d.get("slots").and_then(|v| v.as_object()) {
+        for (k, s) in slots {
+            let f = vault_mean_vec(s.get("face").and_then(|v| v.as_array()).unwrap_or(&vec![]), VAULT_DIMS_FACE);
+            let v = vault_mean_vec(s.get("voice").and_then(|v| v.as_array()).unwrap_or(&vec![]), VAULT_DIMS_VOICE);
+            slots_canon.push((k.clone(), serde_json::json!({
+                "name": s.get("name").and_then(|x| x.as_str()).unwrap_or(""),
+                "face": f, "voice": v
+            })));
+        }
+    }
+    slots_canon.sort_by(|a,b| a.0.cmp(&b.0));
+    let mut slots_map = serde_json::Map::new();
+    for (k,v) in slots_canon { slots_map.insert(k, v); }
+    let canon = serde_json::json!({
+        "face": face, "voice": voice, "slots": slots_map
+    });
+    let json_str = serde_json::to_string(&canon).unwrap_or_default();
+    let mut hasher = Sha256::new();
+    hasher.update(json_str.as_bytes());
+    let result = hasher.finalize();
+    result.iter().map(|b| format!("{:02x}", b)).collect()
 }
 
 fn vault_run(args: &[&str]) -> Option<String> {
-    let tool = vault_tool();
-    if !tool.exists() { return None; }
-    let out = Command::new("python3").arg(&tool).args(args)
-        .stdin(Stdio::null()).output().ok()?;
-    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if text.is_empty() { None } else { Some(text) }
+    if args.is_empty() { return None; }
+    match args[0] {
+        "show" => {
+            let d = vault_load();
+            let face = vault_mean_vec(d.get("face").and_then(|v| v.as_array()).unwrap_or(&vec![]), VAULT_DIMS_FACE);
+            let voice = vault_mean_vec(d.get("voice").and_then(|v| v.as_array()).unwrap_or(&vec![]), VAULT_DIMS_VOICE);
+            let out = serde_json::json!({
+                "face_samples": d.get("face").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0),
+                "face_vec": face,
+                "voice_samples": d.get("voice").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0),
+                "voice_vec": voice,
+                "sha256": vault_digest(&d),
+            });
+            Some(serde_json::to_string(&out).unwrap_or_default())
+        }
+        "add" if args.len() >= 3 => {
+            let kind = args[1];
+            let dim = if kind == "face" { VAULT_DIMS_FACE } else if kind == "voice" { VAULT_DIMS_VOICE } else {
+                return Some(r#"{"error":"kind must be face or voice"}"#.to_string());
+            };
+            let vec: Vec<i32> = args[2].split(',').filter_map(|x| x.trim().parse().ok()).collect();
+            if vec.len() < dim {
+                return Some(format!(r#"{{"error":"short vector","got":{},"need":{}}}"#, vec.len(), dim));
+            }
+            let vec: Vec<i32> = vec[..dim].iter().map(|&v| v.clamp(-511, 511)).collect();
+            let mut d = vault_load();
+            let arr = d.get_mut(kind).and_then(|v| v.as_array_mut()).unwrap();
+            arr.push(serde_json::json!(vec));
+            if arr.len() > VAULT_MAX_SAMPLES { arr.remove(0); }
+            let mean = vault_mean_vec(arr, dim);
+            let samples = arr.len();
+            vault_save(&d);
+            let digest = vault_digest(&d);
+            Some(serde_json::to_string(&serde_json::json!({
+                "kind": kind, "samples": samples, "vec": mean, "sha256": digest
+            })).unwrap_or_default())
+
+        }
+        "addslot" if args.len() >= 5 => {
+            let slot: usize = args[1].parse().ok()?;
+            if slot > 3 { return Some(r#"{"error":"slot 0..3 only"}"#.to_string()); }
+            let name = args[2];
+            let kind = args[3];
+            let dim = if kind == "face" { VAULT_DIMS_FACE } else if kind == "voice" { VAULT_DIMS_VOICE } else {
+                return Some(r#"{"error":"kind must be face or voice"}"#.to_string());
+            };
+            let vec: Vec<i32> = args[4].split(',').filter_map(|x| x.trim().parse().ok()).collect();
+            if vec.len() < dim {
+                return Some(r#"{"error":"short vector"}"#.to_string());
+            }
+            let vec: Vec<i32> = vec[..dim].iter().map(|&v| v.clamp(-511, 511)).collect();
+            let mut d = vault_load();
+            let slots = d.get_mut("slots").and_then(|v| v.as_object_mut()).unwrap();
+            let mut s = slots.get(&slot.to_string()).cloned().unwrap_or(serde_json::json!({}));
+            s["name"] = serde_json::json!(name.to_uppercase().chars().take(12).collect::<String>());
+            let kind_arr = s.get_mut(kind).and_then(|v| v.as_array_mut());
+            if kind_arr.is_none() {
+                s[kind] = serde_json::json!([]);
+            }
+            let arr = s.get_mut(kind).and_then(|v| v.as_array_mut()).unwrap();
+            arr.push(serde_json::json!(vec));
+            if arr.len() > VAULT_MAX_SAMPLES { arr.remove(0); }
+            if slot == 0 { s["consent"] = serde_json::json!(true); }
+            else { if s.get("consent").is_none() { s["consent"] = serde_json::json!(false); } }
+            slots.insert(slot.to_string(), s.clone());
+            if slot == 0 {
+                let darr = d.get_mut(kind).and_then(|v| v.as_array_mut()).unwrap();
+                darr.push(serde_json::json!(vec));
+                if darr.len() > VAULT_MAX_SAMPLES { darr.remove(0); }
+            }
+            let mean = vault_mean_vec(s.get(kind).and_then(|v| v.as_array()).unwrap(), dim);
+            let samples = s.get(kind).and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0);
+            let name = s["name"].clone();
+            vault_save(&d);
+            let digest = vault_digest(&d);
+            Some(serde_json::to_string(&serde_json::json!({
+                "slot": slot, "name": name, "kind": kind,
+                "samples": samples, "vec": mean, "sha256": digest
+            })).unwrap_or_default())
+        }
+        "slots" => {
+            let d = vault_load();
+            let mut out = Vec::new();
+            if let Some(slots) = d.get("slots").and_then(|v| v.as_object()) {
+                let mut keys: Vec<&String> = slots.keys().collect();
+                keys.sort();
+                for k in keys {
+                    let s = &slots[k];
+                    let f = vault_mean_vec(s.get("face").and_then(|v| v.as_array()).unwrap_or(&vec![]), VAULT_DIMS_FACE);
+                    let v = vault_mean_vec(s.get("voice").and_then(|v| v.as_array()).unwrap_or(&vec![]), VAULT_DIMS_VOICE);
+                    out.push(serde_json::json!({
+                        "slot": k.parse::<usize>().unwrap_or(0),
+                        "name": s.get("name").and_then(|x| x.as_str()).unwrap_or(""),
+                        "face_samples": s.get("face").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0),
+                        "voice_samples": s.get("voice").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0),
+                        "face_vec": f, "voice_vec": v,
+                        "consent": s.get("consent").and_then(|x| x.as_bool()).unwrap_or(false)
+                    }));
+                }
+            }
+            Some(serde_json::to_string(&serde_json::json!({"slots": out, "sha256": vault_digest(&d)})).unwrap_or_default())
+        }
+        "replay" => {
+            let d = vault_load();
+            let mut lines = Vec::new();
+            if let Some(slots) = d.get("slots").and_then(|v| v.as_object()) {
+                let mut keys: Vec<&String> = slots.keys().collect();
+                keys.sort();
+                for k in keys {
+                    let s = &slots[k];
+                    let name = s.get("name").and_then(|x| x.as_str()).unwrap_or("UNKNOWN");
+                    for kind in &["face", "voice"] {
+                        let dim = if *kind == "face" { VAULT_DIMS_FACE } else { VAULT_DIMS_VOICE };
+                        let vec = vault_mean_vec(s.get(kind).and_then(|v| v.as_array()).unwrap_or(&vec![]), dim);
+                        if s.get(kind).and_then(|v| v.as_array()).map(|a| !a.is_empty()).unwrap_or(false) {
+                            lines.push(format!("{} {} {} {}", k, name, kind, vec.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(",")));
+                        }
+                    }
+                }
+            }
+            lines.push(format!("SHA {}", vault_digest(&d)));
+            Some(lines.join("
+"))
+        }
+        "forget" if args.len() >= 2 => {
+            let name = args[1].to_uppercase();
+            let mut d = vault_load();
+            let mut found = false;
+            if let Some(slots) = d.get_mut("slots").and_then(|v| v.as_object_mut()) {
+                for k in slots.keys().cloned().collect::<Vec<_>>() {
+                    if k == "0" { continue; }
+                    if slots[&k].get("name").and_then(|x| x.as_str()).unwrap_or("").to_uppercase() == name {
+                        slots.remove(&k);
+                        found = true;
+                        break;
+                    }
+                }
+            }
+            if found {
+                vault_save(&d);
+                Some(serde_json::to_string(&serde_json::json!({"forgot": name, "sha256": vault_digest(&d)})).unwrap_or_default())
+            } else {
+                Some(r#"{"error":"not found"}"#.to_string())
+            }
+        }
+        "nextslot" => {
+            let d = vault_load();
+            let used: std::collections::HashSet<usize> = d.get("slots").and_then(|v| v.as_object())
+                .map(|o| o.keys().filter_map(|k| k.parse().ok()).collect()).unwrap_or_default();
+            for i in 1..4 {
+                if !used.contains(&i) {
+                    return Some(i.to_string());
+                }
+            }
+            Some(r#"{"error":"no free slot"}"#.to_string())
+        }
+        _ => None,
+    }
 }
 
 fn vault_add(kind: &str, vec: &[i32]) -> Option<String> {
@@ -1842,6 +2800,357 @@ fn stigmergy_console_cmd(goal: &str, stream_lock: &Arc<Mutex<UnixStream>>) {
     }
 }
 
+/// Live ear thread: spawns the compiled live_ear binary (continuous VAD
+/// listener) and processes utterance segments by calling live_turn.
+/// Also manages Bonsai bridge lines.
+fn live_ear_thread(stream_lock: Arc<Mutex<UnixStream>>, speak_enabled: bool, _voice: String) {
+    let tool = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target").join("debug").join("live_ear");
+    if !tool.exists() {
+        eprintln!("[LIVE_EAR] missing target/debug/live_ear (cargo build --bin live_ear)");
+        return;
+    }
+    println!("[LIVE_EAR] starting continuous listener...");
+    let mut child = match Command::new(&tool)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => { eprintln!("[LIVE_EAR] spawn failed: {}", e); return; }
+    };
+    let stdout = child.stdout.take().unwrap();
+    let reader = std::io::BufReader::new(stdout);
+    for line in reader.lines() {
+        let line = match line { Ok(l) => l, Err(_) => break };
+        let line = line.trim().to_string();
+        if line == "READY" {
+            println!("[LIVE_EAR] listener ready");
+            daemon_log("[LIVE_EAR] listener ready");
+            continue;
+        }
+        if line.starts_with("SEGMENT ") {
+            let wav_path = line[8..].trim().to_string();
+            // Voice identity gate: only respond to the owner's voice.
+            // If voice doesn't match (or no profile), log and skip.
+            if let Some((matches, dist, thr)) = voice_identity(Some(&wav_path)) {
+                if !matches {
+                    eprintln!("[LIVE] voice mismatch (dist={:.3} thr={:.3}) — ignoring", dist, thr);
+                    daemon_log(&format!("[LIVE] voice mismatch dist={:.3} thr={:.3}", dist, thr));
+                    continue;
+                }
+                eprintln!("[LIVE] voice match (dist={:.3} thr={:.3})", dist, thr);
+            }
+            // Set guarded flag while we process
+            let _ = std::fs::write("/tmp/temple-live-guarded", "1");
+            // Get Bonsai bridge line if fresh
+            let bridge = {
+                let mut g = BONSAI_BRIDGE_LINE.lock().unwrap();
+                if let Some((text, expiry)) = g.as_ref() {
+                    if now_millis() < *expiry {
+                        let t = text.clone();
+                        *g = None; // consume
+                        Some(t)
+                    } else {
+                        *g = None;
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+            let _ = live_turn(&stream_lock, &wav_path, bridge.as_deref(), speak_enabled);
+            // Clear guarded flag
+            let _ = std::fs::remove_file("/tmp/temple-live-guarded");
+        } else if line.starts_with("ERROR ") {
+            eprintln!("[LIVE_EAR] {}", line);
+            daemon_log(&format!("[LIVE_EAR] {}", line));
+        }
+    }
+    let _ = child.wait();
+    eprintln!("[LIVE_EAR] listener exited");
+}
+
+/// Read canvas grid from Ring-0. Returns compact hex string or empty on failure.
+fn read_canvas_grid(stream_lock: &Arc<Mutex<UnixStream>>) -> String {
+    if let Ok(mut s) = stream_lock.lock() {
+        let _ = writeln!(s, "canvas grid 25");
+        let _ = s.flush();
+        thread::sleep(Duration::from_millis(300));
+        let out = drain_socket(&mut s);
+        // Parse lines between [CANVAS] grid and [CANVAS] grid end
+        let mut rows = Vec::new();
+        let mut in_grid = false;
+        for line in out.lines() {
+            let line = line.trim();
+            if line.starts_with("[CANVAS] grid") { in_grid = true; continue; }
+            if line.starts_with("[CANVAS] grid end") { break; }
+            if in_grid && !line.is_empty() && !line.starts_with("[CANVAS]") && !line.starts_with("holy>") {
+                rows.push(line.to_string());
+            }
+        }
+        if rows.is_empty() { return String::new(); }
+        rows.join("/")
+    } else {
+        String::new()
+    }
+}
+
+/// Validate a draw command line.
+fn validate_draw(line: &str) -> bool {
+    let line = line.trim();
+    if !line.starts_with("draw ") { return false; }
+    let rest = line[5..].trim();
+    if rest == "clear" { return true; }
+    if rest.starts_with("frame ") { return true; }
+    let parts: Vec<&str> = rest.split_whitespace().collect();
+    let nums: Vec<&str> = parts.iter().copied().filter(|t| t.parse::<isize>().is_ok()).collect();
+    match parts.first() {
+        Some(&"line") => nums.len() >= 5,
+        Some(&"circle") => nums.len() >= 4,
+        Some(&"rect") => nums.len() >= 5,
+        Some(&"fill") => nums.len() >= 3,
+        Some(&"pixel") => nums.len() >= 3,
+        Some(&"text") => {
+            // text x y "msg" color
+            if let Some(q1) = rest.find('"') {
+                if let Some(q2) = rest[q1+1..].find('"') {
+                    let x_str = rest[..q1].trim();
+                    let x_parts: Vec<&str> = x_str.split_whitespace().collect();
+                    let color_str = rest[q1+1+q2+1..].trim();
+                    x_parts.len() >= 2 && color_str.parse::<u8>().is_ok()
+                } else { false }
+            } else { false }
+        }
+        _ => false,
+    }
+}
+
+fn validate_fly(line: &str) -> bool {
+    let line = line.trim();
+    let parts: Vec<&str> = line.split_whitespace().collect();
+    match parts.as_slice() {
+        ["fly", "on"] | ["fly", "off"] | ["fly", "status"] => true,
+        ["fly", "mood", m] => matches!(*m, "calm" | "curious" | "alert" | "drowsy"),
+        ["fly", "target", x, y] => x.parse::<i32>().is_ok() && y.parse::<i32>().is_ok(),
+        _ => false,
+    }
+}
+
+/// Parse Bonsai director response into (thought, draws, voice, fly cmds).
+fn parse_director(resp: &str) -> (String, Vec<String>, String, Vec<String>) {
+    let mut thought = String::new();
+    let mut draws = Vec::new();
+    let mut voice = String::new();
+    let mut flys = Vec::new();
+    for line in resp.lines() {
+        let line = line.trim().trim_matches('`').trim();
+        if line.starts_with("THOUGHT:") {
+            thought = line[8..].trim().to_string();
+        } else if line.starts_with("DRAW:") {
+            let cmd = line[5..].trim().to_string();
+            if validate_draw(&cmd) {
+                draws.push(cmd);
+            } else {
+                eprintln!("[BONSAI] rejected draw: {}", cmd);
+            }
+        } else if line.starts_with("FLY:") {
+            let cmd = line[4..].trim().to_string();
+            if validate_fly(&cmd) {
+                flys.push(cmd);
+            } else {
+                eprintln!("[BONSAI] rejected fly: {}", cmd);
+            }
+        } else if line.starts_with("VOICE:") {
+            voice = line[6..].trim().to_string();
+        }
+    }
+    (thought, draws, voice, flys)
+}
+
+/// Bonsai director: generate draw commands + narration for one frame.
+fn bonsai_direct(subject: &str, k: usize, n: usize, grid: &str, prev_ops: &str, prev_thought: &str) -> String {
+    let hints = match subject.to_lowercase().as_str() {
+        "elephant" => "Body: big oval (circle ~120r). Head: smaller circle above-left. Trunk: 2-3 circles curving down-right. Legs: 4 rects. Ears: 2 circles. Tail: line. Eye: small circle.",
+        "house" => "Walls: rect. Roof: triangle (3 lines). Door: rect. Windows: 2 rects. Chimney: rect.",
+        "face" => "Head: big circle. Eyes: 2 circles. Nose: small circle. Mouth: line or arc. Ears: 2 circles.",
+        "rocket" => "Body: tall rect. Nose: triangle (3 lines). Fins: 2 triangles. Flame: triangle at bottom. Window: circle.",
+        _ => "Use 3-6 primitives (circle, rect, line, fill, text) to build the subject silhouette.",
+    };
+    let body = fly_body_line();
+    let sense = LAST_SENSE.lock().ok().map(|v| v.clone()).unwrap_or_default();
+    let prompt = format!(
+        "You are directing a drawing robot and its small fly creature on an 816x696 screen (x 8..824, y 8..704, colors 0-15).\n\
+         Goal: draw a recognizable {}.\n\
+         Step {}/{}. Fly/body state: {}\n\
+         Hardware sense: {}\n\
+         Canvas grid (hex rows): {}\n\
+         Previous draws: {}\n\
+         Last critique: {}\n\
+         Hints: {}\n\n\
+         OUTPUT FORMAT (exactly):\n\
+         THOUGHT: one short critique\n\
+         DRAW: draw clear\n\
+         DRAW: draw circle 420 380 110 7\n\
+         FLY: fly target 420 380\n\
+         VOICE: one short narration line\n\n\
+         RULES:\n\
+         - ONLY lines starting with THOUGHT: DRAW: FLY: VOICE:\n\
+         - DRAW lines must be: draw clear | draw line x1 y1 x2 y2 c | draw circle cx cy r c | draw rect x y w h c | draw fill x y c | draw pixel x y c | draw text x y \"msg\" c\n\
+         - FLY lines may be: fly target x y | fly mood calm|curious|alert|drowsy | fly on | fly off\n\
+         - NEVER output: save, jit, frame, 0x, var, function, while, host(, markdown, backticks.\n\
+         - Step 1 must include: DRAW: draw clear\n\
+         - 2-5 DRAW lines per step. Additive after step 1 (do not clear unless starting over).\n\
+         - Make it look like a {}.",
+        subject, k, n, body, if sense.is_empty() { "none" } else { &sense },
+        if grid.is_empty() { "(empty)" } else { &grid },
+        if prev_ops.is_empty() { "(none)" } else { prev_ops },
+        if prev_thought.is_empty() { "(none)" } else { prev_thought },
+        hints, subject
+    );
+    let payload = format!(r#"{{"model":"eriktonon/bonsai-2-uncensored:9b","prompt":{},"stream":false,"options":{{"temperature":0.4,"num_predict":300}}}}"#, json_quote(&prompt));
+    match http_post_json("/api/generate", &payload, 15) {
+        Some(resp) => {
+            if let Some(pos) = resp.find("\"response\":") {
+                if let Some(ans) = extract_json_string(&resp[pos + 11..]) {
+                    return ans;
+                }
+            }
+            String::new()
+        }
+        None => String::new(),
+    }
+}
+
+/// Hardcoded fallback step for when Bonsai is unavailable.
+fn fallback_step(subject: &str, k: usize) -> Vec<String> {
+    match subject.to_lowercase().as_str() {
+        "elephant" => match k {
+            1 => vec!["draw clear".into(), "draw circle 420 380 110 7".into()],
+            2 => vec!["draw circle 300 300 55 7".into()], // head
+            3 => vec!["draw circle 255 315 18 7".into(), "draw circle 245 340 16 7".into(), "draw circle 240 365 14 7".into()], // trunk
+            4 => vec!["draw line 360 470 350 560 7".into(), "draw line 380 470 370 560 7".into(), "draw line 470 470 470 560 7".into(), "draw line 490 470 490 560 7".into()], // legs
+            5 => vec!["draw circle 320 260 28 7".into(), "draw circle 330 255 18 0".into()], // ear
+            6 => vec!["draw line 530 390 580 370 7".into(), "draw line 580 370 575 390 7".into()], // tail
+            7 => vec!["draw circle 285 290 6 15".into()], // eye
+            8 => vec!["draw line 255 365 255 390 7".into()], // tusk hint
+            9 => vec!["draw fill 420 380 6".into()], // shade body
+            _ => vec!["draw text 20 20 \"elephant\" 15".into()],
+        },
+        "house" => match k {
+            1 => vec!["draw clear".into(), "draw rect 280 320 260 200 6".into()],
+            2 => vec!["draw line 260 320 410 200 4".into(), "draw line 410 200 560 320 4".into()],
+            3 => vec!["draw rect 390 420 60 100 6".into()],
+            4 => vec!["draw rect 310 360 50 50 14".into(), "draw rect 460 360 50 50 14".into()],
+            _ => vec!["draw pixel 410 260 14".into()],
+        },
+        _ => {
+            if k == 1 { vec!["draw clear".into(), "draw circle 408 348 80 10".into()] }
+            else { vec![format!("draw circle {} {} {} 10", 200 + (k as i32 * 20), 300, 30 + (k as i32 * 5))] }
+        }
+    }
+}
+
+fn draw_loop(stream_lock: Arc<Mutex<UnixStream>>, n: usize, subject: String, speak_enabled: bool, voice: String, fast: bool) {
+    let mut prev_ops = String::new();
+    let mut prev_thought = String::new();
+    let mut best_step = 1usize;
+    let mut best_draw_count = 0usize;
+    let mut log_lines: Vec<String> = Vec::new();
+
+    for k in 1..=n {
+        if LOOP_ABORT.load(Ordering::Relaxed) {
+            println!("[LOOP] aborted at step {}", k);
+            break;
+        }
+
+        // Read canvas grid
+        let grid = read_canvas_grid(&stream_lock);
+
+        // Bonsai director
+        let resp = bonsai_direct(&subject, k, n, &grid, &prev_ops, &prev_thought);
+        let (thought, draws, voice_cue, fly_cmds) = parse_director(&resp);
+
+        // Fallback if no draws
+        let draws = if draws.is_empty() { fallback_step(&subject, k) } else { draws };
+
+        // Send draws to Ring-0
+        for d in &draws {
+            if let Ok(mut s) = stream_lock.lock() {
+                let _ = writeln!(s, "{}", d);
+                let _ = s.flush();
+            }
+            println!("[LOOP] step {}/{}: {}", k, n, d);
+            daemon_log(&format!("[LOOP] step {}/{}: {}", k, n, d));
+        }
+        // Send fly commands to Ring-0 (optional body choreography)
+        for f in &fly_cmds {
+            if let Ok(mut s) = stream_lock.lock() {
+                let _ = writeln!(s, "{}", f);
+                let _ = s.flush();
+            }
+            println!("[LOOP] fly: {}", f);
+            daemon_log(&format!("[LOOP] fly: {}", f));
+        }
+
+        // Narrate
+        let cue = if voice_cue.is_empty() {
+            format!("step {} of {}", k, n)
+        } else {
+            voice_cue.clone()
+        };
+        if !fast && speak_enabled {
+            speak(&cue, &voice);
+        }
+
+        // Track best
+        if draws.len() > best_draw_count {
+            best_draw_count = draws.len();
+            best_step = k;
+        }
+
+        // Log
+        let log_entry = format!(
+            "{{\"k\":{},\"thought\":\"{}\",\"draws\":{:?},\"voice\":\"{}\"}}",
+            k, thought.replace('"', "'"), draws, cue.replace('"', "'")
+        );
+        log_lines.push(log_entry);
+
+        prev_ops = draws.join("; ");
+        prev_thought = thought.clone();
+
+        // Sleep between frames
+        if k < n {
+            thread::sleep(Duration::from_millis(1200));
+        }
+    }
+
+    // Record composite shape for SceneMap so "fly to the elephant" resolves
+    if let Ok(m) = SCENE_MAP.lock() {
+        if !m.is_empty() {
+            let mut min_x = i32::MAX; let mut min_y = i32::MAX;
+            let mut max_x = i32::MIN; let mut max_y = i32::MIN;
+            for sh in m.iter() {
+                min_x = min_x.min(sh.bbox.0); min_y = min_y.min(sh.bbox.1);
+                max_x = max_x.max(sh.bbox.2); max_y = max_y.max(sh.bbox.3);
+            }
+            let cx = (min_x + max_x) / 2;
+            let cy = (min_y + max_y) / 2;
+            drop(m);
+            record_shape(SceneShape { kind: "composite".into(), cx, cy, bbox: (min_x, min_y, max_x, max_y), text: subject.clone(), timestamp: now_ms() });
+        }
+    }
+
+    // Save best
+    let ts = now_millis();
+    let path = format!("/tmp/temple-loop-{}-{}.jsonl", subject.replace(' ', "_"), ts);
+    let _ = std::fs::write(&path, log_lines.join("\n") + "\n");
+    println!("[LOOP] done. Best step: {}. Log: {}", best_step, path);
+    daemon_log(&format!("[LOOP] done best={} log={}", best_step, path));
+
+    LOOP_ACTIVE.store(false, Ordering::Relaxed);
+}
+
 fn stigmergy_daemon(stream_lock: Arc<Mutex<UnixStream>>) {
     loop {
         thread::sleep(Duration::from_millis(3000));
@@ -1864,24 +3173,10 @@ fn stigmergy_daemon(stream_lock: Arc<Mutex<UnixStream>>) {
 }
 
 fn http_post_json(path: &str, payload: &str, timeout_secs: u64) -> Option<String> {
-    let mut stream = TcpStream::connect("127.0.0.1:11434").ok()?;
-    stream.set_read_timeout(Some(Duration::from_secs(timeout_secs))).ok();
-    stream.set_write_timeout(Some(Duration::from_secs(10))).ok();
-    let req = format!(
-        "POST {} HTTP/1.1\r\nHost: localhost:11434\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-        path, payload.len(), payload
-    );
-    stream.write_all(req.as_bytes()).ok()?;
-    let mut resp = String::new();
-    let mut buf = [0u8; 4096];
-    loop {
-        match stream.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => resp.push_str(&String::from_utf8_lossy(&buf[..n])),
-            Err(_) => break,
-        }
-    }
-    Some(resp)
+    // Reuse http_post_bytes (which handles chunked transfer encoding) and
+    // convert the body to a string.
+    let body = http_post_bytes(path, payload, timeout_secs)?;
+    Some(String::from_utf8_lossy(&body).to_string())
 }
 
 fn ask_ollama_vision(model: &str, prompt: &str, image_b64: &str) -> Option<String> {
@@ -2161,14 +3456,9 @@ fn novelty_cortex_wakeup(
     // ring-0 biometric label says nobody is in frame.
     if STIG_LABEL.load(Ordering::Relaxed) == 0
         && (reason.starts_with("SEE_CHANGE") || reason.contains("WAVE")) { return; }
-    // Tier 1 direct audio reflex (LFM3-Omni) — one voice, no Whisper/TTS chain.
-    if (reason.starts_with("HEAR_SPIKE") || reason.starts_with("SEE_CHANGE"))
-        && env::var("TEMPLE_OMNI_REFLEX").map(|v| v != "0").unwrap_or(true)
-        && !voice_stub()
-        && env::var("TEMPLE_TEST_MODE").map(|v| v != "1").unwrap_or(true)
-    {
-        if omni_reflex_turn(stream_lock, reason, scratch, speak_enabled, voice) { return; }
-    }
+    // Ear gate FIRST for HEAR_SPIKE: verify speaker=OWNER and wake word before
+    // any LFM3-Omni audio reflex. This prevents other voices/TV from triggering
+    // a response. SEE_CHANGE is visual and does not need the audio gate.
     if reason.starts_with("HEAR_SPIKE") && EAR_GATE_ENABLED.load(Ordering::Relaxed) {
         let stub = env::var("TEMPLE_EAR_GATE_STUB").map(|v| v == "1").unwrap_or(false) || voice_stub();
         let (transcript, wav) = if stub {
@@ -2197,14 +3487,45 @@ fn novelty_cortex_wakeup(
         }
         eprintln!("[EAR] gate pass wake={:?} speaker={} distance={:.3} threshold={:.3} ptt={}", wake, speaker, dist, thr, ptt);
     }
+    // Tier 1 direct audio reflex (LFM3-Omni) — one voice, no Whisper/TTS chain.
+    // Only runs after the ear gate passes (for HEAR_SPIKE) or for SEE_CHANGE.
+    if (reason.starts_with("HEAR_SPIKE") || reason.starts_with("SEE_CHANGE"))
+        && env::var("TEMPLE_OMNI_REFLEX").map(|v| v != "0").unwrap_or(true)
+        && !voice_stub()
+        && env::var("TEMPLE_TEST_MODE").map(|v| v != "1").unwrap_or(true)
+    {
+        if omni_reflex_turn(stream_lock, reason, scratch, speak_enabled, voice) { return; }
+    }
     if CORTEX_BUSY.swap(true, Ordering::Relaxed) { return; }
+    if LOOP_ACTIVE.load(Ordering::Relaxed) { CORTEX_BUSY.store(false, Ordering::Relaxed); return; }
     LAST_CORTEX_WAKEUP_MS.store(now, Ordering::Relaxed);
+
+    // NO_FACE_OWNER_LEFT is deterministic — don't waste an LLM call.
+    if reason == "NO_FACE_OWNER_LEFT" {
+        let cmd = "say I DON'T SEE YOU GEORGE".to_string();
+        if let Ok(mut s) = stream_lock.lock() {
+            let _ = writeln!(s, "{}", cmd);
+        }
+        if speak_enabled { speak("I DON'T SEE YOU GEORGE", voice); }
+        push_creature_frame(stream_lock, CREATURE_FRAME);
+        eprintln!("[NOVELTY] {} -> {}", reason, cmd);
+        daemon_log(&format!("[NOVELTY] {} -> {}", reason, cmd));
+        CORTEX_BUSY.store(false, Ordering::Relaxed);
+        return;
+    }
+    // SEE_CHANGE: log but don't speak generic "I NOTICE SOMETHING" — the
+    // presence system handles welcome-back speech separately.
+    if reason.starts_with("SEE_CHANGE") {
+        eprintln!("[NOVELTY] {} (visual only, no speech)", reason);
+        daemon_log(&format!("[NOVELTY] {} (visual only)", reason));
+        CORTEX_BUSY.store(false, Ordering::Relaxed);
+        return;
+    }
 
     let model = CURRENT_CORTEX.lock().unwrap().clone();
     let prompt = format!(
         "Autonomous novelty event: {}. Senses SEE={} MOTION={} LIGHT={} HUE={} HEAR={} ENERGY={} HEALTH={}. \
          React with ONE short first-person Ring-0 command. Prefer: say <UPPERCASE SHORT REACTION>. \
-         If the event is NO_FACE_OWNER_LEFT, reply EXACTLY: say I DON'T SEE YOU GEORGE \
          If a visual/hud change helps, you may use patch frame ...;0. No markdown.",
         reason, scratch[1], scratch[2], scratch[3], scratch[4], scratch[5], scratch[6], scratch[7]
     );
@@ -2324,7 +3645,7 @@ fn wait_for_prompt(stream: &mut UnixStream, timeout: Duration) -> bool {
 /// Re-install the living creature frame after a `say` cleared the frame hook.
 fn push_creature_frame(lock: &Arc<Mutex<UnixStream>>, frame: &str) -> bool {
     let mut guard = lock.lock().unwrap();
-    let mut stream = &mut *guard;
+    let stream = &mut *guard;
     // reset speech state to rest (scratch[7]=1) before re-installing the creature frame
     let _ = writeln!(stream, "jit host(9,7,1,0);0");
     let ok = writeln!(stream, "{}", frame).is_ok();
@@ -2552,7 +3873,7 @@ fn is_pure_kernel_passthrough(cmd: &str) -> bool {
     const PREFIXES: &[&str] = &[
         "dir ", "type ", "tree ", "doc ", "doldoc ", "atapeek ", "sprite ",
         "oracle ", "evolve ", "presets ", "scrolltest ", "scroll ",
-        "dmn ", "heatmap ", "face ",
+        "dmn ", "heatmap ", "face ", "pong ",
     ];
     for p in PREFIXES {
         if lower.starts_with(p) {
@@ -2644,7 +3965,6 @@ fn load_persistence() {
 }
 
 fn save_persistence() {
-    use std::io::Write;
     let mut out = String::new();
     out.push_str(&format!("MASK {}\n", STAT_MASK.load(Ordering::Relaxed)));
     {
@@ -2661,6 +3981,478 @@ fn save_persistence() {
 fn persist_path() -> std::path::PathBuf {
     std::path::PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into()))
         .join(".temple_rust_reflex.tab")
+}
+
+fn connectome_loop(stream_lock: Arc<Mutex<UnixStream>>) {
+    eprintln!("[CONNECTOME] loading whole-fly connectome ({} neurons)...", fly_connectome::WHOLE_FLY_NEURONS);
+    let c = fly_connectome::Connectome::generate_whole_fly(0xF1A7_0001);
+    let mut brain = fly_connectome::FlyBrain::new(c, 0x1234);
+    if let Ok(mut s) = CONNECTOME_STATUS.lock() { *s = format!("on neurons={} edges={}", brain.c.n, brain.c.edge_count()); }
+    let mut last = (416i32, 356i32, -1i32);
+    let mut last_cmd_ms = 0u64;
+    let mut tick: u64 = 0;
+    while CONNECTOME_ON.load(Ordering::Relaxed) {
+        // sensory drive so the network is alive
+        if tick % 5 == 0 {
+            brain.inject_region(0, 700, 256); // sensory pulse
+        }
+        if tick % 20 == 0 {
+            brain.inject_region(1, 600, 384); // optic pulse
+        }
+        // occasional "looming" burst to bias motion
+        if tick % 200 == 0 {
+            let side = if (tick / 200) % 2 == 0 { 0 } else { 1 };
+            // bias left/right descending by injecting sensory unevenly
+            brain.inject_region(side, 1200, 512);
+        }
+        let out = brain.step();
+        if tick % 20 == 0 {
+            let now = now_ms();
+            if now.saturating_sub(last_cmd_ms) >= 300 {
+                let cmds = fly_connectome::demo_motor_to_fly_cmd(&out, &mut last);
+                if let Ok(mut s) = stream_lock.lock() {
+                    for cmd in &cmds {
+                        let _ = writeln!(s, "{}", cmd);
+                    }
+                    let _ = s.flush();
+                }
+                last_cmd_ms = now;
+            }
+            if let Ok(mut st) = CONNECTOME_STATUS.lock() {
+                *st = format!("on neurons={} edges={} tick={} spikes={} turn={} thrust={} alert={}",
+                    brain.c.n, brain.c.edge_count(), tick, out.spikes, out.turn, out.thrust, out.mood_alert);
+            }
+        }
+        tick += 1;
+        // ~200 ticks/sec max; keeps host responsive
+        if tick % 5 == 0 { thread::sleep(Duration::from_millis(5)); }
+    }
+    if let Ok(mut s) = CONNECTOME_STATUS.lock() { *s = "off".to_string(); }
+    eprintln!("[CONNECTOME] stopped");
+}
+
+fn run_competition(stream_lock: Arc<Mutex<UnixStream>>, theme: String, models: Vec<String>, steps: usize, mode: String, speak_enabled: bool, voice: String) {
+    let ts = now_ms();
+    let out_dir = format!("/tmp/temple-compete-{}", ts);
+    let _ = std::fs::create_dir_all(&out_dir);
+    let mut leaderboard: Vec<String> = Vec::new();
+    let mut lb_models: Vec<String> = Vec::new();
+    let mut lb_images: Vec<String> = Vec::new();
+    let mut lb_coverage: Vec<f64> = Vec::new();
+    let mut lb_colors: Vec<usize> = Vec::new();
+    let mut lb_edges: Vec<f64> = Vec::new();
+    let mut lb_sym: Vec<f64> = Vec::new();
+    let mut lb_bw: Vec<i32> = Vec::new();
+    let mut lb_bh: Vec<i32> = Vec::new();
+
+    for model in &models {
+        println!("[COMPETE] === {} | theme='{}' ===", model, theme);
+        daemon_log(&format!("[COMPETE] === {} | theme='{}' ===", model, theme));
+
+        // Clear canvas
+        if let Ok(mut s) = stream_lock.lock() {
+            let _ = writeln!(s, "draw clear");
+            let _ = s.flush();
+        }
+        thread::sleep(Duration::from_millis(200));
+
+        // Fly brush setup
+        if mode == "fly" {
+            for cmd in &["fly on", "fly seek on", "fly ink on", "fly ink color 10", "fly ink brush 2"] {
+                if let Ok(mut s) = stream_lock.lock() {
+                    let _ = writeln!(s, "{}", cmd);
+                    let _ = s.flush();
+                }
+            }
+            thread::sleep(Duration::from_millis(200));
+        }
+
+        let mut prev_ops: Vec<String> = Vec::new();
+        let mut prev_thought = String::new();
+        let mut all_cmds: Vec<String> = Vec::new();
+        let model_start = now_ms();
+
+        for k in 1..=steps {
+            if LOOP_ABORT.load(Ordering::Relaxed) { break; }
+
+            let grid = read_canvas_grid(&stream_lock);
+            let prev_ops_str = if prev_ops.is_empty() { "(none)".to_string() } else { prev_ops.join(", ") };
+
+            // Ask the model
+            let prompt = if mode == "fly" {
+                format!(
+                    "You are in a drawing competition. Theme: {}. Canvas 816x696. Step {}/{}.\n\
+                     You control a fly with a paintbrush. Emit FLY: fly target x y waypoints to trace the subject.\n\
+                     The fly moves continuously and leaves ink. Plan a path. You may also DRAW: for text/labels.\n\
+                     Canvas grid (hex): {}\nPrevious: {}\nCritique: {}\n\n\
+                     OUTPUT: THOUGHT: <critique>\nFLY: fly target x y\n...\nVOICE: <narration>\n\n\
+                     RULES: ONLY THOUGHT:/DRAW:/FLY:/VOICE: lines. FLY lines: fly target x y. DRAW lines: draw primitives. NEVER save/jit/frame/0x.",
+                    theme, k, steps,
+                    if grid.is_empty() { "(empty)" } else { &grid },
+                    if prev_ops.is_empty() { "(none)" } else { &prev_ops_str },
+                    if prev_thought.is_empty() { "(none)" } else { &prev_thought }
+                )
+            } else {
+                format!(
+                    "You are in a drawing competition. Theme: {}. Canvas 816x696. Step {}/{}.\n\
+                     Draw a recognizable {}. Use 2-5 primitives per step.\n\
+                     Canvas grid (hex): {}\nPrevious: {}\nCritique: {}\n\n\
+                     OUTPUT: THOUGHT: <critique>\nDRAW: draw clear (step 1 only)\nDRAW: draw circle x y r c\n...\nFLY: fly target x y (optional)\nVOICE: <narration>\n\n\
+                     RULES: ONLY THOUGHT:/DRAW:/FLY:/VOICE: lines. NEVER save/jit/frame/0x/markdown.",
+                    theme, k, steps, theme,
+                    if grid.is_empty() { "(empty)" } else { &grid },
+                    if prev_ops.is_empty() { "(none)" } else { &prev_ops_str },
+                    if prev_thought.is_empty() { "(none)" } else { &prev_thought }
+                )
+            };
+
+            let resp = ask_ollama(model, &prompt, "You are a drawing director. Output only control lines.").unwrap_or_default();
+            if resp.is_empty() {
+                println!("[COMPETE] {} step {}/{}: no response", model, k, steps);
+                continue;
+            }
+
+            let (thought, draws, voice_cue, fly_cmds) = parse_director(&resp);
+            let draws = if draws.is_empty() && mode != "fly" { fallback_step(&theme, k) } else { draws };
+
+            // Execute draws
+            for d in &draws {
+                if let Ok(mut s) = stream_lock.lock() {
+                    let _ = writeln!(s, "{}", d);
+                    let _ = s.flush();
+                }
+                all_cmds.push(d.clone());
+                println!("[COMPETE] {} step {}/{}: {}", model, k, steps, d);
+            }
+            // Execute fly commands
+            for f in &fly_cmds {
+                if let Ok(mut s) = stream_lock.lock() {
+                    let _ = writeln!(s, "{}", f);
+                    let _ = s.flush();
+                }
+                all_cmds.push(f.clone());
+            }
+            // Fly waypoint executor for fly mode: wait between waypoints
+            if mode == "fly" {
+                for f in &fly_cmds {
+                    if f.starts_with("fly target") {
+                        thread::sleep(Duration::from_millis(200));
+                    }
+                }
+            }
+
+            if !voice_cue.is_empty() && speak_enabled {
+                speak(&voice_cue, &voice);
+            }
+            prev_ops = draws.clone();
+            prev_thought = thought.clone();
+            prev_ops.extend(fly_cmds.clone());
+
+            thread::sleep(Duration::from_millis(300));
+        }
+
+        let model_elapsed = now_ms() - model_start;
+
+        // Fly ink off
+        if mode == "fly" {
+            if let Ok(mut s) = stream_lock.lock() {
+                let _ = writeln!(s, "fly ink off");
+                let _ = s.flush();
+            }
+        }
+
+        // Screenshot
+        let img_path = format!("{}/{}.png", out_dir, model.replace('/', "_").replace(':', "_"));
+        let ppm_path = format!("{}/{}.ppm", out_dir, model.replace('/', "_").replace(':', "_"));
+        let shot_ok = qmp_screendump(&ppm_path);
+        if shot_ok {
+            // Convert PPM to PNG using sips (macOS)
+            let status = std::process::Command::new("sips")
+                .args(["-s", "format", "png", &ppm_path, "--out", &img_path])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+            if status.map(|s| s.success()).unwrap_or(false) {
+                println!("[COMPETE] screenshot saved: {}", img_path);
+            } else {
+                // Try ffmpeg
+                let _ = std::process::Command::new("ffmpeg")
+                    .args(["-y", "-i", &ppm_path, &img_path])
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
+                if std::path::Path::new(&img_path).exists() {
+                    println!("[COMPETE] screenshot saved (ffmpeg): {}", img_path);
+                } else {
+                    println!("[COMPETE] screenshot failed for {}", model);
+                }
+            }
+        } else {
+            println!("[COMPETE] QMP screendump failed for {}", model);
+        }
+
+        // Compute metrics from PPM
+        let metrics = compute_metrics(&ppm_path);
+        println!("[COMPETE] {} metrics: coverage={:.1}% bbox=({},{}-{}, {}) colors={} edges={:.3} symmetry={:.2}",
+            model, metrics.coverage * 100.0, metrics.min_x, metrics.min_y, metrics.max_x, metrics.max_y,
+            metrics.color_count, metrics.edge_density, metrics.symmetry);
+
+        let cmds_json: Vec<String> = all_cmds.iter().map(|c| serde_json_string(c)).collect();
+        let cmds_str = format!("[{}]", cmds_json.join(","));
+        let entry = format!(
+            r#"{{"model":{},"theme":{},"steps":{},"mode":{},"elapsed_ms":{},"commands":{},"image":{},"metrics":{{"coverage":{},"color_count":{},"edge_density":{},"symmetry":{},"bbox_w":{},"bbox_h":{}}}}}"#,
+            serde_json_string(model), serde_json_string(&theme), steps, serde_json_string(&mode), model_elapsed,
+            cmds_str, serde_json_string(&img_path),
+            metrics.coverage, metrics.color_count, metrics.edge_density, metrics.symmetry,
+            metrics.max_x - metrics.min_x, metrics.max_y - metrics.min_y);
+        leaderboard.push(entry);
+        lb_models.push(model.clone());
+        lb_images.push(img_path.clone());
+        lb_coverage.push(metrics.coverage);
+        lb_colors.push(metrics.color_count);
+        lb_edges.push(metrics.edge_density);
+        lb_sym.push(metrics.symmetry);
+        lb_bw.push(metrics.max_x - metrics.min_x);
+        lb_bh.push(metrics.max_y - metrics.min_y);
+
+        daemon_log(&format!("[COMPETE] {} done elapsed={}ms coverage={:.1}%", model, model_elapsed, metrics.coverage * 100.0));
+    }
+
+    // Save leaderboard
+    let lb_path = format!("{}/leaderboard.json", out_dir);
+    let lb_json = format!("[{}]", leaderboard.join(","));
+    let _ = std::fs::write(&lb_path, lb_json);
+    println!("[COMPETE] leaderboard saved: {}", lb_path);
+
+    // Generate HTML gallery
+    let mut html = String::from("<html><head><title>TempleRust Drawing Competition</title><style>body{background:#111;color:#eee;font-family:sans-serif;padding:20px;} .card{display:inline-block;margin:10px;padding:10px;border:1px solid #444;border-radius:8px;} img{max-width:400px;border:1px solid #333;} .metrics{font-size:12px;color:#aaa;margin-top:8px;}</style></head><body><h1>Drawing Competition: ");
+    html.push_str(&theme);
+    html.push_str("</h1>");
+    for i in 0..lb_models.len() {
+        html.push_str(&format!("<div class='card'><h3>{}</h3><img src='{}'><div class='metrics'>coverage: {:.1}% | colors: {} | edges: {:.3} | symmetry: {:.2} | bbox: {}x{}</div></div>",
+            lb_models[i], lb_images[i],
+            lb_coverage[i] * 100.0,
+            lb_colors[i],
+            lb_edges[i],
+            lb_sym[i],
+            lb_bw[i],
+            lb_bh[i]));
+    }
+    html.push_str("</body></html>");
+    let gallery_path = format!("{}/gallery.html", out_dir);
+    let _ = std::fs::write(&gallery_path, &html);
+    println!("[COMPETE] gallery: {}", gallery_path);
+
+    // Open gallery in browser
+    let _ = std::process::Command::new("open").arg(&gallery_path).spawn();
+
+    daemon_log(&format!("[COMPETE] done. gallery={}", gallery_path));
+    println!("[COMPETE] === ALL DONE ===");
+}
+
+#[derive(Debug, Default)]
+struct CanvasMetrics {
+    coverage: f64,
+    min_x: i32, min_y: i32, max_x: i32, max_y: i32,
+    color_count: usize,
+    edge_density: f64,
+    symmetry: f64,
+}
+
+fn compute_metrics(ppm_path: &str) -> CanvasMetrics {
+    let mut m = CanvasMetrics { min_x: i32::MAX, min_y: i32::MAX, max_x: 0, max_y: 0, ..Default::default() };
+    let data = match std::fs::read(ppm_path) { Ok(d) => d, Err(_) => return m };
+    // Parse PPM header
+    let mut idx = 0;
+    // Skip "P6\n"
+    while idx < data.len() && data[idx] != b'\n' { idx += 1; }
+    idx += 1;
+    // Skip comments
+    while idx < data.len() && data[idx] == b'#' {
+        while idx < data.len() && data[idx] != b'\n' { idx += 1; }
+        idx += 1;
+    }
+    // Read width height
+    let mut w_str = String::new();
+    while idx < data.len() && data[idx] != b' ' && data[idx] != b'\n' { w_str.push(data[idx] as char); idx += 1; }
+    idx += 1;
+    let mut h_str = String::new();
+    while idx < data.len() && data[idx] != b' ' && data[idx] != b'\n' { h_str.push(data[idx] as char); idx += 1; }
+    idx += 1;
+    // Skip maxval
+    while idx < data.len() && data[idx] != b'\n' { idx += 1; }
+    let w: usize = w_str.parse().unwrap_or(0);
+    let h: usize = h_str.parse().unwrap_or(0);
+    if w == 0 || h == 0 { return m; }
+
+    // Left canvas region: x in [8, 632), y in [8, 712)
+    let rx0 = 8usize; let rx1 = 632usize.min(w);
+    let ry0 = 8usize; let ry1 = 712usize.min(h);
+
+    let mut total_px = 0usize;
+    let mut ink_px = 0usize;
+    let mut color_hist = [0u32; 16];
+    let mut edge_count = 0usize;
+
+    // For symmetry: compare left/right halves of the canvas region
+    let _mid_x = (rx0 + rx1) / 2;
+    let mut sym_diff = 0usize;
+    let mut sym_total = 0usize;
+
+    for y in ry0..ry1 {
+        for x in rx0..rx1 {
+            let off = (y * w + x) * 3;
+            if off + 2 >= data.len() { continue; }
+            let r = data[off]; let g = data[off+1]; let b = data[off+2];
+            // Convert to palette index (approximate)
+            let lum = (r as u32 + g as u32 + b as u32) / 3;
+            let is_ink = lum > 20;
+            total_px += 1;
+            if is_ink {
+                ink_px += 1;
+                if x < m.min_x as usize { m.min_x = x as i32; }
+                if y < m.min_y as usize { m.min_y = y as i32; }
+                if x > m.max_x as usize { m.max_x = x as i32; }
+                if y > m.max_y as usize { m.max_y = y as i32; }
+            }
+            // Color histogram (quantize to 4-bit)
+            let ci = ((r >> 4) as usize * 16 + (g >> 4) as usize).min(15);
+            color_hist[ci] += 1;
+            // Edge detection
+            if x > rx0 && y > ry0 {
+                let off2 = ((y-1) * w + (x-1)) * 3;
+                if off2 + 2 < data.len() {
+                    let lum2 = (data[off2] as u32 + data[off2+1] as u32 + data[off2+2] as u32) / 3;
+                    if (lum as i32 - lum2 as i32).abs() > 30 { edge_count += 1; }
+                }
+            }
+            // Symmetry
+            let mx = rx0 + rx1 - 1 - x;
+            if mx >= rx0 && mx < rx1 {
+                let off_m = (y * w + mx) * 3;
+                if off_m + 2 < data.len() {
+                    let lum_m = (data[off_m] as u32 + data[off_m+1] as u32 + data[off_m+2] as u32) / 3;
+                    sym_total += 1;
+                    if (lum > 20) != (lum_m > 20) { sym_diff += 1; }
+                }
+            }
+        }
+    }
+
+    m.coverage = if total_px > 0 { ink_px as f64 / total_px as f64 } else { 0.0 };
+    m.color_count = color_hist.iter().filter(|&&c| c > 0).count();
+    m.edge_density = if total_px > 0 { edge_count as f64 / total_px as f64 } else { 0.0 };
+    m.symmetry = if sym_total > 0 { 1.0 - (sym_diff as f64 / sym_total as f64) } else { 0.0 };
+    if m.min_x == i32::MAX { m.min_x = 0; m.min_y = 0; m.max_x = 0; m.max_y = 0; }
+    m
+}
+
+fn run_overnight(stream_lock: Arc<Mutex<UnixStream>>, hours: f64, interval_secs: u64) {
+    let ts = now_ms();
+    let csv_path = format!("/tmp/fly-overnight-{}.csv", ts);
+    let mut file = match std::fs::File::create(&csv_path) {
+        Ok(f) => f,
+        Err(e) => { eprintln!("[OVERNIGHT] cannot create file: {}", e); return; }
+    };
+    use std::io::Write;
+    let _ = writeln!(file, "timestamp_ms,tick,x,y,tx,ty,mood,energy,tsc_delta,luma,motion,serial,crc,spikes");
+    println!("[OVERNIGHT] logging to {} for {:.1} hours (interval {}s)", csv_path, hours, interval_secs);
+    daemon_log(&format!("[OVERNIGHT] logging to {} for {:.1} hours", csv_path, hours));
+
+    let end_ms = now_ms() + (hours * 3600000.0) as u64;
+    let mut samples = 0u64;
+    let mut prev_crc: u64 = 0;
+    let mut crc_changes = 0u64;
+
+    while now_ms() < end_ms {
+        // Poll fly status
+        let status_resp = if let Ok(mut s) = stream_lock.lock() {
+            let _ = writeln!(s, "fly status");
+            let _ = s.flush();
+            thread::sleep(Duration::from_millis(80));
+            drain_socket(&mut s)
+        } else { String::new() };
+
+        // Poll fly sense
+        let sense_resp = if let Ok(mut s) = stream_lock.lock() {
+            let _ = writeln!(s, "fly sense");
+            let _ = s.flush();
+            thread::sleep(Duration::from_millis(80));
+            drain_socket(&mut s)
+        } else { String::new() };
+
+        // Parse fly status
+        let mut tick: u64 = 0; let mut x: i32 = 0; let mut y: i32 = 0;
+        let mut tx: i32 = 0; let mut ty: i32 = 0; let mut mood: u8 = 0;
+        let mut energy: i16 = 0; let mut crc: u64 = 0;
+        for line in status_resp.lines() {
+            let l = line.trim();
+            if l.starts_with("[FLY] on=") {
+                for tok in l.split_whitespace() {
+                    if let Some(v) = tok.strip_prefix("x=0x") { x = i32::from_str_radix(v, 16).unwrap_or(0); }
+                    if let Some(v) = tok.strip_prefix("y=0x") { y = i32::from_str_radix(v, 16).unwrap_or(0); }
+                    if let Some(v) = tok.strip_prefix("tx=0x") { tx = i32::from_str_radix(v, 16).unwrap_or(0); }
+                    if let Some(v) = tok.strip_prefix("ty=0x") { ty = i32::from_str_radix(v, 16).unwrap_or(0); }
+                    if let Some(v) = tok.strip_prefix("mood=") { mood = match v { "calm" => 0, "alert" => 2, "drowsy" => 3, _ => 1 }; }
+                    if let Some(v) = tok.strip_prefix("energy=0x") { energy = i16::from_str_radix(v, 16).unwrap_or(0); }
+                    if let Some(v) = tok.strip_prefix("tick=0x") { tick = u64::from_str_radix(v, 16).unwrap_or(0); }
+                    if let Some(v) = tok.strip_prefix("crc=0x") { crc = u64::from_str_radix(v.trim_start_matches("0x"), 16).unwrap_or(0); }
+                }
+            }
+        }
+
+        // Parse sense
+        let mut tsc: u8 = 0; let mut luma: u8 = 0; let mut motion: u8 = 0; let mut serial: u8 = 0;
+        for line in sense_resp.lines() {
+            let l = line.trim();
+            if l.starts_with("[FLY] sense") {
+                for tok in l.split_whitespace() {
+                    if let Some(v) = tok.strip_prefix("tsc_delta=") { tsc = u8::from_str_radix(v.trim_start_matches("0x"), 16).unwrap_or(0); }
+                    if let Some(v) = tok.strip_prefix("luma=") { luma = u8::from_str_radix(v.trim_start_matches("0x"), 16).unwrap_or(0); }
+                    if let Some(v) = tok.strip_prefix("motion=") { motion = u8::from_str_radix(v.trim_start_matches("0x"), 16).unwrap_or(0); }
+                    if let Some(v) = tok.strip_prefix("serial=") { serial = u8::from_str_radix(v.trim_start_matches("0x"), 16).unwrap_or(0); }
+                }
+            }
+        }
+
+        // Check CRC stability
+        if prev_crc != 0 && crc != prev_crc {
+            crc_changes += 1;
+        }
+        prev_crc = crc;
+
+        // Write CSV row
+        let _ = writeln!(file, "{},{},{},{},{},{},{},{},{},{},{},{},{}",
+            now_ms(), tick, x, y, tx, ty, mood, energy, tsc, luma, motion, serial, crc);
+        let _ = file.flush();
+
+        samples += 1;
+        if samples % 6 == 0 { // every minute
+            let elapsed_h = (now_ms() - ts) as f64 / 3600000.0;
+            println!("[OVERNIGHT] {:.2}h | samples={} | pos=({}, {}) | mood={} | tsc={} | motion={} | crc_changes={}",
+                elapsed_h, samples, x, y, mood, tsc, motion, crc_changes);
+        }
+
+        thread::sleep(Duration::from_secs(interval_secs));
+    }
+
+    // Post-run summary
+    println!("[OVERNIGHT] === COMPLETE === samples={} crc_changes={}", samples, crc_changes);
+    println!("[OVERNIGHT] CSV: {}", csv_path);
+
+    // Generate analysis
+    let analysis_path = format!("/tmp/fly-overnight-analysis-{}.txt", ts);
+    let mut analysis = String::new();
+    analysis.push_str(&format!("Overnight Fly Trace Analysis\n"));
+    analysis.push_str(&format!("==========================\n"));
+    analysis.push_str(&format!("Duration: {:.1} hours\n", (now_ms() - ts) as f64 / 3600000.0));
+    analysis.push_str(&format!("Samples: {}\n", samples));
+    analysis.push_str(&format!("CRC changes: {} (non-determinism indicator)\n", crc_changes));
+    analysis.push_str(&format!("CSV: {}\n", csv_path));
+    analysis.push_str(&format!("\nTo analyze: cargo run --bin analyze_overnight -- {}\n", csv_path));
+    let _ = std::fs::write(&analysis_path, &analysis);
+    println!("[OVERNIGHT] Analysis: {}", analysis_path);
+    daemon_log(&format!("[OVERNIGHT] complete samples={} crc_changes={}", samples, crc_changes));
 }
 
 fn main() {
@@ -2713,7 +4505,7 @@ fn main() {
     println!("[BRIDGE] Connected to Ring-0 OS via COM1.");
     println!("[BRIDGE] Active Cortex: {}", current_model);
     if speak_enabled {
-        println!("[BRIDGE] Voice output ON (lfm3-omni 24kHz; say -v {} offline fallback)", voice);
+        println!("[BRIDGE] Voice output ON (lfm3-omni 24kHz; female (Samantha) offline fallback)");
     }
     println!("[BRIDGE] Controls: 'listen', 'sense', 'mirror', 'creature', 'wave', 'ear on', 'ear off', 'quit'");
 
@@ -2738,7 +4530,7 @@ fn main() {
     if !test_mode {
         // The visual body and the kernel-enforced JIT lease come alive with
         // the organism. Gates run with TEMPLE_TEST_MODE and stay unaffected.
-        let _ = stig_send(&stream_lock, "heatmap on");
+        let _ = stig_send(&stream_lock, "heatmap off");
         let _ = stig_send(&stream_lock, "lease on");
     }
 
@@ -2806,6 +4598,16 @@ fn main() {
                 if let Ok(mut s) = daemon_stream.lock() { let _ = writeln!(s, "{}", CREATURE_FRAME); }
             }
 
+            // Cache Ring-0 hardware clock (frames/tick) for time-awareness telemetry.
+            // fly status is cheap and deterministic; keep it recent (~1.5s).
+            if let Ok(mut s) = daemon_stream.lock() {
+                let _ = writeln!(s, "fly status");
+                let _ = s.flush();
+                thread::sleep(Duration::from_millis(120));
+                let resp = drain_socket(&mut s);
+                update_fly_status_from_text(&resp);
+            }
+
             let cur = r.scratch;
             let mut last = LAST_SENT.lock().unwrap().unwrap_or([-1; 8]);
             let changed = emit_quiet_scratch_delta(&daemon_stream, &cur, &mut last);
@@ -2854,6 +4656,18 @@ fn main() {
                     cur[0], cur[1], cur[2], cur[3], cur[4], cur[5], cur[6], cur[7]
                 );
                 hippocampus_enqueue(evidence, "TRACE".into(), vec![]);
+                // Bonsai back-brain: for major events, set a bridge line that
+                // will be injected into LFM3's next turn (THIS TURN ONLY).
+                let bonsai_line = match reason.as_str() {
+                    "NO_FACE_OWNER_LEFT" => Some("George left the frame. Say you don't see him, dryly.".to_string()),
+                    r if r.starts_with("SEE_CHANGE 0->1") => Some("George just returned. Welcome him back, dryly.".to_string()),
+                    r if r.starts_with("SEE_CHANGE") && r.ends_with("->2") => Some("A stranger appeared. Be cautious.".to_string()),
+                    _ => None,
+                };
+                if let Some(line) = bonsai_line {
+                    let expiry = now + 60_000;
+                    *BONSAI_BRIDGE_LINE.lock().unwrap() = Some((line, expiry));
+                }
                 let ds = Arc::clone(&daemon_stream);
                 let dv = daemon_voice.clone();
                 let sc = cur;
@@ -2885,6 +4699,12 @@ fn main() {
         let stig_stream = Arc::clone(&stream_lock);
         println!("[STIGMERGY] live hardware daemon STARTED (3s face + voice vectors)");
         thread::spawn(move || stigmergy_daemon(stig_stream));
+        // Live continuous ear (VAD + LFM3 audio in/out). Runs alongside stigmergy.
+        let live_stream = Arc::clone(&stream_lock);
+        let live_speak = speak_enabled;
+        let live_voice = voice.clone();
+        println!("[LIVE_EAR] continuous listener STARTED (VAD + LFM3 audio)");
+        thread::spawn(move || live_ear_thread(live_stream, live_speak, live_voice));
         let mood_stream = Arc::clone(&stream_lock);
         println!("[MOOD] lfm3 subconscious loop STARTED (2s calm breath)");
         thread::spawn(move || mood_loop(mood_stream));
@@ -2946,6 +4766,279 @@ fn main() {
             match presence::auto_script(&goal[4..]) {
                 Some(steps) => run_auto(&steps),
                 None => println!("[AUTO] unknown script: {}", goal[4..].trim()),
+            }
+            continue;
+        }
+
+        // /loop <N> <subject> [fast] — Bonsai-directed drawing movie
+        if goal_lower.starts_with("/loop ") || goal_lower.starts_with("loop ") || goal_lower == "/loop stop" || goal_lower == "loop stop" {
+            let arg = if goal_lower.starts_with("/loop ") { goal[6..].trim() } else { goal[5..].trim() };
+            if arg.eq_ignore_ascii_case("stop") || arg.to_lowercase().starts_with("stop ") || arg.to_lowercase().starts_with("stop\t") {
+                LOOP_ABORT.store(true, Ordering::Relaxed);
+                println!("[LOOP] aborting...");
+                continue;
+            }
+            let parts: Vec<&str> = arg.split_whitespace().collect();
+            let n: usize = parts.first().and_then(|s| s.parse().ok()).unwrap_or(0).clamp(1, 50);
+            let fast = parts.iter().any(|s| s.eq_ignore_ascii_case("fast"));
+            // Subject = first clean token after N (ignore "fast", separators, long comments)
+            let subject: String = parts.iter().skip(1)
+                .map(|s| s.trim_matches(|c: char| !c.is_alphanumeric() && c != '_'))
+                .find(|s| !s.is_empty() && s.parse::<usize>().is_err() && !s.eq_ignore_ascii_case("fast"))
+                .unwrap_or("elephant")
+                .chars().take(40).collect::<String>();
+            if n == 0 {
+                println!("[LOOP] usage: /loop <N> <subject> [fast]");
+                continue;
+            }
+            if LOOP_ACTIVE.load(Ordering::Relaxed) {
+                println!("[LOOP] already running, /loop stop first");
+                continue;
+            }
+            LOOP_ACTIVE.store(true, Ordering::Relaxed);
+            LOOP_ABORT.store(false, Ordering::Relaxed);
+            let ls = Arc::clone(&stream_lock);
+            let se = speak_enabled;
+            let v = voice.clone();
+            println!("[LOOP] starting {} frames: {}", n, subject);
+            daemon_log(&format!("[LOOP] starting {} frames: {}", n, subject));
+            thread::spawn(move || draw_loop(ls, n, subject, se, v, fast));
+            continue;
+        }
+
+        // compete <theme> [model1 model2 ...] [steps N] [mode primitives|fly]
+        // LLM drawing competition: each model draws the theme, screenshots captured, scored
+        if goal_lower.starts_with("compete ") {
+            let args: Vec<&str> = goal.split_whitespace().collect();
+            let theme = args.get(1).copied().unwrap_or("cat").to_string();
+            let mut models: Vec<String> = Vec::new();
+            let mut steps: usize = 6;
+            let mut mode = "primitives".to_string();
+            let mut i = 2;
+            while i < args.len() {
+                if args[i] == "steps" && i + 1 < args.len() {
+                    steps = args[i+1].parse().unwrap_or(6).clamp(2, 20);
+                    i += 2;
+                } else if args[i] == "mode" && i + 1 < args.len() {
+                    mode = args[i+1].to_string();
+                    i += 2;
+                } else {
+                    models.push(args[i].to_string());
+                    i += 1;
+                }
+            }
+            if models.is_empty() {
+                // Default: use current cortex model
+                models.push(current_model.clone());
+            }
+            println!("[COMPETE] theme='{}' models={:?} steps={} mode={}", theme, models, steps, mode);
+            daemon_log(&format!("[COMPETE] theme='{}' models={:?} steps={} mode={}", theme, models, steps, mode));
+            let ls = Arc::clone(&stream_lock);
+            let se = speak_enabled;
+            let v = voice.clone();
+            let th = theme.clone();
+            thread::spawn(move || {
+                run_competition(ls, th, models, steps, mode, se, v);
+            });
+            continue;
+        }
+
+        // overnight [hours] [interval_secs] — run overnight fly trace logger
+        if goal_lower.starts_with("overnight") {
+            let parts: Vec<&str> = goal.split_whitespace().collect();
+            let hours: f64 = parts.get(1).and_then(|s| s.parse().ok()).unwrap_or(8.0f64).clamp(0.5f64, 24.0f64);
+            let interval: u64 = parts.get(2).and_then(|s| s.parse().ok()).unwrap_or(10).clamp(5, 60);
+            println!("[OVERNIGHT] starting {:.1}h trace (interval {}s)", hours, interval);
+            daemon_log(&format!("[OVERNIGHT] starting {:.1}h trace", hours));
+            let ls = Arc::clone(&stream_lock);
+            thread::spawn(move || {
+                run_overnight(ls, hours, interval);
+            });
+            continue;
+        }
+
+        // Natural language fly steering: "fly to X", "perch on X", etc.
+        if let Some((action, target)) = parse_fly_intent(&goal) {
+            if action == "fly_to" {
+                if let Some((tx, ty)) = resolve_target(&target) {
+                    // Store last target for pronoun resolution
+                    if let Ok(mut last) = LAST_TARGET.lock() {
+                        *last = Some((tx, ty, target.clone()));
+                    }
+                    // Send fly target + seek on + curious mood
+                    let cmds = vec![format!("fly target {} {}", tx, ty), "fly seek on".to_string(), "fly mood curious".to_string()];
+                    for cmd in &cmds {
+                        if let Ok(mut s) = stream_lock.lock() {
+                            let _ = writeln!(s, "{}", cmd);
+                            let _ = s.flush();
+                        }
+                    }
+                    println!("[FLY] resolved '{}' -> target {} {} (seek on)", target, tx, ty);
+                    daemon_log(&format!("[FLY] resolved '{}' -> target {} {}", target, tx, ty));
+                    // Record as banner/overlay for scene map
+                    record_shape(SceneShape { kind: "fly_target".into(), cx: tx, cy: ty, bbox: (tx-8, ty-8, tx+8, ty+8), text: target.clone(), timestamp: now_ms() });
+                    // Speak confirmation via LFM
+                    let voice_prompt = format!("You are Temple. The fly is heading to {}. Say one short sentence about it.", target);
+                    if let Some(line) = ask_ollama(&"lfm3-omni:latest".to_string(), &voice_prompt, "You are Temple. One short sentence.") {
+                        if !line.trim().is_empty() && !line.trim().eq_ignore_ascii_case("IGNORE") {
+                            speak(&line, &voice);
+                        }
+                    }
+                    continue;
+                } else {
+                    println!("[FLY] could not resolve target '{}'. Draw something first.", target);
+                    continue;
+                }
+            }
+        }
+
+        // draw <cmd> — send draw command directly to Ring-0
+        if goal_lower.starts_with("draw ") {
+            // Normalize natural-language draw requests (e.g. "draw a small circle at 400 350")
+            let mut draw_cmd = goal.to_string();
+            if goal_lower.contains("circle") {
+                let nums: Vec<i32> = goal.split_whitespace().filter_map(|w| w.parse::<i32>().ok()).collect();
+                if nums.len() >= 2 {
+                    let cx = nums[0]; let cy = nums[1];
+                    let r = if goal_lower.contains("small") { 30 }
+                            else if goal_lower.contains("big") || goal_lower.contains("large") { 120 }
+                            else { 60 };
+                    draw_cmd = format!("draw circle {} {} {} 10", cx, cy, r);
+                }
+            }
+            if let Ok(mut s) = stream_lock.lock() {
+                let _ = writeln!(s, "{}", draw_cmd);
+                let _ = s.flush();
+            }
+            // Record shape in SceneMap
+            record_draw_shape(&draw_cmd);
+            println!("[DRAW] sent: {}", draw_cmd);
+            daemon_log(&format!("[DRAW] sent: {}", draw_cmd));
+            continue;
+        }
+
+        // connectome on/off/status — whole-fly 140k-neuron host brain driving Ring-0 fly
+        if goal_lower == "connectome on" {
+            if CONNECTOME_ON.load(Ordering::Relaxed) {
+                println!("[CONNECTOME] already on");
+            } else {
+                CONNECTOME_ON.store(true, Ordering::Relaxed);
+                let ls = Arc::clone(&stream_lock);
+                println!("[CONNECTOME] starting whole-fly brain (140k neurons, host-side)");
+                daemon_log("[CONNECTOME] starting whole-fly brain");
+                thread::spawn(move || connectome_loop(ls));
+            }
+            continue;
+        }
+        if goal_lower == "connectome off" {
+            CONNECTOME_ON.store(false, Ordering::Relaxed);
+            println!("[CONNECTOME] stopping");
+            continue;
+        }
+        if goal_lower == "connectome status" {
+            let st = CONNECTOME_STATUS.lock().ok().map(|v| v.clone()).unwrap_or_else(|| "unknown".into());
+            println!("[CONNECTOME] {}", st);
+            continue;
+        }
+
+        // fly auto on/off — gentle autonomous wander (reactive-only for now)
+        if goal_lower == "fly auto on" {
+            FLY_AUTO.store(true, Ordering::Relaxed);
+            let ls = Arc::clone(&stream_lock);
+            println!("[FLY] auto wander ON");
+            daemon_log("[FLY] auto wander ON");
+            thread::spawn(move || {
+                let send = |ls: &Arc<Mutex<UnixStream>>, cmd: &str| {
+                    if let Ok(mut s) = ls.lock() { let _ = writeln!(s, "{}", cmd); let _ = s.flush(); }
+                };
+                send(&ls, "fly on");
+                let mut i: u32 = 0;
+                while FLY_AUTO.load(Ordering::Relaxed) {
+                    if LOOP_ACTIVE.load(Ordering::Relaxed) { thread::sleep(Duration::from_millis(1000)); continue; }
+                    let (tx, ty) = match i % 6 {
+                        0 => (200, 180), 1 => (650, 160), 2 => (700, 560),
+                        3 => (120, 560), 4 => (408, 348), _ => (500, 260),
+                    };
+                    let mood = match i % 4 { 0 => "curious", 1 => "calm", 2 => "alert", _ => "curious" };
+                    send(&ls, &format!("fly target {} {}", tx, ty));
+                    if i % 3 == 0 { send(&ls, &format!("fly mood {}", mood)); }
+                    i = i.wrapping_add(1);
+                    thread::sleep(Duration::from_millis(1500));
+                }
+                println!("[FLY] auto wander OFF");
+            });
+            continue;
+        }
+        if goal_lower == "fly auto off" {
+            FLY_AUTO.store(false, Ordering::Relaxed);
+            println!("[FLY] auto wander stopping");
+            continue;
+        }
+
+        // fly demo [seconds] — host-driven loop so the creature visibly moves
+        if goal_lower == "fly demo" || goal_lower.starts_with("fly demo ") {
+            let secs: u64 = goal_lower.split_whitespace().nth(2).and_then(|v| v.parse().ok()).unwrap_or(20).clamp(3, 120);
+            let ls = Arc::clone(&stream_lock);
+            println!("[FLY] demo loop: {}s", secs);
+            daemon_log(&format!("[FLY] demo loop: {}s", secs));
+            thread::spawn(move || {
+                let targets: [(i32,i32); 5] = [(760, 80), (80, 80), (80, 640), (760, 640), (400, 360)];
+                let moods = ["curious", "alert", "curious", "calm", "curious"];
+                let send = |ls: &Arc<Mutex<UnixStream>>, cmd: &str| {
+                    if let Ok(mut s) = ls.lock() { let _ = writeln!(s, "{}", cmd); let _ = s.flush(); }
+                };
+                send(&ls, "fly on");
+                send(&ls, "fly mood curious");
+                let steps = (secs * 1000 / 800).max(1);
+                for i in 0..steps {
+                    if LOOP_ABORT.load(Ordering::Relaxed) { break; }
+                    let (tx, ty) = targets[(i as usize) % targets.len()];
+                    let mood = moods[(i as usize) % moods.len()];
+                    let cmd = format!("fly target {} {}", tx, ty);
+                    send(&ls, &cmd);
+                    if i % 4 == 0 { send(&ls, &format!("fly mood {}", mood)); }
+                    println!("[FLY] step {}/{}: {} (mood={})", i + 1, steps, cmd, mood);
+                    thread::sleep(Duration::from_millis(800));
+                }
+                send(&ls, "fly mood curious");
+                println!("[FLY] demo done; fly still on (use 'fly off' to stop)");
+            });
+            continue;
+        }
+
+        // fly <cmd> — Ring-0 creature pulse (strict grammar only)
+        let fly_subcmds = ["on", "off", "status", "mood", "target", "seed", "tick", "retina", "dump", "sense", "seek", "ink", "auto", "demo"];
+        let is_fly_cmd = goal_lower == "fly" || (goal_lower.starts_with("fly ") && {
+            let parts: Vec<&str> = goal_lower.split_whitespace().collect();
+            parts.len() >= 2 && fly_subcmds.contains(&parts[1])
+        });
+        if is_fly_cmd {
+            let clean_goal = goal.split('#').next().unwrap_or(goal).trim();
+            let resp = if let Ok(mut s) = stream_lock.lock() {
+                let _ = writeln!(s, "{}", clean_goal);
+                let _ = s.flush();
+                thread::sleep(Duration::from_millis(120));
+                drain_socket(&mut s)
+            } else { String::new() };
+            update_fly_status_from_text(&resp);
+            update_sense_from_text(&resp);
+            println!("[FLY] sent: {}", clean_goal);
+            for line in resp.lines() {
+                let l = line.trim();
+                if l.starts_with("[FLY]") || l.starts_with("holy>") { println!("{}", l); }
+            }
+            daemon_log(&format!("[FLY] sent: {}", clean_goal));
+            continue;
+        }
+
+        // canvas <cmd> — send canvas readback command to Ring-0
+        if goal_lower.starts_with("canvas ") {
+            if let Ok(mut s) = stream_lock.lock() {
+                let _ = writeln!(s, "{}", goal);
+                let _ = s.flush();
+                thread::sleep(Duration::from_millis(300));
+                let out = drain_socket(&mut s);
+                println!("{}", out);
             }
             continue;
         }
@@ -3015,6 +5108,12 @@ fn main() {
             continue;
         }
 
+        // Record say banners in SceneMap for intent resolution
+        if goal_lower.starts_with("say ") {
+            let msg = goal[4..].trim().to_string();
+            record_shape(SceneShape { kind: "banner".into(), cx: 400, cy: 100, bbox: (24, 24, 600, 200), text: msg, timestamp: now_ms() });
+        }
+
         // --- Pass through pure Ring-0 kernel commands directly to COM1 ---
         if is_pure_kernel_passthrough(goal) {
             if let Ok(mut s) = stream_lock.lock() {
@@ -3031,6 +5130,16 @@ fn main() {
         }
 
         let mut goal_string = goal.to_string();
+        if goal_lower.starts_with("bonsai ") {
+            let text = goal[7..].trim().to_string();
+            if !text.is_empty() {
+                let expiry = now_millis() + 60_000; // 60s expiry
+                *BONSAI_BRIDGE_LINE.lock().unwrap() = Some((text.clone(), expiry));
+                println!("[BONSAI] bridge line set: {}", text);
+                daemon_log(&format!("[BONSAI] bridge line set: {}", text));
+            }
+            continue;
+        }
         if goal_lower == "listen" || goal_lower == "hear" || goal_lower == "mic" || goal_lower == "voice" {
             if let Some(spoken) = transcribe_microphone(3) {
                 goal_string = spoken;
@@ -3115,22 +5224,25 @@ fn main() {
                     // r20: enroll several 3 s chunks, not one self-z-scored
                     // clip. The vault keeps the last 3 descriptors and replays
                     // their mean; a non-null template is what Ring-0 needs.
-                    let vec_tool = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tools/voiceprint_vec.py");
                     let mut chunks: Vec<Vec<i32>> = Vec::new();
-                    if let Ok(vout) = Command::new("python3").arg(&vec_tool)
-                        .arg("--chunks").arg(&wav).stdin(Stdio::null()).output() {
-                        let text = String::from_utf8_lossy(&vout.stdout);
-                        for line in text.lines() {
-                            if let Some(vec) = stig_json_vec(line) {
-                                if vec.len() >= 26 { chunks.push(vec); }
+                    // r20: enroll several 3 s chunks using the pure-Rust voice descriptor.
+                    // Split the recorded wav into 3s chunks and compute scaled_vec per chunk.
+                    if let Ok(y) = engine_voiceprint::load_wav_16k(std::path::Path::new(&wav)) {
+                        let chunks_raw = engine_voiceprint::split_chunks(&y, engine_voiceprint::SR, 3, 3);
+                        let s = engine_voiceprint::voice_scale();
+                        for part in &chunks_raw {
+                            if let Ok(fs) = engine_voiceprint::frame_stats(part, engine_voiceprint::SR) {
+                                let v = engine_voiceprint::scaled_vec(&fs.mean, s);
+                                if v.len() >= 26 { chunks.push(v); }
                             }
                         }
                     }
                     if chunks.is_empty() {
-                        if let Ok(vout) = Command::new("python3").arg(&vec_tool).arg(&wav)
-                            .stdin(Stdio::null()).output() {
-                            if let Some(vec) = stig_json_vec(&String::from_utf8_lossy(&vout.stdout)) {
-                                if vec.len() >= 26 { chunks.push(vec); }
+                        if let Ok(y) = engine_voiceprint::load_wav_16k(std::path::Path::new(&wav)) {
+                            if let Ok(fs) = engine_voiceprint::frame_stats(&y, engine_voiceprint::SR) {
+                                let s = engine_voiceprint::voice_scale();
+                                let v = engine_voiceprint::scaled_vec(&fs.mean, s);
+                                if v.len() >= 26 { chunks.push(v); }
                             }
                         }
                     }
@@ -3243,9 +5355,9 @@ fn main() {
             continue;
         }
         if goal_lower.starts_with("hippo consolidate ") || goal_lower.starts_with("hippo trace ") || goal_lower.starts_with("hippo ") {
-            let (kind, evidence) = if let Some(rest) = goal_lower.strip_prefix("hippo consolidate ") {
+            let (kind, evidence) = if let Some(_rest) = goal_lower.strip_prefix("hippo consolidate ") {
                 ("CONSOLIDATE", goal[18..].trim().to_string())
-            } else if let Some(rest) = goal_lower.strip_prefix("hippo trace ") {
+            } else if let Some(_rest) = goal_lower.strip_prefix("hippo trace ") {
                 ("TRACE", goal[12..].trim().to_string())
             } else {
                 ("TRACE", goal[6..].trim().to_string())
@@ -3766,7 +5878,9 @@ fn main() {
         // Reflex scoring before Ollama (UNKNOWN_THRESHOLD=50)
         let goal_key = hash_token_ascii(goal.as_bytes());
         let st = current_masked_state();
-        let score = {
+        let score = if is_time_sensitive_query(goal) {
+            ReflexScore::empty()
+        } else {
             let mut _eog = EDIT_OVERLAY.lock().unwrap();
             let mut _wog = WT.lock().unwrap();
             let ov = _eog.as_mut().unwrap();
@@ -3799,7 +5913,8 @@ fn main() {
 
         // Natural Language programming via Cortex
         // Nugget 1: pinned static SYSTEM_PROMPT + quantized minute time + /no_think + max_tokens
-        let minute = now_millis() / 60000;
+        let now = now_millis();
+        let minute = now / 60000;
         let wall_time = Command::new("date")
             .args(["+%I:%M:%S %p"])
             .stdin(Stdio::null())
@@ -3807,7 +5922,29 @@ fn main() {
             .ok()
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
             .unwrap_or_else(|| "??:??:??".to_string());
-        let situation = format!("Current time={} | Time minute={} | Ear enabled={}", wall_time, minute, EAR_ENABLED.load(Ordering::Relaxed));
+        let last_owner = *LAST_OWNER_WALL_MS.lock().unwrap();
+        let since_last_ms = if last_owner == 0 { 0 } else { now.saturating_sub(last_owner) };
+        let last_latency_ms = *LAST_REPLY_LATENCY_MS.lock().unwrap();
+        // Ring-0 uptime + fly age from hardware clock (not host wall clock)
+        let frame_tick = query_frame_tick(&stream_lock);
+        let fly_status = LAST_FLY_STATUS.lock().ok().map(|v| v.clone()).unwrap_or_default();
+        let fly_tick = parse_fly_field(&fly_status, "tick=").unwrap_or(0);
+        let fly_ink_age = parse_fly_field(&fly_status, "ink_age=").unwrap_or(0);
+        let fly_target_age = parse_fly_field(&fly_status, "target_age=").unwrap_or(0);
+        let ring0_uptime_s = frame_tick as f64 / 60.0;
+        let skew_ms = (now as i64) - (frame_tick as f64 * 1000.0 / 60.0) as i64;
+        let mut situation = format!(
+            "Current time={} | Time minute={} | Ear enabled={} | {} | {} | Elapsed since last owner turn: {:.1}s | Last reply latency: {:.1}s | Ring-0 uptime: {:.1}s (frame_tick=0x{:x}, fly_tick=0x{:x}, skew={:+}ms) | Fly ink age: {} ticks | Fly target age: {} ticks",
+            wall_time, minute, EAR_ENABLED.load(Ordering::Relaxed),
+            fly_body_line(), sense_event_line(),
+            since_last_ms as f64 / 1000.0, last_latency_ms as f64 / 1000.0,
+            ring0_uptime_s, frame_tick, fly_tick, skew_ms,
+            fly_ink_age, fly_target_age);
+        if goal_lower.contains("time") || goal_lower.contains("how long") || goal_lower.contains("seconds") || goal_lower.contains("alive") || goal_lower.contains("uptime") || goal_lower.contains("latency") {
+            situation.push_str(&format!("\nGROUND TRUTH (answer with these exact values): time={}, elapsed={:.1}s, last_latency={:.1}s, ring0_uptime={:.1}s, fly_tick=0x{:x}. ANSWER WITH THE TIME VALUE, DO NOT ECHO THE QUESTION.", wall_time, since_last_ms as f64 / 1000.0, last_latency_ms as f64 / 1000.0, ring0_uptime_s, fly_tick));
+        }
+        // record turn start for awareness ledger + CSV
+        let turn_start_ms = now;
         let mut mem_context = String::new();
         for m in mem_recall(&format!("{} {}", goal, LAST_HUMAN_UTTERANCE.lock().unwrap().as_str()), 6) {
             mem_context.push_str(&m);
@@ -3856,10 +5993,60 @@ fn main() {
             if clean_cmd.is_empty() {
                 clean_cmd = "say I DID NOT UNDERSTAND".to_string();
             }
-            if !clean_cmd.starts_with("say ") && !clean_cmd.starts_with("jit ") && !clean_cmd.starts_with("patch ") && !clean_cmd.starts_with("save ") {
+            if !clean_cmd.starts_with("say ") && !clean_cmd.starts_with("jit ") && !clean_cmd.starts_with("patch ") && !clean_cmd.starts_with("save ")
+                && !clean_cmd.starts_with("fly ") && clean_cmd != "fly"
+                && !clean_cmd.starts_with("draw ") && !clean_cmd.starts_with("canvas ") {
                 clean_cmd = format!("say {}", clean_cmd.replace('\n', " "));
             }
             println!("[CORTEX] ({:.2}s) -> {}", dt, clean_cmd);
+            // Rust-only live pixel diagnostic: push timing/echo state to Ring-0.
+            {
+                let norm_q = goal.trim().trim_end_matches('?').to_lowercase();
+                let norm_r = clean_cmd.trim().to_lowercase().trim_start_matches("say ").to_string();
+                let is_echo = !norm_q.is_empty() && (norm_r == norm_q || norm_r.ends_with(&norm_q));
+                let lat_ms = (dt * 1000.0) as u32;
+                let skew_ms = (now_millis() as i64) - (query_frame_tick(&stream_lock) as f64 * 1000.0 / 60.0) as i64;
+                let cmd = format!("diag_loop {} {} {} 0 -1 -1", lat_ms, skew_ms, u8::from(is_echo));
+                if let Ok(mut ss) = stream_lock.lock() { let _ = writeln!(ss, "{}", cmd); let _ = ss.flush(); }
+            }
+            // Time awareness ledger: record this turn's timing for the next prompt
+            {
+                let lat_ms = (dt * 1000.0) as u64;
+                *LAST_REPLY_LATENCY_MS.lock().unwrap() = lat_ms;
+                *LAST_OWNER_WALL_MS.lock().unwrap() = turn_start_ms;
+                // append time-awareness CSV row
+                let frame_tick = query_frame_tick(&stream_lock);
+                let resp = if let Ok(mut ss) = stream_lock.lock() {
+                    let _ = writeln!(ss, "fly status");
+                    let _ = ss.flush();
+                    thread::sleep(Duration::from_millis(80));
+                    drain_socket(&mut ss)
+                } else { String::new() };
+                update_fly_status_from_text(&resp);
+                let fly_status = LAST_FLY_STATUS.lock().ok().map(|v| v.clone()).unwrap_or_default();
+                let fly_tick = parse_fly_field(&fly_status, "tick=").unwrap_or(0);
+                let fly_ink_age = parse_fly_field(&fly_status, "ink_age=").unwrap_or(0);
+                let fly_target_age = parse_fly_field(&fly_status, "target_age=").unwrap_or(0);
+                let now2 = now_millis();
+                let turn_duration_ms = now2.saturating_sub(turn_start_ms);
+                let skew_ms = (now2 as i64) - (frame_tick as f64 * 1000.0 / 60.0) as i64;
+                let coalesce_gap = frame_tick.saturating_sub(fly_tick as u64);
+                let row = format!("{},{},{},{},{},{},{},{},{},{},{},{}",
+                    turn_start_ms, now2, since_last_ms, turn_duration_ms, lat_ms, frame_tick, fly_tick,
+                    fly_ink_age, fly_target_age, coalesce_gap, skew_ms, json_quote(&clean_cmd));
+                if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("/tmp/time-awareness.csv") {
+                    use std::io::Write;
+                    // header if new file
+                    if f.metadata().map(|m| m.len()).unwrap_or(0) == 0 {
+                        let _ = writeln!(f, "turn_start_ms,reply_ms,since_last_owner_ms,turn_duration_ms,latency_ms,frame_tick,fly_tick,ink_age,target_age,coalesce_gap,skew_ms,cmd");
+                    }
+                    let _ = writeln!(f, "{}", row);
+                }
+            }
+            if LOOP_ACTIVE.load(Ordering::Relaxed) {
+                println!("[CORTEX] suppressed during /loop");
+                continue;
+            }
             { let mut lc = LAST_CORTEX_ACTION.lock().unwrap(); *lc = clean_cmd.clone(); }
             write_awareness_ledger(&*LAST_SCRATCH.lock().unwrap(), "cortex");
             // Authorship: record which cortex proposed this code in the shared ledger.
@@ -3892,7 +6079,8 @@ fn main() {
                 push_creature_frame(&stream_lock, CREATURE_FRAME);
             }
             // Nugget 3: auto-crystallize verified Deep->Spinal Channel 18 AUTO_CACHE
-            let safe = !(cmd.starts_with("reboot") || cmd.starts_with("reset")
+            let safe = !is_time_sensitive_query(&goal)
+                        && !(cmd.starts_with("reboot") || cmd.starts_with("reset")
                         || cmd.contains("DEL:") || cmd.starts_with("del:"));
             if safe {
                 let mut _wog = WT.lock().unwrap();

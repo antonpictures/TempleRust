@@ -1,7 +1,7 @@
 //! Planar VGA 640x480 / 16 colors (mode 12h), port IO skeleton.
 //! Phase 0: only the primitives. Phase 1 turns these into the shell painter.
 
-use crate::serial::{inb, outb};
+use crate::serial::outb;
 
 const SEQUENCER_INDEX: u16 = 0x3C4;
 const SEQUENCER_DATA: u16 = 0x3C5;

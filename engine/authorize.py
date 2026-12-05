@@ -1,8 +1,8 @@
 """Human-authorized live promotion and O(1) rollback (Milestone 5, Vector 3).
 
 Autonomous runners remain wrapped in NoPromotionClient and can NEVER promote or
-revert. This module is invoked ONLY by explicit human action (via
-tools/authorize_promote.py) after reviewing a hash-chained `accepted` receipt.
+revert. This module is invoked ONLY by explicit human action (via the Rust
+authorize_promote port) after reviewing a hash-chained `accepted` receipt.
 """
 import hashlib
 import json

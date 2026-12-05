@@ -1,7 +1,5 @@
 //! M5 Slice 1: Pure no_std integer math module matching Terry's `KernelB.HH` semantics.
 
-#![no_std]
-
 pub fn abs_i64(i: i64) -> i64 { i.abs() }
 pub fn min_i64(n1: i64, n2: i64) -> i64 { n1.min(n2) }
 pub fn max_i64(n1: i64, n2: i64) -> i64 { n1.max(n2) }

@@ -14,15 +14,13 @@
 //! `tosz` allocates `expanded_size+1` and NUL-terminates; kernel output is exactly
 //! `expanded_size` bytes in caller-provided `out`, no silent truncation.
 //! STATUS: wired nowhere; NOT bit-exact-validated; differential testing against `tosz` required before `type .Z`.
-#![no_std]
-
 pub const ARC_MAX_BITS: usize = 12;
 pub const ARC_TABLE_SIZE: usize = 1 << ARC_MAX_BITS;
 pub const ARC_STACK_SIZE: usize = 1 << ARC_MAX_BITS;
 pub const CT_NONE: u8 = 1;
 pub const CT_7_BIT: u8 = 2;
 pub const CT_8_BIT: u8 = 3;
-pub const CArcCompress_HEADER: usize = 17;
+pub const ARC_COMPRESS_HEADER: usize = 17;
 pub const CARC_COMPRESS_HEADER: usize = 17;
 pub const SRC_POS_BITS: usize = CARC_COMPRESS_HEADER * 8;
 pub const MAX_EXPANDED_SIZE: u64 = 0x2000_0000;
@@ -343,7 +341,6 @@ where
                 out_pos += 1;
             }
 
-            c.dst_pos = out_pos;
             Ok(out_pos)
         }
         _ => Err("bad compression_type"),

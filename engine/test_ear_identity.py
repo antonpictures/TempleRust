@@ -33,7 +33,7 @@ from engine import autonomous as au  # noqa: E402
 ISO = "/Users/ioanganton/Music/ANTON_SIFTA/temple os iso/TempleOS.ISO"
 IMG = os.path.join(ROOT, "target", "temple-rust.img")
 BRIDGE = os.path.join(ROOT, "target", "debug", "temple_bridge")
-TOOL = os.path.join(ROOT, "tools", "voiceprint.py")
+TOOL = os.path.join(ROOT, "target", "debug", "voiceprint_cli")
 
 
 def make_fixtures(tmp):
@@ -55,15 +55,15 @@ def make_fixtures(tmp):
 def metric_checks(tmp, results):
     pa, pb = make_fixtures(tmp)
     profile = os.path.join(tmp, "profile.json")
-    r = subprocess.run([sys.executable, TOOL, "enroll", pa, "--path", profile],
+    r = subprocess.run([TOOL, "enroll", pa, "--path", profile],
                        capture_output=True, text=True)
-    results.append(("voiceprint_enroll_ok", r.returncode == 0 and '"ok": true' in r.stdout))
+    results.append(("voiceprint_enroll_ok", r.returncode == 0 and '"ok":true' in r.stdout.replace(" ", "")))
     results.append(("voiceprint_mode_0600", (os.stat(profile).st_mode & 0o777) == 0o600))
-    r = subprocess.run([sys.executable, TOOL, "compare", pa, "--path", profile],
+    r = subprocess.run([TOOL, "compare", pa, "--path", profile],
                        capture_output=True, text=True)
     own = json.loads(r.stdout)
     results.append(("voiceprint_self_owner", own["owner"] and own["distance"] < 1e-6))
-    r = subprocess.run([sys.executable, TOOL, "compare", pb, "--path", profile],
+    r = subprocess.run([TOOL, "compare", pb, "--path", profile],
                        capture_output=True, text=True)
     other = json.loads(r.stdout)
     results.append(("voiceprint_other_background", (not other["owner"]) and other["distance"] > other["threshold"]))
@@ -107,6 +107,16 @@ class Rig:
 
     def start_bridge(self, distance, stub_wav=None):
         env = dict(os.environ)
+        # Hermeticity: `enroll voice` below writes through biometric_vault.py,
+        # which otherwise targets ~/.sifta-logs/biometric_vault.json. Both the
+        # vault override and HOME must point at the rig's tempdir, or a gate
+        # run silently mutates the operator's live OWNER template (r20 enrolls
+        # up to three chunks per command). The voiceprint path was already
+        # overridden below; this closes the sibling write path. HOME=tmp also
+        # redirects the bridge's daemon log into the tempdir; verified benign
+        # (this suite does no toolchain/network fetch and passes with it set).
+        env["HOME"] = self.tmp
+        env["TEMPLE_BIOMETRIC_VAULT"] = os.path.join(self.tmp, "biometric_vault.json")
         env["TEMPLE_SOCK"] = self.ser
         env["TEMPLE_MEMORY_PATH"] = self.mem
         env["TEMPLE_ALICE_LOG"] = self.alice

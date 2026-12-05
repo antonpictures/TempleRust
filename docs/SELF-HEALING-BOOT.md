@@ -13,7 +13,7 @@ Ring-0 TempleRust now detects its own crashes and heals on reboot.
 3. **Watchdog** — IB700 (`-device ib700` in `run.sh`), kicked each frame via `out 0x443`.
 4. **Boot-time auto-recovery** — `src/main.rs`
    - Emits `[RECOVERY] JIT fault ... hash=...`, calls `hooks::reset_all()` (rollback), clears recorder, prints `system OK`.
-5. **Bridge integration** — `tools/llm_bridge.py`
+5. **Bridge integration** — `src/bin/llm_bridge.rs`
    - Parses `[RECOVERY]`, drops a `BLEEDING` `.scar` (`slot=boot-recovery`) so `swim` can heal it.
 
 ## Verified (suite #22 `engine/test_self_healing.py`)

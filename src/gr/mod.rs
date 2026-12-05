@@ -1,6 +1,5 @@
 //! Milestone 4: Gr 2D/3D integer-only vector graphics engine (#![no_std], no-alloc).
 //! Structures and flags read from Terry's `Adam/Gr/Gr.HH`, `GrPrimatives.HC`, `GrMath.HC`, `GrDC.HC`, `KernelA.HH`.
-#![no_std]
 
 pub const COLORS_NUM: usize = 16;
 
@@ -83,7 +82,7 @@ impl Mat4x4 {
         r
     }
     pub fn transform_point(&self,p:CD3I32)->CD3I32{
-        let x=((p.x as i128)<<32);let y=((p.y as i128)<<32);let z=((p.z as i128)<<32);let w=1i128<<32;
+        let x=(p.x as i128)<<32;let y=(p.y as i128)<<32;let z=(p.z as i128)<<32;let w=1i128<<32;
         let mat=self.m;
         let row=|i:usize|->i128{ (mat[i][0] as i128*x)+(mat[i][1] as i128*y)+(mat[i][2] as i128*z)+(mat[i][3] as i128*w) };
         let nx=row(0)>>32; let ny=row(1)>>32; let nz=row(2)>>32;
@@ -156,7 +155,7 @@ pub fn gr_plot_with<F:FnMut(i32,i32,u8)>(dc:&CDC,x:i32,y:i32,color:u8,mut plot_f
     }
 }
 
-pub fn gr_line_with<F:FnMut(i32,i32,u8)+Clone>(dc:&CDC,x1:i32,y1:i32,x2:i32,y2:i32,color:u8,mut plot_fn:F){
+pub fn gr_line_with<F:FnMut(i32,i32,u8)+Clone>(dc:&CDC,x1:i32,y1:i32,x2:i32,y2:i32,color:u8,plot_fn:F){
     line_fixed(|x, y, _| {
         gr_plot_with(dc, x, y, color, plot_fn.clone());
     }, x1, y1, 0, x2, y2, 0, 1, 0);
@@ -275,7 +274,7 @@ pub fn sin_q24(angle_rad_q16: i64) -> i64 {
     // Bhaskara I approximation for sin: sin(x) ~= (16x*(pi - x)) / (5pi² - 4x*(pi - x)) ; use integer.
     // Simpler no_std: small Taylor with 7 terms on reduced angle, output Q24.
     let a24 = (a as i128 * FIXED_1_SCALE1 as i128 / 65536) as i64; // convert Q16 -> Q24
-    let mut x = a24;
+    let x = a24;
     let x2 = (x as i128 * x as i128 >> GR_SCALE1_BITS) as i64;
     // sin = x - x³/3! + x⁵/5! - x⁷/7!
     let x3 = (x2 as i128 * x as i128 >> GR_SCALE1_BITS) as i64;
@@ -327,7 +326,7 @@ pub fn gr_reg_poly_pts<F: FnMut(i32,i32,i32)>(
     x <<= GR_SCALE2_BITS; y <<= GR_SCALE2_BITS;
     let mut x2 = x; let mut y2 = y;
 
-    let mut y1 = y2 * (y_radius as i64) / (x_radius as i64);
+    let y1 = y2 * (y_radius as i64) / (x_radius as i64);
     x = (c2 * x2 + s12 * y1) >> GR_SCALE1_BITS;
     y = (s22 * x2 + c2 * y1) >> GR_SCALE1_BITS;
 
@@ -336,7 +335,7 @@ pub fn gr_reg_poly_pts<F: FnMut(i32,i32,i32)>(
 
     let mut i = 0;
     while i < n {
-        let mut x1 = (c * x2 + s1 * y2) >> GR_SCALE1_BITS;
+        let x1 = (c * x2 + s1 * y2) >> GR_SCALE1_BITS;
         let mut y1v = (s2 * x2 + c * y2) >> GR_SCALE1_BITS;
         x2 = x1; y2 = y1v;
         y1v = y1v * (y_radius as i64) / (x_radius as i64);

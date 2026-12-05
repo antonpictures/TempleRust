@@ -47,7 +47,7 @@ are listed here.
 
 ## Relevant LLM bridge knowledge
 
-The bridge's SYSTEM_PROMPT (in `tools/llm_bridge.py`) should include:
+The bridge's SYSTEM_PROMPT (in `src/bin/llm_bridge.rs`) should include:
 - HolyRust grammar (single-letter vars, integer-only, no strings)
 - Available commands: `save`, `save frame`, `exec`, `frame`, `jit`, `patch`,
   `reset`, `cube`, `varoom`, `maze`, `blocks`, `flapbat`, `doodle`, `inspect`,

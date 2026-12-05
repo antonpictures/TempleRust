@@ -17,15 +17,15 @@ sys.path.insert(0, ROOT)
 
 
 def run(*args, timeout=120):
-    return subprocess.run([sys.executable, *args], capture_output=True,
+    return subprocess.run([*args], capture_output=True,
                           text=True, timeout=timeout)
 
 
 def main():
     results = []
 
-    vv = os.path.join(ROOT, "tools", "voiceprint_vec.py")
-    vc = os.path.join(ROOT, "tools", "voice_calibrate.py")
+    vv = os.path.join(ROOT, "target", "debug", "voiceprint_cli")
+    vc = os.path.join(ROOT, "target", "debug", "voice_calibrate")
     for label, tool in [("descriptor_selftest", vv), ("roc_selftest", vc)]:
         try:
             r = run(tool, "--selftest")
@@ -35,20 +35,22 @@ def main():
             results.append((label, False))
 
     # The old bug: z-scoring an enrollment clip against its own profile.
-    with open(vv, encoding="utf-8") as f:
+    with open(os.path.join(ROOT, "src", "bin", "engine_voiceprint.rs"),
+              encoding="utf-8") as f:
         vv_src = f.read()
-    with open(vc, encoding="utf-8") as f:
+    with open(os.path.join(ROOT, "src", "bin", "voice_calibrate.rs"),
+              encoding="utf-8") as f:
         vc_src = f.read()
     results.append(("no_self_zscore",
                     "z = (float(mean[i])" not in vv_src
-                    and "DEFAULT_SCALE = 2.5" in vv_src))
-    results.append(("leave_one_out_roc", "if j != i" in vc_src))
+                    and "DEFAULT_SCALE: f64 = 2.5" in vv_src))
+    results.append(("leave_one_out_roc", "j != i" in vc_src))
 
     with open(os.path.join(ROOT, "src", "bin", "temple_bridge.rs"),
               encoding="utf-8") as f:
         br = f.read()
     results.append(("multi_chunk_enrollment",
-                    '.arg("--chunks").arg(&wav)' in br
+                    "split_chunks(&y" in br
                     and "for vec in &chunks" in br
                     and "vault_add(\"voice\", vec)" in br))
 

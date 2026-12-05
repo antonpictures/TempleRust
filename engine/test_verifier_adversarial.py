@@ -2,7 +2,7 @@
 #!/usr/bin/env python3
 """Gate: adversarial verifier testing.
 
-Feeds tools/verify_receipt.py deliberately tampered ledgers and asserts rejection:
+Feeds the Rust tool_verify_receipt binary deliberately tampered ledgers and asserts rejection:
   1. Altered cycle sample (changes recomputed median/improvement)
   2. Reordered line / broken hash chain
   3. Edited decision reason
@@ -18,12 +18,12 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, ROOT)
 
-VERIFIER = os.path.join(ROOT, "tools", "verify_receipt.py")
+VERIFIER = os.path.join(ROOT, "target", "debug", "tool_verify_receipt")
 SOURCE_RECEIPT = os.path.join(ROOT, "data", "varoom-receipt-m5.jsonl")
 
 
 def run_verifier(ledger_path: str) -> tuple[int, str]:
-    r = subprocess.run([sys.executable, VERIFIER, ledger_path], capture_output=True, text=True)
+    r = subprocess.run([VERIFIER, ledger_path], capture_output=True, text=True)
     return r.returncode, r.stdout + r.stderr
 
 

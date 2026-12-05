@@ -8,3 +8,5 @@ __pycache__/
 /extracted_templeos/
 /attic/
 /iso/
+models/
+test_include.rs

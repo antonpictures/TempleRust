@@ -67,7 +67,7 @@ pub fn doodle_run() {
         let mut angle = 0;
         while angle < 256 {
             let (sa, ca) = sin_cos_q8(angle);
-            let (sa2, ca2) = sin_cos_q8((angle * 2) & 255);
+            let (_sa2, _ca2) = sin_cos_q8((angle * 2) & 255);
             let r = radius + ((next_rand() % 15) as i32) - 7;
             let px = 320 + ((ca * r) >> 8) as isize;
             let py = 360 + ((sa * r) >> 8) as isize;

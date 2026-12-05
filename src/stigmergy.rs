@@ -73,6 +73,9 @@ static mut TICKS: u64 = 0;
 static mut SPOOF_STREAK: i32 = 0;
 static mut LAST_DECAY_TSC: u64 = 0;
 static mut LAST_DRAW_TSC: u64 = 0;
+/// When true, draw_heatmap/fly should not clobber a displayed reply.
+static mut REPLY_ACTIVE: bool = false;
+static mut REPLY_UNTIL_EPOCH: i64 = 0;
 static mut HEATMAP_ON: bool = false;
 // mood: [decay_delta, deposit_gain, aura, voice_shield]
 static mut MOOD: [i32; 4] = [0, 100, 0, 1];
@@ -380,6 +383,27 @@ pub fn observe_voice(bytes: &[u8]) {
     }
 }
 
+/// Set/clear the reply-active flag (called by shell `say` command).
+pub fn set_reply_active(active: bool) {
+    unsafe {
+        REPLY_ACTIVE = active;
+        REPLY_UNTIL_EPOCH = if active { crate::rtc::epoch().saturating_add(3) } else { 0 };
+    }
+}
+pub fn reply_active() -> bool {
+    unsafe {
+        if REPLY_ACTIVE && REPLY_UNTIL_EPOCH != 0 && crate::rtc::epoch() >= REPLY_UNTIL_EPOCH {
+            REPLY_ACTIVE = false;
+            REPLY_UNTIL_EPOCH = 0;
+        }
+        REPLY_ACTIVE
+    }
+}
+
+pub fn field_at(x: usize, y: usize, chem: usize) -> i32 { unsafe { FIELD[y * GRID_W + x][chem] } }
+pub fn grid_w() -> usize { GRID_W }
+pub fn grid_h() -> usize { GRID_H }
+
 /// Ring-0 physics: evaporation + 4-neighbor diffusion. Integer only.
 pub fn tick() {
     let tsc = rdtsc64();
@@ -389,6 +413,8 @@ pub fn tick() {
             LAST_DRAW_TSC = tsc;
             draw_heatmap();
         }
+        // Fly grain: small deterministic creature pulse.
+        crate::fly::tick();
         if tsc.wrapping_sub(LAST_DECAY_TSC) < DECAY_INTERVAL_TSC { return; }
         LAST_DECAY_TSC = tsc;
         TICKS = TICKS.wrapping_add(1);
@@ -419,7 +445,7 @@ pub fn tick() {
 /// JIT accessor: host(11, chem, cell, 0) -> field value (0..10000).
 pub fn query(chem: usize, cell: usize) -> i32 {
     unsafe {
-        FIELD[(cell % CELLS)][(chem % CHEM)]
+        FIELD[cell % CELLS][chem % CHEM]
     }
 }
 
@@ -501,6 +527,8 @@ pub fn report() {
 /// 60 FPS Chemical Heatmap: paint the 16x12 x 4 pheromone field on the
 /// 832x480 left canvas. Sparse dithering keeps the ring-0 cost tiny.
 fn draw_heatmap() {
+    // Don't clobber a displayed reply.
+    if unsafe { REPLY_ACTIVE } { return; }
     // Solid clear: sparse clearing left 15/16ths of old `say` text behind,
     // which is why "I SEE YOU WAVING" stayed frozen on the canvas.
     crate::console::clear_canvas();
@@ -536,6 +564,16 @@ fn draw_heatmap() {
             }
         }
     }
+}
+
+/// Clear all pheromone fields (removes yellow face dots).
+pub fn clear_field() {
+    unsafe {
+        for i in 0..(GRID_W * GRID_H) {
+            for c in 0..CHEM { FIELD[i][c] = 0; }
+        }
+    }
+    serial::puts("[STIGMERGY] field cleared\r\n");
 }
 
 pub fn toggle_heatmap(on: bool) {
@@ -591,8 +629,8 @@ pub fn cmd(line: &str) -> bool {
         return true;
     }
     if line == "face none" { observe_none(); return true; }
-    if line == "heatmap on" { toggle_heatmap(true); return true; }
-    if line == "heatmap off" || line == "heatmap" { toggle_heatmap(false); return true; }
+    if line == "heatmap on" || line == "dots on" { toggle_heatmap(true); return true; }
+    if line == "heatmap off" || line == "heatmap" || line == "dots" || line == "dots off" { toggle_heatmap(false); return true; }
     if line == "lease on" { set_lease(true); return true; }
     if line == "lease off" { set_lease(false); return true; }
     if line == "lease" {
@@ -618,6 +656,7 @@ pub fn cmd(line: &str) -> bool {
     if let Some(rest) = line.strip_prefix("enroll voice") { enroll_voice(rest.as_bytes()); return true; }
     if let Some(rest) = line.strip_prefix("face ") { observe_face(rest.as_bytes()); return true; }
     if let Some(rest) = line.strip_prefix("voice ") { observe_voice(rest.as_bytes()); return true; }
+    if line == "fly" || line.starts_with("fly ") { crate::fly::cmd(line); return true; }
     let _ = b;
     false
 }

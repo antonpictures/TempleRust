@@ -18,7 +18,7 @@ from engine import protocol as proto  # noqa: E402
 from engine import self_model as sm  # noqa: E402
 
 SOCK = "/tmp/temple-heldout.sock"
-VERIFIER = os.path.join(ROOT, "tools", "verify_receipt.py")
+VERIFIER = os.path.join(ROOT, "target", "debug", "tool_verify_receipt")
 
 FROZEN = [
     "data/varoom-receipt-m5.jsonl",
@@ -33,7 +33,7 @@ def main() -> int:
 
     # Gate 1: standalone verifier accepts every frozen receipt without importing engine/.
     paths = [os.path.join(ROOT, p) for p in FROZEN]
-    r = subprocess.run([sys.executable, VERIFIER, *paths], capture_output=True, text=True)
+    r = subprocess.run([VERIFIER, *paths], capture_output=True, text=True)
     print(r.stdout.strip())
     results.append(("standalone_verifier_accepts_frozen_receipts", r.returncode == 0))
 
@@ -45,7 +45,7 @@ def main() -> int:
             tf.write(json.dumps(row, sort_keys=True, separators=(",", ":")) + "\n")
         tampered = tf.name
     try:
-        r2 = subprocess.run([sys.executable, VERIFIER, tampered], capture_output=True, text=True)
+        r2 = subprocess.run([VERIFIER, tampered], capture_output=True, text=True)
         results.append(("standalone_verifier_rejects_tampered_ledger", r2.returncode != 0))
     finally:
         os.unlink(tampered)
@@ -85,7 +85,7 @@ def main() -> int:
             results.append(("heldout_image_sealed", verdict["image_unchanged"] and verdict["image_sha256"] == au.RELEASE_IMAGE_SHA256))
             results.append(("heldout_ledger_chain_ok", sm.chain_ok(ledger)))
 
-            r3 = subprocess.run([sys.executable, VERIFIER, ledger], capture_output=True, text=True)
+            r3 = subprocess.run([VERIFIER, ledger], capture_output=True, text=True)
             results.append(("standalone_verifier_accepts_heldout", r3.returncode == 0))
         finally:
             if client is not None:

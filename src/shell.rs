@@ -105,10 +105,30 @@ fn read_line(buf: &mut [u8; MAX], overflow: &mut bool) -> usize {
 fn tick_frame() {
     unsafe { TICK = TICK.wrapping_add(1); }
     crate::idt::kick_watchdog();
+    // Draw mouse cursor (erase previous to avoid permanent trail)
+    let (mx, my, _) = crate::mouse::pos();
+    crate::console::draw_mouse_cursor(mx, my);
     static mut FIRST: bool = false;
+    static mut LAST_FRAME: u64 = 0;
+    // Hardware 60Hz frame: catch up on every PIT tick we missed (capped).
+    let frame_tick = crate::idt::FRAME_TICK.load(core::sync::atomic::Ordering::Relaxed);
+    let last = unsafe { LAST_FRAME };
+    let delta = frame_tick.saturating_sub(last);
+    let n = delta.min(4) as usize;
+    for _ in 0..n {
+        crate::stigmergy::tick();
+        crate::fly::tick();
+        crate::homeostasis::tick();
+    }
+    unsafe { LAST_FRAME = last + n as u64; }
+    if n > 0 && unsafe { !FIRST } { unsafe { FIRST = true; } serial::puts("[HEARTBEAT] 60Hz frame loop alive\r\n"); }
     if unsafe { TICK } % 2000 != 0 { return; }
-    crate::stigmergy::tick();
-    crate::homeostasis::tick();
+    // Fallback for when timer isn't firing (legacy path)
+    if frame_tick == 0 {
+        crate::stigmergy::tick();
+        crate::fly::tick();
+        crate::homeostasis::tick();
+    }
     if let Some(f) = crate::hooks::frame() {
         // Flight recorder: mark that a JIT frame is executing.
         if let Some((_, _, nlen)) = crate::slots::active_jit_slot() {
@@ -333,6 +353,19 @@ fn do_getmsg_cmd(cmd: &str) {
     }
 }
 fn exec(line: &str) {
+    // Rust-only live pixel diagnostic: diag_loop <latency_ms> <skew_ms> <echo 0|1> <miss 0|1> <mx> <my>
+    if line.starts_with("diag_loop ") {
+        let mut it = line.split_whitespace();
+        let _ = it.next();
+        let latency_ms: u32 = it.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+        let skew_ms: i32 = it.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+        let is_echo = it.next().and_then(|s| s.parse::<u8>().ok()).unwrap_or(0) != 0;
+        let is_miss = it.next().and_then(|s| s.parse::<u8>().ok()).unwrap_or(0) != 0;
+        let mx: i32 = it.next().and_then(|s| s.parse().ok()).unwrap_or(-1);
+        let my: i32 = it.next().and_then(|s| s.parse().ok()).unwrap_or(-1);
+        crate::time_diag::record_and_paint(latency_ms, skew_ms, is_echo, is_miss, mx, my);
+        return;
+    }
     // Quiet sensory scratch update (no JIT hex/ret spam on background ticks).
     if let Some(rest) = line.strip_prefix(",scratch ") {
         let mut parts = rest.split_whitespace();
@@ -478,6 +511,7 @@ fn exec(line: &str) {
         "maze" => { crate::presets::maze_loop(); }
         "blocks" => { crate::blockdrop::blockdrop_loop(); }
         "pong" => { crate::pong::pong_loop(); }
+        "pong fly" => { crate::pong::pong_loop_fly(); }
         "tictactoe" | "ttt" => { crate::tictactoe::tictactoe_loop(); }
         "afteregypt" | "horeb" | "god" => { crate::afteregypt::afteregypt_loop(); }
         "sprite" | "sprite demo" => {
@@ -529,7 +563,6 @@ fn exec(line: &str) {
             } else {
                 const DOC_MAX_BYTES: usize = 8192;
                 let trimmed = path.strip_prefix('/').unwrap_or(path);
-                let mut parts = trimmed.split('/').filter(|s| !s.is_empty()).peekable();
                 let mut ata = crate::drivers::ata::Ata::new();
                 match crate::fs::redsea::RedSeaFs::open(&mut ata, 88) {
                     Ok(mut fs) => {
@@ -734,7 +767,7 @@ fn exec(line: &str) {
         "gr" => {
             crate::hooks::clear_frame();
             crate::console::clear_canvas();
-            let mut dc = crate::gr::CDC::default();
+            let dc = crate::gr::CDC::default();
             // M4 verified primitives: line + circle + ellipse
             crate::gr::gr_line(&dc, 20, 20, 200, 200, 11); // Cyan diagonal
             crate::gr::gr_line(&dc, 200, 20, 20, 200, 14); // Yellow anti-diagonal
@@ -822,8 +855,10 @@ fn exec(line: &str) {
         cmd if cmd.starts_with("say ") => {
             let msg = cmd[4..].trim();
             // Stop any rotating frame hook so the reply stays on the canvas.
+            crate::fly::erase_footprint();
+            crate::stigmergy::set_reply_active(true);
             crate::hooks::clear_frame();
-            crate::console::clear_canvas();
+            crate::console::clear_banner();
             crate::console::draw_text(24, 24, "RING-0 REPLY:", crate::console::LIGHT_CYAN);
             let bytes = msg.as_bytes();
             let mut row_y = 56usize;
@@ -1390,13 +1425,170 @@ fn exec(line: &str) {
         "jit" => { console::puts("usage: jit 1+2*3\n"); }
         cmd if cmd == "time" || cmd.starts_with("dmn ")
             || cmd == "stigmergy" || cmd == "heatmap" || cmd.starts_with("heatmap ")
+            || cmd == "dots" || cmd == "dots off" || cmd == "dots on"
             || cmd.starts_with("mood ") || cmd.starts_with("lease")
+            || cmd == "fly" || cmd.starts_with("fly ")
             || cmd.starts_with("enroll slot") || cmd.starts_with("forget slot")
             || cmd.starts_with("enroll face") || cmd.starts_with("enroll voice")
             || cmd.starts_with("face ") || cmd.starts_with("voice ") => {
             crate::stigmergy::cmd(cmd);
         }
-        "clear" => console::clear(),
+        "clear" => { crate::fly::erase_footprint(); crate::stigmergy::set_reply_active(false); crate::stigmergy::clear_field(); console::clear(); }
+        cmd if cmd.starts_with("draw ") => {
+            let rest = cmd[5..].trim();
+            if rest == "clear" {
+                console::clear_canvas();
+                crate::stigmergy::set_reply_active(false);
+                console::puts("draw: cleared\n");
+            } else if rest.starts_with("line ") {
+                let mut it = rest[5..].split_whitespace().filter_map(|t| t.parse::<isize>().ok());
+                let x1 = it.next().unwrap_or(0).clamp(8, 824);
+                let y1 = it.next().unwrap_or(0).clamp(8, 704);
+                let x2 = it.next().unwrap_or(0).clamp(8, 824);
+                let y2 = it.next().unwrap_or(0).clamp(8, 704);
+                let c = it.next().map(|v| (v as u8).min(15)).unwrap_or(15);
+                if x1 != 0 || y1 != 0 || x2 != 0 || y2 != 0 {
+                    let dc = crate::gr::CDC::default();
+                    crate::gr::gr_line(&dc, x1 as i32, y1 as i32, x2 as i32, y2 as i32, c);
+                    console::puts("draw: line ok\n");
+                } else {
+                    console::puts("draw: line x1 y1 x2 y2 color\n");
+                }
+            } else if rest.starts_with("circle ") {
+                let mut it = rest[7..].split_whitespace().filter_map(|t| t.parse::<isize>().ok());
+                let cx = it.next().unwrap_or(0).clamp(8, 824);
+                let cy = it.next().unwrap_or(0).clamp(8, 704);
+                let r = it.next().unwrap_or(10).clamp(1, 200);
+                let c = it.next().map(|v| (v as u8).min(15)).unwrap_or(15);
+                let dc = crate::gr::CDC::default();
+                crate::gr::gr_circle(&dc, cx as i32, cy as i32, r as i32, c);
+                console::puts("draw: circle ok\n");
+            } else if rest.starts_with("rect ") {
+                let mut it = rest[5..].split_whitespace().filter_map(|t| t.parse::<isize>().ok());
+                let x = it.next().unwrap_or(0).clamp(8, 824);
+                let y = it.next().unwrap_or(0).clamp(8, 704);
+                let w = it.next().unwrap_or(10).clamp(1, 400);
+                let h = it.next().unwrap_or(10).clamp(1, 400);
+                let c = it.next().map(|v| (v as u8).min(15)).unwrap_or(15);
+                let dc = crate::gr::CDC::default();
+                crate::gr::gr_line(&dc, x as i32, y as i32, (x+w) as i32, y as i32, c);
+                crate::gr::gr_line(&dc, x as i32, (y+h) as i32, (x+w) as i32, (y+h) as i32, c);
+                crate::gr::gr_line(&dc, x as i32, y as i32, x as i32, (y+h) as i32, c);
+                crate::gr::gr_line(&dc, (x+w) as i32, y as i32, (x+w) as i32, (y+h) as i32, c);
+                console::puts("draw: rect ok\n");
+            } else if rest.starts_with("fill ") {
+                let mut it = rest[5..].split_whitespace().filter_map(|t| t.parse::<isize>().ok());
+                let x = it.next().unwrap_or(0).clamp(8, 824);
+                let y = it.next().unwrap_or(0).clamp(8, 704);
+                let c = it.next().map(|v| (v as u8).min(15)).unwrap_or(15);
+                let dc = crate::gr::CDC::default();
+                crate::gr::gr_flood_fill(&dc, x as i32, y as i32, c, 14);
+                console::puts("draw: fill ok\n");
+            } else if rest.starts_with("pixel ") {
+                let mut it = rest[6..].split_whitespace().filter_map(|t| t.parse::<isize>().ok());
+                let x = it.next().unwrap_or(0).clamp(8, 824);
+                let y = it.next().unwrap_or(0).clamp(8, 704);
+                let c = it.next().map(|v| (v as u8).min(15)).unwrap_or(15);
+                console::plot(x, y, c);
+                console::puts("draw: pixel ok\n");
+            } else if rest.starts_with("text ") {
+                let after = rest[5..].trim();
+                if let Some(q1) = after.find('"') {
+                    if let Some(q2) = after[q1+1..].find('"') {
+                        let x_str = after[..q1].trim();
+                        let mut it = x_str.split_whitespace().filter_map(|t| t.parse::<usize>().ok());
+                        let x = it.next().unwrap_or(24).clamp(8, 800);
+                        let y = it.next().unwrap_or(24).clamp(8, 680);
+                        let msg = &after[q1+1..q1+1+q2];
+                        // sanitize: strip control chars, cap at 40, into fixed buffer
+                        let mut buf = [0u8; 40];
+                        let mut len = 0usize;
+                        for ch in msg.bytes() {
+                            if (ch >= 32 && ch <= 126) && len < 40 {
+                                buf[len] = ch;
+                                len += 1;
+                            }
+                        }
+                        let color_str = after[q1+1+q2+1..].trim();
+                        let c = color_str.parse::<u8>().unwrap_or(15).min(15);
+                        if let Ok(s) = core::str::from_utf8(&buf[..len]) {
+                            console::draw_text(x, y, s, console::palette(c));
+                            console::puts("draw: text ok\n");
+                        } else {
+                            console::puts("draw: text bad utf8\n");
+                        }
+                    } else {
+                        console::puts("draw: text x y msg color\n");
+                    }
+                } else {
+                        console::puts("draw: text x y msg color\n");
+                }
+            } else if rest.starts_with("frame ") {
+                let sub = rest[6..].trim();
+                if sub == "off" {
+                    crate::hooks::clear_frame();
+                    crate::stigmergy::set_reply_active(false);
+                    console::clear_canvas();
+                    console::puts("draw: frame off\\n");
+                } else if sub.starts_with("demo ") {
+                    let n = sub[5..].trim().parse::<usize>().unwrap_or(1);
+                    match n {
+                        1 => { crate::hooks::set_frame(crate::presets::cube_frame as *const ()); console::puts("draw: frame demo 1 (cube)\\n"); }
+                        _ => { console::puts("draw: frame demo 1\\n"); }
+                    }
+                } else {
+                    console::puts("draw: frame off|demo 1\\n");
+                }
+            } else {
+                console::puts("draw: clear|line|circle|rect|fill|pixel|text|frame\\n");
+            }
+        }
+        cmd if cmd.starts_with("canvas ") => {
+            let rest = cmd[7..].trim();
+            if rest == "crc" {
+                let crc = console::left_canvas_crc32();
+                serial::puts("[CANVAS] crc=");
+                serial::put_hex(crc as u64);
+                serial::puts("\r\n");
+                console::puts("canvas crc ok\n");
+            } else if rest.starts_with("peek ") {
+                let mut it = rest[5..].split_whitespace();
+                let x = it.next().and_then(|t| t.parse::<isize>().ok()).unwrap_or(0);
+                let y = it.next().and_then(|t| t.parse::<isize>().ok()).unwrap_or(0);
+                if true {
+                    let c = console::peek(x, y);
+                    serial::puts("[CANVAS] peek=");
+                    serial::put_hex(c as u64);
+                    serial::puts("\r\n");
+                    console::puts("canvas peek ok\n");
+                } else {
+                    console::puts("canvas peek x y\n");
+                }
+            } else if rest.starts_with("grid") {
+                let cols = rest[4..].trim().parse::<usize>().unwrap_or(49).clamp(4, 80);
+                let rows = 24usize;
+                let cw = 816usize / cols;
+                let ch = 704usize / rows;
+                serial::puts("[CANVAS] grid ");
+                serial::put_hex(cols as u64);
+                serial::puts("x");
+                serial::put_hex(rows as u64);
+                serial::puts("\r\n");
+                for ry in 0..rows {
+                    for cx in 0..cols {
+                        let px = 8 + cx * cw + cw / 2;
+                        let py = 8 + ry * ch + ch / 2;
+                        let c = console::peek(px as isize, py as isize);
+                        serial::put_hex(c as u64);
+                    }
+                    serial::puts("\r\n");
+                }
+                serial::puts("[CANVAS] grid end\r\n");
+                console::puts("canvas grid ok\n");
+            } else {
+                console::puts("canvas crc|peek x y|grid [cols]\n");
+            }
+        }
         "about" => {
             console::puts("Temple Rust: no_std x86_64 ring-0 toy.\n");
             console::puts("Bootloader framebuffer, COM1, PS/2 poll, 8x8 font.\n");

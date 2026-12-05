@@ -44,10 +44,10 @@ def main():
                             and "PRESENCE_GATE: ALL_PASS" in run.stdout))
 
     # --- Part B: analyzer must count a logged novelty announcement ---
-    analyzer = os.path.join(ROOT, "tools", "presence_metrics.py")
+    analyzer = os.path.join(ROOT, "target", "debug", "presence_metrics")
     analyzer_ok = False
     try:
-        ar = subprocess.run([sys.executable, analyzer, "--selftest"],
+        ar = subprocess.run([analyzer, "--selftest"],
                             capture_output=True, text=True, timeout=20)
         if ar.returncode == 0:
             analyzer_ok = json.loads(ar.stdout).get("ok") is True

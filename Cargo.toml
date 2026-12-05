@@ -2,16 +2,23 @@
 name = "temple-rust"
 version = "0.1.0"
 edition = "2021"
+# src/bin/ holds both real executables and library modules (#[path]-included
+# into temple_bridge). Auto-discovery would try to build the modules as bins.
+autobins = false
 
 [dependencies]
 bootloader_api = "=0.11.17"
 bootloader = { version = "=0.11.17", optional = true }
 x86_64 = "0.16.0-rc.0"
 eframe = { version = "0.29", optional = true } # Use "0.37.0" for latest
+serde_json = { version = "1", optional = true }
+sha2 = { version = "0.11", optional = true }
+whisper-rs = { version = "0.16", optional = true, features = ["metal"] }
 
 [features]
 host-tools = ["dep:bootloader"]
-bridge = []
+bridge = ["dep:serde_json", "dep:sha2"]
+whisper = ["dep:whisper-rs", "bridge"]
 hud = ["dep:eframe"]
 
 [[bin]]
@@ -41,6 +48,87 @@ required-features = ["hud"]
 [[bin]]
 name = "unredsea"
 path = "tools/unredsea.rs"
+
+[[bin]]
+name = "fly_connectome"
+path = "src/bin/fly_connectome.rs"
+
+# Pure-Rust ports of standalone tools/engine subcommands (parallel coder slice).
+[[bin]]
+name = "overnight_logger"
+path = "src/bin/overnight_logger.rs"
+
+[[bin]]
+name = "gen_boot_greeting"
+path = "src/bin/gen_boot_greeting.rs"
+
+[[bin]]
+name = "presence_metrics"
+path = "src/bin/presence_metrics.rs"
+
+[[bin]]
+name = "tool_analyze_overnight"
+path = "src/bin/tool_analyze_overnight.rs"
+
+[[bin]]
+name = "tool_self_improve_tick"
+path = "src/bin/tool_self_improve_tick.rs"
+required-features = ["bridge"] # serde_json
+
+[[bin]]
+name = "tool_verify_receipt"
+path = "src/bin/tool_verify_receipt.rs"
+required-features = ["bridge"] # serde_json
+
+[[bin]]
+name = "web_search"
+path = "src/bin/web_search.rs"
+
+[[bin]]
+name = "voiceprint_cli"
+path = "src/bin/voiceprint_cli.rs"
+required-features = ["bridge"] # reuses engine_voiceprint (serde_json)
+
+[[bin]]
+name = "run_llm_loop"
+path = "src/bin/run_llm_loop.rs"
+required-features = ["bridge"] # serde_json + sha2
+
+[[bin]]
+name = "authorize_promote"
+path = "src/bin/authorize_promote.rs"
+required-features = ["bridge"] # serde_json + sha2
+
+[[bin]]
+name = "final_check"
+path = "src/bin/final_check.rs"
+
+[[bin]]
+name = "capture_game"
+path = "src/bin/capture_game.rs"
+
+[[bin]]
+name = "llm_bridge"
+path = "src/bin/llm_bridge.rs"
+required-features = ["bridge"] # serde_json + sha2
+
+[[bin]]
+name = "sense_bridge"
+path = "src/bin/sense_bridge.rs"
+required-features = ["bridge"] # serde_json
+
+[[bin]]
+name = "hippocampus_worker"
+path = "src/bin/hippocampus_worker.rs"
+
+[[bin]]
+name = "voice_calibrate"
+path = "src/bin/voice_calibrate.rs"
+required-features = ["bridge"] # reuses engine_voiceprint (serde_json)
+
+[[bin]]
+name = "live_ear"
+path = "src/bin/live_ear.rs"
 
 [profile.dev]
 panic = "abort"

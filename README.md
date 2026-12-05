@@ -48,7 +48,7 @@ python3 -m engine.verify_chain --replay examples/sample_verified_run/replay.json
 ```
 **Terminal 2 (AI Bridge):**
 ```bash
-python3 tools/llm_bridge.py --speak /tmp/temple-com1.sock
+./target/debug/llm_bridge --speak /tmp/temple-com1.sock
 ```
 At `[mutate] >`, type `draw a circle`, `auto 3`, `swim`, `scars`, or games like `tictactoe`, `flapbat`, `maze`, `varoom`, `blocks`, `doodle`.
 
