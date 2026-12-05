@@ -59,7 +59,7 @@
     "src/bin/engine_autonomous.rs": "66c49f8c6ed73743839428d38c742c83cab0396cd07e7e887fe3264725a5a3d1",
     "src/bin/engine_experiment.rs": "125cd51f0af3351406a4806368139cde665c3cc9badd1140823b25a4e57f0e46",
     "src/bin/engine_heldout.rs": "6e6b1b8ffbbba218ad7699965f82b46205ccd24c6b26380e90fcae2baa111e22",
-    "src/bin/engine_llm_loop.rs": "2fc6916b45a83991d257cb2b9a877609d968ba24f31560b51c0744a4d97741c2",
+    "src/bin/engine_llm_loop.rs": "645c74a3a7ee6313c9f09c015f8c0e29c89d0b6b50b3e3b1bf1c3571aee1c991",
     "src/bin/engine_multi_model_handoff.rs": "c955eb9325f84ecbc4e3d92cebb55c6910369e6c7b69b1a5022e76a346739803",
     "src/bin/engine_policy.rs": "0f6de1c491986329c547a9408ab4278232b265cddccd61b502ec411bba972c9c",
     "src/bin/engine_protocol.rs": "d6df0f5a358a74d2eccc22cbf15dab543a6367d16624aecc8c7ed11fda392bf2",
@@ -82,7 +82,7 @@
     "src/bin/retina_face.rs": "affeb34f30b00f87aef2ba148b039a837236492e514e5bef0057312a59271d37",
     "src/bin/run_llm_loop.rs": "41c6e069f77f0dbfc2e77dc812c8d854b9f32ee9cb8e46cebd7850675f0bf427",
     "src/bin/sense_bridge.rs": "16d6c94683bbc3d394e5742c0b5acf95d5c2e0faa62e1a266a95f55c79f26b88",
-    "src/bin/temple_bridge.rs": "98b36947e8d8e35ec361966955fa3d1386738e9fecaac9c53bb5196ffa91930a",
+    "src/bin/temple_bridge.rs": "00dff134a75b8e6b452c92178bad662c513cff6dab37fe5ac2b184d7564a3e36",
     "src/bin/test_reflex.rs": "677ab165b134721c7482b58be54302bdebf4c23746744a153775b017f7a5a87e",
     "src/bin/tool_analyze_overnight.rs": "bc0028c160b8aa5350525147e2ac0b073a670fc70d1600c49499c35d96d81806",
     "src/bin/tool_self_improve_tick.rs": "893ed56da6cf6e1cc73cfe44b4e1ae1a8370a57918fe88c672c44e66edb910e1",
@@ -160,5 +160,5 @@
     "tools/vad_segment_gate.rs": "b642fa687e630fdb4d97ab6dad28da853dfc6535da438df35d89690916175999"
   },
   "image_sha256": "c87ecb5d4166847958e7cf9cffeb731c55c5ad6c55879fe2d929e0cde70549ed",
-  "snapshot_sha256": "6954197a54ac458615bb4d2698817b03772491a2b30912cd7e7743f4399ccf13"
+  "snapshot_sha256": "6dfcaf402a9f6544b8335797fa53098082e5439ea0bbb7654b8583acd35f129e"
 }

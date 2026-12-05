@@ -68,6 +68,7 @@ Rules:
   - Source must be <= 512 ASCII bytes (compiled machine code <= 2048 bytes) and contain no string literals.
   - Keep framebuffer output and the final return value IDENTICAL to the baseline across all `arg` inputs.
   - Real optimizations include hoisting loop-invariant expressions out of inner pixel loops into outer scanline loops, or replacing contiguous pixel loops with `host(3,x0,y,x1,color)` spans while keeping the exact same pixel sum.
+  - Optimization example: `y=0;while(y<64){w=y/4;x=0;while(x<64){host(0,x,y,w&15);x=x+1;}y=y+1;}` -- `w=y/4` is loop-invariant, so compute it once per y, never inside x.
   - Output exactly one raw HolyRust program, nothing else."#;
 
 impl OllamaClient {

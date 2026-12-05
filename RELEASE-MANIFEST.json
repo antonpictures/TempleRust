@@ -56,7 +56,7 @@
     "src/bin/retina_face.rs": "affeb34f30b00f87aef2ba148b039a837236492e514e5bef0057312a59271d37",
     "src/bin/run_llm_loop.rs": "41c6e069f77f0dbfc2e77dc812c8d854b9f32ee9cb8e46cebd7850675f0bf427",
     "src/bin/sense_bridge.rs": "16d6c94683bbc3d394e5742c0b5acf95d5c2e0faa62e1a266a95f55c79f26b88",
-    "src/bin/temple_bridge.rs": "98b36947e8d8e35ec361966955fa3d1386738e9fecaac9c53bb5196ffa91930a",
+    "src/bin/temple_bridge.rs": "00dff134a75b8e6b452c92178bad662c513cff6dab37fe5ac2b184d7564a3e36",
     "src/bin/test_reflex.rs": "677ab165b134721c7482b58be54302bdebf4c23746744a153775b017f7a5a87e",
     "src/bin/voiceprint_cli.rs": "0e6e717d37b94b06101db7e9e3964372f0adae9e5a493da0fe7ebaf718b60c92",
     "src/bin/web_search.rs": "d3a926e6f074150ddfaf9ae188f6ebea561233620250d88d8399bd750f4772cb",
@@ -131,5 +131,5 @@
   "prior_tictactoe_image_sha256": "b28dd337db48ce1bf837ed82379dadc7075f4ad3fee65b1f9170561c34e10c50",
   "prior_varoom_image_sha256": "1ae75b7e4457a0bd13bcc3c76701b86c549c3bde0d9b5688f1bf50616ceda9df",
   "schema": "templerust.release/v8.8",
-  "snapshot_sha256": "14c85de3fa795df4f65c3794745e334b321bb1c0e03c88b5e0fb45967fefd717"
+  "snapshot_sha256": "acf8fa56d0b5bcf24ed3c03d74e0c7852958dba356171a655f50ead52752c3c7"
 }

@@ -282,6 +282,7 @@ two arguments: save <name> <code>. Do NOT wrap args in quotes.
 Valid draw example (circle):
   jit i=0;while(i<256){host(0,320+(host(6,i,0,0)*80)/128,240+(host(5,i,0,0)*80)/128,10);i=i+1;}0
 
+  - Optimization example: `y=0;while(y<64){w=y/4;x=0;while(x<64){host(0,x,y,w&15);x=x+1;}y=y+1;}` -- `w=y/4` is loop-invariant, so compute it once per y, never inside x.
 Rules: reply with exactly one command, no explanation, code <400 chars.
 If the user asks a question or chats, reply with: say <short UPPERCASE ANSWER>
 If the user asks to draw/animate/teach, reply with save/jit/patch code.
