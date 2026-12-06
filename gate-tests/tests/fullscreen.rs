@@ -95,3 +95,10 @@ fn shell_draw_clamps_to_full_canvas() {
         assert!(src.contains(required), "shell.rs missing full-canvas clamp {:?}", required);
     }
 }
+
+#[test]
+fn fly_reaches_full_canvas_width() {
+    let src = fs::read_to_string(repo_root().join("src/fly.rs")).unwrap();
+    assert!(src.contains("const X_MAX: i32 = 1272;"), "fly still clipped at the old 820 pane");
+    assert!(!src.contains("const X_MAX: i32 = 820;"), "stale 820 fly bound");
+}

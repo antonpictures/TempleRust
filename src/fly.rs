@@ -10,8 +10,11 @@ const MOT: usize = 6;
 const L0: usize = 8;
 const M0: usize = 24;
 
+// The fly lives on the full 1280x720 framebuffer canvas (x 8..1272,
+// y 8..700 above the 20px dock). The old 820 limit was a leftover from the
+// split-pane layout and silently clamped every right-side corner target.
 const X_MIN: i32 = 12;
-const X_MAX: i32 = 820;
+const X_MAX: i32 = 1272;
 const Y_MIN: i32 = 12;
 const Y_MAX: i32 = 700;
 

@@ -5789,6 +5789,8 @@ fn main() {
                         if let Ok(mut s) = stream_lock.lock() {
                             let _ = writeln!(s, "{}", cmd);
                             let _ = s.flush();
+                            println!("[FLY] sent: {}", cmd);
+                            daemon_log(&format!("[FLY] sent: {}", cmd));
                         }
                     }
                     println!("[FLY] resolved '{}' -> target {} {} (seek on)", target, tx, ty);
