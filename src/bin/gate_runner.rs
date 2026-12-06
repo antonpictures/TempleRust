@@ -12,7 +12,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
 
-const IMG_SHA: &str = "4f58b59cf185ccb699307ad39666b82054c1b1be707a0b520d14b5df150679c4";
+const IMG_SHA: &str = "63cb9d3b8eaf4a959e301344c084cf9ca2fba788e2069f0ae53a2136acd38d15";
 const LOCK_DIR: &str = "/tmp/temple-verify.lock";
 const IMG: &str = "target/temple-rust.img";
 

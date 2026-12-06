@@ -16,14 +16,25 @@ fn main() {
     let img = root.join("target").join("temple-rust.img");
     if !img.is_file() {
         // Build only when missing, exactly like run.sh.
-        let ok = Command::new("cargo").arg("kernel").status().map(|s| s.success()).unwrap_or(false);
+        // Reproducible kernel build: incremental compilation can change codegen
+        // between runs, which changes the sealed image hash.
+        std::env::set_var("CARGO_INCREMENTAL", "0");
+        let ok = Command::new("cargo")
+            .args(["build", "--target", "x86_64-unknown-none", "--bin", "temple-rust"])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
         if !ok {
-            eprintln!("[temple_launch] cargo kernel failed");
+            eprintln!("[temple_launch] kernel build failed");
             std::process::exit(1);
         }
-        let ok = Command::new("cargo").args(["+nightly", "image"]).status().map(|s| s.success()).unwrap_or(false);
+        let ok = Command::new("cargo")
+            .args(["+nightly", "run", "--quiet", "--bin", "make_image", "--features", "host-tools"])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
         if !ok {
-            eprintln!("[temple_launch] cargo +nightly image failed");
+            eprintln!("[temple_launch] image build failed");
             std::process::exit(1);
         }
     }
