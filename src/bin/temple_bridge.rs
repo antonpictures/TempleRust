@@ -964,7 +964,7 @@ fn voice_identity(wav: Option<&str>) -> Option<(bool, f64, f64)> {
     let profile = voiceprint_path();
     if !profile.exists() { return None; }
     let profile_s = profile.to_string_lossy().to_string();
-    let thr = env::var("TEMPLE_VOICE_THRESHOLD").unwrap_or_else(|_| "0.8".into());
+    let thr = env::var("TEMPLE_VOICE_THRESHOLD").unwrap_or_else(|_| "1.2".into());
     let out = run_voiceprint(&["compare", wav, "--path", &profile_s, "--threshold", &thr])?;
     let distance = json_float_field(&out, "distance")?;
     let threshold = json_float_field(&out, "threshold")?;
@@ -1598,6 +1598,9 @@ fn capture_vision_jpeg() -> Option<Vec<u8>> {
 // ---- Stigmergic live hardware: quantized retina/cochlea -> ring-0 arena ----
 
 static LAST_FACE_VEC: Mutex<Option<Vec<i32>>> = Mutex::new(None);
+/// Bumped every time LAST_FACE_VEC is refreshed, so enrollment can wait for a
+/// fresh frame instead of racing the sense daemon on the camera.
+static LAST_FACE_GEN: AtomicI64 = AtomicI64::new(0);
 
 // Bonsai bridge line: (text, expiry_ms). Injected into LFM3's system prompt
 // for exactly one turn, then cleared. Mirrors Sifta's bridgeContext/nudge.
@@ -1937,11 +1940,76 @@ fn web_search(query: &str) -> String {
     if parts.is_empty() { String::new() } else { parts.join(" | ") }
 }
 
-fn stig_face_seen(stream_lock: &Arc<Mutex<UnixStream>>, x: i32, y: i32, jitter: i32, vec: &[i32]) {
+fn stig_face_seen(stream_lock: &Arc<Mutex<UnixStream>>, x: i32, y: i32, jitter: i32, vec: &[i32]) -> String {
     ABSENCE.lock().unwrap().seen(now_ms());
     let nums = vec.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(" ");
     let out = stig_send(stream_lock, &format!("face {} {} {} {}", x, y, jitter, nums));
     daemon_log(&out);
+    out
+}
+
+/// Parse a `key=0x...` field from a kernel serial line.
+fn parse_hex_i32(s: &str, key: &str) -> Option<i32> {
+    parse_hex_field(s, key).map(|v| v as i32)
+}
+
+fn sifta_log_dir() -> PathBuf {
+    PathBuf::from(env::var("HOME").unwrap_or_else(|_| ".".into())).join(".sifta-logs")
+}
+
+/// Calibration telemetry: one line per face frame so thresholds can be set
+/// from real owner/stranger distributions instead of guesses.
+fn log_face_dist(out: &str) {
+    let label = if out.contains("label=OWNER") { "OWNER" }
+        else if out.contains("label=STRANGER") { "STRANGER" }
+        else if out.contains("label=FRIEND") { "FRIEND" }
+        else if out.contains("label=NO_TEMPLATE") { "NO_TEMPLATE" }
+        else { "UNKNOWN" };
+    let d1 = parse_hex_i32(out, "dist=").unwrap_or(-1);
+    let d2 = parse_hex_i32(out, "d2=").unwrap_or(-1);
+    let locked = parse_hex_i32(out, "lock=").unwrap_or(0);
+    let confident = d1 >= 0 && d1 <= 2200 && (d2 < 0 || d2.saturating_sub(d1) >= 350);
+    let line = format!("{} {} {} {} {} {}\n", now_millis(), label, d1, d2, confident as u8, locked);
+    let path = sifta_log_dir().join("face-dist.log");
+    if let Some(parent) = path.parent() { let _ = fs::create_dir_all(parent); }
+    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = f.write_all(line.as_bytes());
+    }
+}
+
+static LAST_FACE_LEARN_MS: AtomicI64 = AtomicI64::new(0);
+static LAST_VOICE_LEARN_MS: AtomicI64 = AtomicI64::new(0);
+
+/// Host-side learning for faces: only a locked, confident OWNER frame that
+/// clears the kernel's tighter learning distance is sent. The kernel gates
+/// again (distance, margin, lock, rate limit, index-0 immutability).
+fn maybe_learn_face(stream_lock: &Arc<Mutex<UnixStream>>, out: &str, vec: &[i32]) {
+    if !out.contains("label=OWNER") || parse_hex_i32(out, "lock=") != Some(1) { return; }
+    let d1 = parse_hex_i32(out, "dist=").unwrap_or(i32::MAX);
+    let d2 = parse_hex_i32(out, "d2=").unwrap_or(i32::MAX);
+    if d1 > 1200 { return; }
+    if d2 != i32::MAX && d2.saturating_sub(d1) < 350 { return; }
+    let now = now_millis();
+    if now.saturating_sub(LAST_FACE_LEARN_MS.load(Ordering::Relaxed)) < 5000 { return; }
+    LAST_FACE_LEARN_MS.store(now, Ordering::Relaxed);
+    let nums = vec.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(" ");
+    let resp = stig_send(stream_lock, &format!("face learn {}", nums));
+    daemon_log(&resp);
+    if resp.contains("ok=1") { if let Some(s) = vault_add_learned(0, "face", vec) { daemon_log(&s); } }
+}
+
+/// Voice learning is two-factor: the voice must match AND the face must
+/// currently say OWNER, so a TV voice never teaches the model.
+fn maybe_learn_voice(stream_lock: &Arc<Mutex<UnixStream>>, out: &str, vec: &[i32]) {
+    if !out.contains("verdict=OWNER") { return; }
+    if STIG_LABEL.load(Ordering::Relaxed) != 1 { return; }
+    let now = now_millis();
+    if now.saturating_sub(LAST_VOICE_LEARN_MS.load(Ordering::Relaxed)) < 5000 { return; }
+    LAST_VOICE_LEARN_MS.store(now, Ordering::Relaxed);
+    let nums = vec.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(" ");
+    let resp = stig_send(stream_lock, &format!("voice learn {}", nums));
+    daemon_log(&resp);
+    if resp.contains("ok=1") { if let Some(s) = vault_add_learned(0, "voice", vec) { daemon_log(&s); } }
 }
 
 fn stig_face_missed(stream_lock: &Arc<Mutex<UnixStream>>) {
@@ -2040,6 +2108,36 @@ fn stig_capture_voice() -> Option<Vec<i32>> {
     let v = engine_voiceprint::scaled_vec(&fs.mean, s);
     if v.len() < 26 { return None; }
     Some(v)
+}
+
+/// Capture N face poses for enrollment. The sense daemon owns the camera, so
+/// we wait for its next fresh frame after prompting, rather than opening
+/// ffmpeg a second time (which races on the single avfoundation device).
+fn capture_face_poses(n: usize) -> Vec<Vec<i32>> {
+    let prompts = [
+        "look straight at the camera",
+        "turn your head LEFT, keep your face in frame",
+        "turn your head RIGHT, keep your face in frame",
+        "tilt slightly / let the screen light your face",
+    ];
+    let mut out: Vec<Vec<i32>> = Vec::new();
+    for i in 0..n {
+        println!("[ENROLL] pose {}/{}: {} (2 s)", i + 1, n, prompts[i.min(prompts.len() - 1)]);
+        thread::sleep(Duration::from_millis(2000));
+        let start = LAST_FACE_GEN.load(Ordering::Relaxed);
+        let deadline = now_millis() + 8000;
+        while now_millis() < deadline {
+            if LAST_FACE_GEN.load(Ordering::Relaxed) != start {
+                if let Some(v) = LAST_FACE_VEC.lock().unwrap().clone() { out.push(v); }
+                break;
+            }
+            thread::sleep(Duration::from_millis(150));
+        }
+    }
+    if out.is_empty() {
+        if let Some((_, _, v)) = stig_capture_face() { out.push(v); }
+    }
+    out
 }
 
 fn last_json_string(s: &str, key: &str) -> Option<String> {
@@ -2782,7 +2880,7 @@ fn run_auto(steps: &[presence::AutoStep]) {
 // ---- Rust-native biometric vault (replaces tools/biometric_vault.py) ----
 const VAULT_DIMS_FACE: usize = 32;
 const VAULT_DIMS_VOICE: usize = 26;
-const VAULT_MAX_SAMPLES: usize = 3;
+const VAULT_MAX_SAMPLES: usize = 8;
 
 fn vault_path() -> PathBuf {
     if let Ok(p) = env::var("TEMPLE_BIOMETRIC_VAULT") { return PathBuf::from(p); }
@@ -2799,10 +2897,11 @@ fn vault_load() -> serde_json::Value {
             if d.get("face").is_none() { d["face"] = serde_json::json!([]); }
             if d.get("voice").is_none() { d["voice"] = serde_json::json!([]); }
             if d.get("slots").is_none() { d["slots"] = serde_json::json!({}); }
+            if d.get("learned").is_none() { d["learned"] = serde_json::json!({}); }
             return d;
         }
     }
-    serde_json::json!({"version":1,"face":[],"voice":[],"slots":{}})
+    serde_json::json!({"version":1,"face":[],"voice":[],"slots":{},"learned":{}})
 }
 
 fn vault_save(d: &serde_json::Value) {
@@ -2858,8 +2957,22 @@ fn vault_digest(d: &serde_json::Value) -> String {
     slots_canon.sort_by(|a,b| a.0.cmp(&b.0));
     let mut slots_map = serde_json::Map::new();
     for (k,v) in slots_canon { slots_map.insert(k, v); }
+    // Learned gallery snapshots are part of the vault's identity: deleting
+    // them is the rollback path for a bad learning session.
+    let mut learned_map = serde_json::Map::new();
+    if let Some(learned) = d.get("learned").and_then(|v| v.as_object()) {
+        let mut keys: Vec<&String> = learned.keys().collect();
+        keys.sort();
+        for k in keys {
+            let s = &learned[k];
+            learned_map.insert(k.clone(), serde_json::json!({
+                "face": s.get("face").cloned().unwrap_or(serde_json::json!([])),
+                "voice": s.get("voice").cloned().unwrap_or(serde_json::json!([]))
+            }));
+        }
+    }
     let canon = serde_json::json!({
-        "face": face, "voice": voice, "slots": slots_map
+        "face": face, "voice": voice, "slots": slots_map, "learned": learned_map
     });
     let json_str = serde_json::to_string(&canon).unwrap_or_default();
     let mut hasher = Sha256::new();
@@ -3034,52 +3147,85 @@ fn vault_add(kind: &str, vec: &[i32]) -> Option<String> {
     vault_run(&["add", kind, &nums])
 }
 
-/// Push stored mean templates back into the RAM-only ring-0 vault after boot.
+fn vault_add_learned(slot: usize, kind: &str, vec: &[i32]) -> Option<String> {
+    let mut d = vault_load();
+    if d.get("learned").is_none() { d["learned"] = serde_json::json!({}); }
+    let samples = {
+        let obj = d.get_mut("learned")?.as_object_mut()?;
+        let s = obj.entry(slot.to_string()).or_insert(serde_json::json!({}));
+        if s.get(kind).is_none() { s[kind] = serde_json::json!([]); }
+        let arr = s.get_mut(kind)?.as_array_mut()?;
+        arr.push(serde_json::json!(vec));
+        if arr.len() > VAULT_MAX_SAMPLES { arr.remove(0); }
+        arr.len()
+    };
+    vault_save(&d);
+    let digest = vault_digest(&d);
+    Some(serde_json::json!({
+        "learned": kind, "slot": slot, "samples": samples, "sha256": digest
+    }).to_string())
+}
+
+/// Push every stored sample back into the RAM-only ring-0 gallery after boot.
+/// Each vault sample is replayed as its own `enroll` (append), never a mean:
+/// the gallery is a set of poses, not one averaged face.
 fn vault_replay(stream_lock: &Arc<Mutex<UnixStream>>) {
     // Gates boot the bridge with TEMPLE_TEST_MODE=1. They must stay
     // deterministic: no dependency on the owner's live vault file and no
     // extra COM1 traffic before the handshake. Boot replay is a live-only
     // feature; the verify gate exercises its vector separately.
     if env::var("TEMPLE_TEST_MODE").map(|v| v == "1").unwrap_or(false) { return; }
-    // r19b: OWNER slot 0 first. r18's friend-slot-only replay left ring-0 with
-    // NO_TEMPLATE on every boot, so no absence timer, no gold trail, no wake.
-    if let Some(show) = vault_show() {
-        let nf = stig_json_int(&show, "face_samples").unwrap_or(0);
-        let nv = stig_json_int(&show, "voice_samples").unwrap_or(0);
-        if nf > 0 {
-            if let Some(v) = stig_json_vec_key(&show, "face_vec") {
-                let nums = v.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(" ");
-                let out = stig_send(stream_lock, &format!("enroll face {}", nums));
-                daemon_log(&out);
-            }
-        }
-        if nv > 0 {
-            if let Some(v) = stig_json_vec_key(&show, "voice_vec") {
-                let nums = v.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(" ");
-                let out = stig_send(stream_lock, &format!("enroll voice {}", nums));
-                daemon_log(&out);
-            }
-        }
-        println!("[VAULT] owner replayed face={} voice={} sha={}", nf, nv,
-                 json_field(&show, "sha256").unwrap_or_default());
-    }
-    // Friend slots 1..3 keep their own replay path.
-    let Some(lines) = vault_run(&["replay"]) else { return; };
+    let d = vault_load();
     let mut count = 0usize;
-    for line in lines.lines() {
-        let parts: Vec<&str> = line.split_whitespace().collect();
-        if parts.len() != 4 || parts[0] == "SHA" { continue; }
-        let nums = parts[3].split(',').filter_map(|x| x.parse::<i32>().ok())
-            .map(|x| x.to_string()).collect::<Vec<_>>().join(" ");
-        if nums.is_empty() { continue; }
-        let cmd = format!("enroll slot {} {} {} {}", parts[0], parts[1], parts[2], nums);
-        let out = stig_send(stream_lock, &cmd);
-        daemon_log(&out);
-        count += 1;
+    for kind in ["face", "voice"] {
+        if let Some(arr) = d.get(kind).and_then(|v| v.as_array()) {
+            for s in arr {
+                let Some(v) = s.as_array() else { continue };
+                let nums = v.iter().filter_map(|x| x.as_i64())
+                    .map(|x| x.to_string()).collect::<Vec<_>>().join(" ");
+                if nums.is_empty() { continue; }
+                let out = stig_send(stream_lock, &format!("enroll {} {}", kind, nums));
+                daemon_log(&out);
+                count += 1;
+            }
+        }
     }
-    println!("[VAULT] replayed {} friend slot vectors sha={}", count,
-             lines.lines().find(|l| l.starts_with("SHA "))
-                  .and_then(|l| l.split_whitespace().nth(1)).unwrap_or(""));
+    // Learned templates replay as templates too. Deleting the "learned"
+    // section is the rollback for a bad session.
+    if let Some(learned) = d.get("learned").and_then(|v| v.as_object()) {
+        let mut keys: Vec<&String> = learned.keys().collect();
+        keys.sort();
+        for k in keys {
+            for kind in ["face", "voice"] {
+                if let Some(arr) = learned[k].get(kind).and_then(|v| v.as_array()) {
+                    for s in arr {
+                        let Some(v) = s.as_array() else { continue };
+                        let nums = v.iter().filter_map(|x| x.as_i64())
+                            .map(|x| x.to_string()).collect::<Vec<_>>().join(" ");
+                        if nums.is_empty() { continue; }
+                        let out = stig_send(stream_lock, &format!("enroll {} {}", kind, nums));
+                        daemon_log(&out);
+                        count += 1;
+                    }
+                }
+            }
+        }
+    }
+    // Friend slots 1..3 keep their own replay path (slot 0 already replayed).
+    if let Some(lines) = vault_run(&["replay"]) {
+        for line in lines.lines() {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if parts.len() != 4 || parts[0] == "SHA" || parts[0] == "0" { continue; }
+            let nums = parts[3].split(',').filter_map(|x| x.parse::<i32>().ok())
+                .map(|x| x.to_string()).collect::<Vec<_>>().join(" ");
+            if nums.is_empty() { continue; }
+            let cmd = format!("enroll slot {} {} {} {}", parts[0], parts[1], parts[2], nums);
+            let out = stig_send(stream_lock, &cmd);
+            daemon_log(&out);
+            count += 1;
+        }
+    }
+    println!("[VAULT] replayed {} template vectors sha={}", count, vault_digest(&d));
 }
 
 fn vault_show() -> Option<String> { vault_run(&["show"]) }
@@ -3129,34 +3275,36 @@ fn stigmergy_console_cmd(goal: &str, stream_lock: &Arc<Mutex<UnixStream>>) {
             println!("[STIGMERGY] host_last_known={} age_ms={} stable={}", known_name, age_ms, debounced_stig_label());
         }
         "enroll face" => {
-            // r19b: reuse the daemon's most recent successful frame. Grabbing
-            // the camera a second time races ffmpeg against the 3 s sense
-            // daemon on the single avfoundation device and made enrollment
-            // fail intermittently ("face capture failed").
-            let vec = LAST_FACE_VEC.lock().unwrap().clone()
-                .or_else(|| stig_capture_face().map(|(_, _, v)| v));
-            if let Some(vec) = vec {
-                if let Some(saved) = vault_add("face", &vec) {
-                    println!("[VAULT] {}", saved);
-                    if let Some(mean) = stig_json_vec(&saved) {
-                        let nums = mean.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(" ");
-                        let out = stig_send(stream_lock, &format!("enroll face {}", nums));
-                        print!("{}", out);
-                    }
+            // Capture all poses, append each to the gallery, store each sample
+            // separately in the vault (never a mean).
+            let poses = capture_face_poses(4);
+            if poses.is_empty() {
+                println!("[STIGMERGY] face capture failed");
+            } else {
+                for vec in &poses {
+                    if let Some(saved) = vault_add("face", vec) { println!("[VAULT] {}", saved); }
+                    let nums = vec.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(" ");
+                    let out = stig_send(stream_lock, &format!("enroll face {}", nums));
+                    print!("{}", out);
                 }
-            } else { println!("[STIGMERGY] face capture failed"); }
+                println!("[ENROLL] enrolled {} face poses", poses.len());
+            }
         }
         "enroll voice" => {
-            if let Some(vec) = stig_capture_voice() {
-                if let Some(saved) = vault_add("voice", &vec) {
-                    println!("[VAULT] {}", saved);
-                    if let Some(mean) = stig_json_vec(&saved) {
-                        let nums = mean.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(" ");
-                        let out = stig_send(stream_lock, &format!("enroll voice {}", nums));
-                        print!("{}", out);
-                    }
+            let mut enrolled = 0usize;
+            for i in 0..3 {
+                println!("[ENROLL] voice {}/3: say \"George, I am your owner\"", i + 1);
+                thread::sleep(Duration::from_millis(1200));
+                if let Some(vec) = stig_capture_voice() {
+                    if let Some(saved) = vault_add("voice", &vec) { println!("[VAULT] {}", saved); }
+                    let nums = vec.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(" ");
+                    let out = stig_send(stream_lock, &format!("enroll voice {}", nums));
+                    print!("{}", out);
+                    enrolled += 1;
                 }
-            } else { println!("[STIGMERGY] voice capture failed"); }
+            }
+            if enrolled == 0 { println!("[STIGMERGY] voice capture failed"); }
+            else { println!("[ENROLL] enrolled {} voice samples", enrolled); }
         }
         "vlookup" => {
             if let Some(show) = vault_show() { println!("[VAULT] {}", show); }
@@ -3169,6 +3317,7 @@ fn stigmergy_console_cmd(goal: &str, stream_lock: &Arc<Mutex<UnixStream>>) {
                 let jitter = prev.map(|p| p.iter().zip(vec.iter()).map(|(a, b)| (a - b).abs()).sum::<i32>() / 32)
                     .unwrap_or(8);
                 *LAST_FACE_VEC.lock().unwrap() = Some(vec.clone());
+                LAST_FACE_GEN.fetch_add(1, Ordering::Relaxed);
                 stig_face_seen(stream_lock, x, y, jitter, &vec);
             } else {
                 stig_face_missed(stream_lock);
@@ -3552,7 +3701,10 @@ fn stigmergy_daemon(stream_lock: Arc<Mutex<UnixStream>>) {
             let jitter = prev.map(|p| p.iter().zip(vec.iter()).map(|(a, b)| (a - b).abs()).sum::<i32>() / 32)
                 .unwrap_or(8);
             *LAST_FACE_VEC.lock().unwrap() = Some(vec.clone());
-            stig_face_seen(&stream_lock, x, y, jitter, &vec);
+            LAST_FACE_GEN.fetch_add(1, Ordering::Relaxed);
+            let out = stig_face_seen(&stream_lock, x, y, jitter, &vec);
+            log_face_dist(&out);
+            maybe_learn_face(&stream_lock, &out, &vec);
         } else {
             stig_face_missed(&stream_lock);
         }
@@ -3560,6 +3712,7 @@ fn stigmergy_daemon(stream_lock: Arc<Mutex<UnixStream>>) {
             let nums = vec.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(" ");
             let out = stig_send(&stream_lock, &format!("voice {}", nums));
             daemon_log(&out);
+            maybe_learn_voice(&stream_lock, &out, &vec);
         }
     }
 }

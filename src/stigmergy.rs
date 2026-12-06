@@ -24,18 +24,41 @@ pub const CHEM_FRIEND: usize = 4;
 pub const MAX_SLOTS: usize = 4;
 pub const LABEL_FRIEND: u8 = 3;
 
+/// Poses per slot. 8 face templates covers front/left/right/tilt/lighting;
+/// 4 voice templates covers normal/quiet/loud/far.
+pub const FACE_TEMPLATES: usize = 8;
+pub const VOICE_TEMPLATES: usize = 4;
+
+/// Online-learning gates. LEARN_DIST is deliberately tighter than the
+/// recognition threshold: a stranger is never learned.
+pub const LEARN_DIST_FACE: i32 = 1200;
+pub const LEARN_DIST_VOICE: i32 = 250;
+pub const LEARN_MARGIN_FACE: i32 = 350;
+pub const LEARN_MARGIN_VOICE: i32 = 120;
+/// DECAY ticks are ~50 ms each, so 20 ticks = one learned update per second.
+pub const LEARN_RATE_TICKS: u64 = 20;
+pub const EMA_SHIFT_FACE: i32 = 4;  // 1/16
+pub const EMA_SHIFT_VOICE: i32 = 5; // 1/32, voice is security-critical
+
 #[derive(Clone, Copy)]
 pub struct BioSlot {
     pub enrolled: u8,
     pub authority: u8,
     pub name: [u8; 12],
-    pub face: [i16; FACE_DIM],
-    pub voice: [i16; VOICE_DIM],
+    pub face: [[i16; FACE_DIM]; FACE_TEMPLATES],
+    pub face_n: u8,
+    pub voice: [[i16; VOICE_DIM]; VOICE_TEMPLATES],
+    pub voice_n: u8,
+    pub face_age: [u32; FACE_TEMPLATES],
+    pub voice_age: [u32; VOICE_TEMPLATES],
 }
 
 pub const EMPTY_SLOT: BioSlot = BioSlot {
     enrolled: 0, authority: 0, name: [0; 12],
-    face: [0; FACE_DIM], voice: [0; VOICE_DIM],
+    face: [[0; FACE_DIM]; FACE_TEMPLATES], face_n: 0,
+    voice: [[0; VOICE_DIM]; VOICE_TEMPLATES], voice_n: 0,
+    face_age: [0; FACE_TEMPLATES],
+    voice_age: [0; VOICE_TEMPLATES],
 };
 
 pub const FACE_DIM: usize = 32;
@@ -108,9 +131,18 @@ const DRAW_INTERVAL_TSC: u64 = 16_000_000; // ~60 FPS chemical heatmap
 
 #[inline(always)]
 fn rdtsc64() -> u64 {
-    let lo: u32; let hi: u32;
-    unsafe { core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi, options(nostack)); }
-    ((hi as u64) << 32) | (lo as u64)
+    #[cfg(target_arch = "x86_64")]
+    {
+        let lo: u32; let hi: u32;
+        unsafe { core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi, options(nostack)); }
+        ((hi as u64) << 32) | (lo as u64)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        // Host test builds (e.g. aarch64) only exercise the pure gallery
+        // logic; there is no Ring-0 TSC to read.
+        0
+    }
 }
 
 #[inline(always)]
@@ -155,6 +187,132 @@ fn l1(a: &[i16], b: &[i16]) -> i32 {
     d
 }
 
+// ---- Gallery primitives (pure, testable without hardware) ----
+
+#[inline]
+fn tmpl(slot: &BioSlot, i: usize, face: bool) -> &[i16] {
+    if face { &slot.face[i][..] } else { &slot.voice[i][..] }
+}
+
+pub fn template_count(slot: &BioSlot, face: bool) -> usize {
+    (if face { slot.face_n } else { slot.voice_n }) as usize
+}
+
+/// Min L1 over a slot's templates. `i32::MAX` when nothing is enrolled.
+pub fn template_dist(slot: &BioSlot, probe: &[i16], face: bool) -> i32 {
+    let n = template_count(slot, face);
+    let mut best = i32::MAX;
+    for i in 0..n {
+        let d = l1(probe, tmpl(slot, i, face));
+        if d < best { best = d; }
+    }
+    best
+}
+
+/// `(slot, d1, d2)`. d1 is the best template over all slots; d2 is the best
+/// of the *other* slots, so the margin is about identity, not pose.
+pub fn gallery_best(slots: &[BioSlot; MAX_SLOTS], probe: &[i16], face: bool) -> (usize, i32, i32) {
+    let bit: u8 = if face { 1 } else { 2 };
+    let mut best = MAX_SLOTS;
+    let mut d1 = i32::MAX;
+    let mut d2 = i32::MAX;
+    for i in 0..MAX_SLOTS {
+        if slots[i].enrolled & bit == 0 { continue; }
+        let d = template_dist(&slots[i], probe, face);
+        if d < d1 { d2 = d1; d1 = d; best = i; }
+        else if d < d2 { d2 = d; }
+    }
+    (best, d1, d2)
+}
+
+/// Append a template. When the gallery is full, replace the most redundant
+/// template among indices 1..n. Index 0 (the original enrollment) is never
+/// replaced here.
+pub fn append_template(slot: &mut BioSlot, v: &[i16], face: bool) -> bool {
+    let cap = if face { FACE_TEMPLATES } else { VOICE_TEMPLATES };
+    let dim = if face { FACE_DIM } else { VOICE_DIM };
+    if v.len() < dim { return false; }
+    let n = template_count(slot, face);
+    if n < cap {
+        if face {
+            for i in 0..FACE_DIM { slot.face[n][i] = v[i]; }
+            slot.face_n += 1;
+            slot.face_age[n] = 0;
+        } else {
+            for i in 0..VOICE_DIM { slot.voice[n][i] = v[i]; }
+            slot.voice_n += 1;
+            slot.voice_age[n] = 0;
+        }
+        return true;
+    }
+    if n < 2 { return false; }
+    let mut worst = 1usize;
+    let mut worst_sum = -1i64;
+    for j in 1..n {
+        let mut sum = 0i64;
+        for k in 0..n {
+            if k != j { sum += l1(tmpl(slot, j, face), tmpl(slot, k, face)) as i64; }
+        }
+        if sum > worst_sum { worst_sum = sum; worst = j; }
+    }
+    if face {
+        for i in 0..FACE_DIM { slot.face[worst][i] = v[i]; }
+        slot.face_age[worst] = 0;
+    } else {
+        for i in 0..VOICE_DIM { slot.voice[worst][i] = v[i]; }
+        slot.voice_age[worst] = 0;
+    }
+    true
+}
+
+/// Gate every learned write. `locked` is OWNER_LOCKED (face AND voice agreed
+/// this session); the host additionally requires a matching label.
+pub fn learn_allowed(slot: usize, d1: i32, d2: i32, locked: bool,
+                     last_tick: u64, now_tick: u64, face: bool) -> bool {
+    if slot != 0 { return false; }
+    let max_d = if face { LEARN_DIST_FACE } else { LEARN_DIST_VOICE };
+    let margin = if face { LEARN_MARGIN_FACE } else { LEARN_MARGIN_VOICE };
+    if d1 > max_d { return false; }
+    if d2 != i32::MAX && d2 - d1 < margin { return false; }
+    if !locked { return false; }
+    if now_tick.saturating_sub(last_tick) < LEARN_RATE_TICKS { return false; }
+    true
+}
+
+/// Apply one gated learned frame. Very close frames EMA the nearest template
+/// (never index 0); novel poses append; a full gallery replaces the most
+/// redundant learned template.
+pub fn learn_into(slot: &mut BioSlot, probe: &[i16], face: bool, now_tick: u64) -> bool {
+    if template_count(slot, face) == 0 { return false; }
+    let n = template_count(slot, face);
+    let mut k = 0usize;
+    let mut best = i32::MAX;
+    for i in 0..n {
+        let d = l1(probe, tmpl(slot, i, face));
+        if d < best { best = d; k = i; }
+    }
+    if best <= 400 {
+        if k == 0 { return false; } // index 0 is the immutable original
+        let shift = if face { EMA_SHIFT_FACE } else { EMA_SHIFT_VOICE };
+        let div = 1i32 << shift;
+        if face {
+            for i in 0..FACE_DIM {
+                let t = slot.face[k][i] as i32;
+                slot.face[k][i] = (t + (probe[i] as i32 - t) / div).clamp(-512, 511) as i16;
+            }
+            slot.face_age[k] = now_tick as u32;
+        } else {
+            for i in 0..VOICE_DIM {
+                let t = slot.voice[k][i] as i32;
+                slot.voice[k][i] = (t + (probe[i] as i32 - t) / div).clamp(-512, 511) as i16;
+            }
+            slot.voice_age[k] = now_tick as u32;
+        }
+        return true;
+    }
+    append_template(slot, probe, face)
+}
+
 fn parse_name(bytes: &[u8], pos: &mut usize) -> [u8; 12] {
     let mut name = [0u8; 12];
     while *pos < bytes.len() && (bytes[*pos] as char).is_whitespace() { *pos += 1; }
@@ -180,9 +338,12 @@ pub fn enroll_slot(bytes: &[u8]) {
             let mut v = [0i16; FACE_DIM];
             if !read_vec(bytes, &mut pos, &mut v) { return; }
             unsafe {
-                SLOTS[slot].face = v; SLOTS[slot].name = name;
-                SLOTS[slot].enrolled |= 1;
-                if slot == 0 { SLOTS[slot].authority = 1; }
+                let mut s = SLOTS[slot];
+                append_template(&mut s, &v, true);
+                s.name = name;
+                s.enrolled |= 1;
+                if slot == 0 { s.authority = 1; }
+                SLOTS[slot] = s;
             }
             serial::puts("[STIGMERGY] enrolled slot face\r\n");
             return;
@@ -190,9 +351,12 @@ pub fn enroll_slot(bytes: &[u8]) {
             let mut v = [0i16; VOICE_DIM];
             if !read_vec(bytes, &mut pos, &mut v) { return; }
             unsafe {
-                SLOTS[slot].voice = v; SLOTS[slot].name = name;
-                SLOTS[slot].enrolled |= 2;
-                if slot == 0 { SLOTS[slot].authority = 1; }
+                let mut s = SLOTS[slot];
+                append_template(&mut s, &v, false);
+                s.name = name;
+                s.enrolled |= 2;
+                if slot == 0 { s.authority = 1; }
+                SLOTS[slot] = s;
             }
             serial::puts("[STIGMERGY] enrolled slot voice\r\n");
             return;
@@ -209,15 +373,21 @@ pub fn forget_slot(bytes: &[u8]) {
 }
 
 /// Legacy aliases: `enroll face` / `enroll voice` always target OWNER slot 0.
+/// Repeated enrollment appends poses to the gallery (index 0 stays the first).
 pub fn enroll_face(bytes: &[u8]) {
     let mut pos = 0usize;
     let mut v = [0i16; FACE_DIM];
     if !read_vec(bytes, &mut pos, &mut v) { return; }
     unsafe {
-        SLOTS[0].face = v; SLOTS[0].enrolled |= 1; SLOTS[0].authority = 1;
-        let mut n = 0; for c in b"GEORGE" { SLOTS[0].name[n] = *c; n += 1; }
+        let mut s = SLOTS[0];
+        append_template(&mut s, &v, true);
+        s.enrolled |= 1; s.authority = 1;
+        let mut n = 0; for c in b"GEORGE" { s.name[n] = *c; n += 1; }
+        SLOTS[0] = s;
     }
-    serial::puts("[STIGMERGY] enrolled face dim=32 slot=0 OWNER\r\n");
+    serial::puts("[STIGMERGY] enrolled face dim=32 slot=0 OWNER n=");
+    serial::put_hex(unsafe { SLOTS[0].face_n } as u64);
+    serial::puts("\r\n");
 }
 
 pub fn enroll_voice(bytes: &[u8]) {
@@ -225,24 +395,92 @@ pub fn enroll_voice(bytes: &[u8]) {
     let mut v = [0i16; VOICE_DIM];
     if !read_vec(bytes, &mut pos, &mut v) { return; }
     unsafe {
-        SLOTS[0].voice = v; SLOTS[0].enrolled |= 2; SLOTS[0].authority = 1;
-        let mut n = 0; for c in b"GEORGE" { SLOTS[0].name[n] = *c; n += 1; }
+        let mut s = SLOTS[0];
+        append_template(&mut s, &v, false);
+        s.enrolled |= 2; s.authority = 1;
+        let mut n = 0; for c in b"GEORGE" { s.name[n] = *c; n += 1; }
+        SLOTS[0] = s;
     }
-    serial::puts("[STIGMERGY] enrolled voice dim=26 slot=0 OWNER\r\n");
+    serial::puts("[STIGMERGY] enrolled voice dim=26 slot=0 OWNER n=");
+    serial::put_hex(unsafe { SLOTS[0].voice_n } as u64);
+    serial::puts("\r\n");
 }
 
 /// Open-set best/second-best matcher over all enrolled slots.
 fn best_slot(probe: &[i16], face: bool) -> (usize, i32, i32) {
     unsafe {
-        let mut best = MAX_SLOTS; let mut d1 = i32::MAX; let mut d2 = i32::MAX;
-        for i in 0..MAX_SLOTS {
-            let bit = if face { 1 } else { 2 };
-            if SLOTS[i].enrolled & bit == 0 { continue; }
-            let d = if face { l1(probe, &SLOTS[i].face) } else { l1(probe, &SLOTS[i].voice) };
-            if d < d1 { d2 = d1; d1 = d; best = i; }
-            else if d < d2 { d2 = d; }
+        // Copy out to avoid creating a shared reference into `static mut`.
+        let mut snap = [EMPTY_SLOT; MAX_SLOTS];
+        for i in 0..MAX_SLOTS { snap[i] = SLOTS[i]; }
+        gallery_best(&snap, probe, face)
+    }
+}
+
+/// One learned update per second at most.
+static mut LAST_LEARN_TICK: u64 = 0;
+
+fn learn_face(bytes: &[u8]) {
+    let mut pos = 0usize;
+    let mut v = [0i16; FACE_DIM];
+    if !read_vec(bytes, &mut pos, &mut v) { return; }
+    unsafe {
+        let (slot, d1, d2) = best_slot(&v, true);
+        let ok = learn_allowed(slot, d1, d2, OWNER_LOCKED, LAST_LEARN_TICK, TICKS, true);
+        let mut wrote = false;
+        if ok {
+            let mut s = SLOTS[0];
+            wrote = learn_into(&mut s, &v, true, TICKS);
+            if wrote { SLOTS[0] = s; LAST_LEARN_TICK = TICKS; }
         }
-        (best, d1, d2)
+        serial::puts("[STIGMERGY] face learn ok="); serial::put_hex(wrote as u64);
+        serial::puts(" d1="); serial::put_hex(d1.max(0) as u64);
+        serial::puts(" d2="); serial::put_hex(d2.max(0) as u64);
+        serial::puts(" n="); serial::put_hex(SLOTS[0].face_n as u64);
+        serial::puts("\r\n");
+    }
+}
+
+fn learn_voice(bytes: &[u8]) {
+    let mut pos = 0usize;
+    let mut v = [0i16; VOICE_DIM];
+    if !read_vec(bytes, &mut pos, &mut v) { return; }
+    unsafe {
+        let (slot, d1, d2) = best_slot(&v, false);
+        let ok = learn_allowed(slot, d1, d2, OWNER_LOCKED, LAST_LEARN_TICK, TICKS, false);
+        let mut wrote = false;
+        if ok {
+            let mut s = SLOTS[0];
+            wrote = learn_into(&mut s, &v, false, TICKS);
+            if wrote { SLOTS[0] = s; LAST_LEARN_TICK = TICKS; }
+        }
+        serial::puts("[STIGMERGY] voice learn ok="); serial::put_hex(wrote as u64);
+        serial::puts(" d1="); serial::put_hex(d1.max(0) as u64);
+        serial::puts(" d2="); serial::put_hex(d2.max(0) as u64);
+        serial::puts(" n="); serial::put_hex(SLOTS[0].voice_n as u64);
+        serial::puts("\r\n");
+    }
+}
+
+/// `face templates` / `voice templates` read-back for the host vault snapshot.
+fn templates(face: bool) {
+    unsafe {
+        let s = SLOTS[0];
+        let n = template_count(&s, face);
+        let dim = if face { FACE_DIM } else { VOICE_DIM };
+        for i in 0..n {
+            serial::puts("[TPL] ");
+            serial::puts(if face { "face" } else { "voice" });
+            serial::puts(" "); serial::put_hex(i as u64);
+            serial::puts(" age=");
+            serial::put_hex(if face { s.face_age[i] as u64 } else { s.voice_age[i] as u64 });
+            serial::puts(" ");
+            for j in 0..dim {
+                let v = if face { s.face[i][j] } else { s.voice[i][j] };
+                serial::put_hex(v as u16 as u64);
+                serial::puts(" ");
+            }
+            serial::puts("\r\n");
+        }
     }
 }
 
@@ -330,6 +568,7 @@ pub fn observe_face(bytes: &[u8]) {
         });
         serial::puts(" slot="); serial::put_hex(slot as u64);
         serial::puts(" dist="); serial::put_hex(LAST_FACE_DIST.max(0) as u64);
+        serial::puts(" d2="); serial::put_hex(d2.max(0) as u64);
         serial::puts(" cell="); serial::put_hex(ci as u64);
         serial::puts(" lock="); serial::put_hex(OWNER_LOCKED as u64);
         serial::puts("\r\n");
@@ -377,6 +616,7 @@ pub fn observe_voice(bytes: &[u8]) {
         }
         serial::puts("[STIGMERGY] voice slot="); serial::put_hex(slot as u64);
         serial::puts(" dist="); serial::put_hex(LAST_VOICE_DIST.max(0) as u64);
+        serial::puts(" d2="); serial::put_hex(d2.max(0) as u64);
         serial::puts(" verdict=");
         serial::puts(if slot < MAX_SLOTS && LAST_VOICE_DIST <= VOICE_THRESHOLD { "OWNER" } else { "OTHER" });
         serial::puts("\r\n");
@@ -652,6 +892,10 @@ pub fn cmd(line: &str) -> bool {
     }
     if let Some(rest) = line.strip_prefix("enroll slot") { enroll_slot(rest.as_bytes()); return true; }
     if let Some(rest) = line.strip_prefix("forget slot") { forget_slot(rest.as_bytes()); return true; }
+    if line == "face templates" { templates(true); return true; }
+    if line == "voice templates" { templates(false); return true; }
+    if let Some(rest) = line.strip_prefix("face learn ") { learn_face(rest.as_bytes()); return true; }
+    if let Some(rest) = line.strip_prefix("voice learn ") { learn_voice(rest.as_bytes()); return true; }
     if let Some(rest) = line.strip_prefix("enroll face") { enroll_face(rest.as_bytes()); return true; }
     if let Some(rest) = line.strip_prefix("enroll voice") { enroll_voice(rest.as_bytes()); return true; }
     if let Some(rest) = line.strip_prefix("face ") { observe_face(rest.as_bytes()); return true; }
