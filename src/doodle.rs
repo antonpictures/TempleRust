@@ -57,17 +57,21 @@ pub fn doodle_run_seeded(seed: u64) {
     unsafe { SEED = seed | 1; }
     console::clear_canvas();
 
-    // Border
+    // Border across the full canvas
+    let w = console::canvas_width() as isize;
+    let bottom = console::canvas_bottom_px() as isize;
+    let cx = w / 2;
+    let cy = bottom / 2;
     let mut x = 10isize;
-    while x < 630 {
+    while x < w - 10 {
         console::plot(x, 10, 6);
-        console::plot(x, 700, 6);
+        console::plot(x, bottom - 10, 6);
         x += 1;
     }
     let mut y = 10isize;
-    while y < 700 {
+    while y < bottom - 10 {
         console::plot(10, y, 6);
-        console::plot(629, y, 6);
+        console::plot(w - 11, y, 6);
         y += 1;
     }
 
@@ -82,21 +86,21 @@ pub fn doodle_run_seeded(seed: u64) {
             let (sa, ca) = sin_cos_q8(angle);
             let (_sa2, _ca2) = sin_cos_q8((angle * 2) & 255);
             let r = radius + ((next_rand() % 15) as i32) - 7;
-            let px = 320 + ((ca * r) >> 8) as isize;
-            let py = 360 + ((sa * r) >> 8) as isize;
-            if px >= 12 && px < 628 && py >= 12 && py < 704 {
+            let px = cx + ((ca * r) >> 8) as isize;
+            let py = cy + ((sa * r) >> 8) as isize;
+            if px >= 12 && px < w - 12 && py >= 12 && py < bottom - 12 {
                 console::plot(px, py, color);
                 // 4-fold symmetry
-                console::plot(640 - px, py, color);
-                console::plot(px, 720 - py, color);
-                console::plot(640 - px, 720 - py, color);
+                console::plot(w - px, py, color);
+                console::plot(px, bottom - py, color);
+                console::plot(w - px, bottom - py, color);
             }
             // Draw connecting lines between adjacent points for a solid look
             let next_a = (angle + 2) & 255;
             let (nsa, nca) = sin_cos_q8(next_a);
-            let npx = 320 + ((nca * r) >> 8) as isize;
-            let npy = 360 + ((nsa * r) >> 8) as isize;
-            if npx >= 12 && npx < 628 && npy >= 12 && npy < 704 {
+            let npx = cx + ((nca * r) >> 8) as isize;
+            let npy = cy + ((nsa * r) >> 8) as isize;
+            if npx >= 12 && npx < w - 12 && npy >= 12 && npy < bottom - 12 {
                 console::plot(npx, npy, color);
             }
             angle += 2;
@@ -108,8 +112,8 @@ pub fn doodle_run_seeded(seed: u64) {
     let c = (10 + (next_rand() % 5)) as u8;
     let mut i = -30isize;
     while i <= 30 {
-        console::plot(320 + i, 360, c);
-        console::plot(320, 360 + i, c);
+        console::plot(cx + i, cy, c);
+        console::plot(cx, cy + i, c);
         i += 1;
     }
 

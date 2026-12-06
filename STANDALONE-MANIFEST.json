@@ -1,5 +1,5 @@
 {
-  "count": 168,
+  "count": 169,
   "files": {
     ".cargo/config.toml": "90d957f52f5acc0f63ce52c1365464e8795c3bbd6b09d4fbed2b6687bbd5c083",
     ".github/ISSUE_TEMPLATE/bug_report.md": "da6aaaf6a7476d1a2d446c880589a26c0d686d61b598bc0dcac15ec298f55581",
@@ -12,7 +12,7 @@
     "LICENSE": "7affbee88b1dddb1a8e59c7638f2b2ae4d020b0aed95b826c509e0ff2d9c18f0",
     "PLAN.md": "9955348825dfb01d293511f6633bc08d38584773d02f5d850832ba478f3dbe71",
     "README.md": "deed8c6c618d0516806bae0b10d3ff3acc407ee674a8f5ce6ad8cc44424d16e5",
-    "REPRODUCE.md": "b6d9808dd74b7f527610558c4a1dc99937edf47838c97fbe501376ffd40bcb27",
+    "REPRODUCE.md": "bf3572c4c6c3770a59c96e45dee96d74c9c093923bdb859e5742394d0b741a80",
     "RUST-MAP.md": "1f352206342357cac7bb5d2b7f1a950095aa856209e9976de4fe453178e4e068",
     "SECURITY.md": "9ae2331a5fc359493be3496855ea785d10df76a69dbe4d98b1f08e1f0afc6d7b",
     "docs/ARCHITECTURE.md": "0a0b6485454a6e5fe2e1e716ad40ab9169598ecf8c620ef89df45388ae047b98",
@@ -48,7 +48,8 @@
     "gate-tests/Cargo.lock": "8cd3b156a83d0c5807ece9693bf33424bcf82bc4f68e9d4d03ee979ed5f566a0",
     "gate-tests/Cargo.toml": "9c360c7d58f04fa8c5020fa5e7703dae13b2766b057e884b0212cc84fe43b4ad",
     "gate-tests/src/lib.rs": "c539f0380dc8d12ebce7e7897c222ad45015b4ce5bc7303dd7dc341b2f76f14c",
-    "gate-tests/tests/gate_integrity.rs": "a4a3d4123f6de918fdab8a5f05e3e8306b0148676633209cfd1a13e744a21b19",
+    "gate-tests/tests/fullscreen.rs": "b8281a7c8512a8a4712c8e8ec155c8b2c335a6c6b7f88a2e7f14bc9dd33ae1a1",
+    "gate-tests/tests/gate_integrity.rs": "e68c760cecb22b8e0058382c5aac945c2ace353dce1b5586d6f4e3d58f1b7a8d",
     "gate-tests/tests/handoff.rs": "b2ea9b386bdfe7d13cf8c685c8e39e54206c2e9581fcc0ebe502d90a3a86e11a",
     "gate-tests/tests/heldout_leak.rs": "7ad4f08b1e5e1d48a17d317f55ab1ad8926163bd88a2dce2becc68bbcaeaaa07",
     "gate-tests/tests/oracle_bank.rs": "bb9777119945eb830edd98529d20325e37c066628ccb2c31c2f5c82e5e407e10",
@@ -59,14 +60,14 @@
     "gate-tests/tests/vad_stream.rs": "76713b9154713fb6a9de959012451cde56535e05f66591c8f31c9247f667be53",
     "gate-tests/tests/verifier_adversarial.rs": "0837e75103d6235c68b27ce9bc3bd22de0fa19dfeca370cde2d460883f2104cc",
     "gate-tests/tests/verify_chain.rs": "305968d88d4e44598f129c29a884e9331422a9fa0983eaf88fc5e685a7b0beb2",
-    "src/afteregypt.rs": "07a0cb55ccf0e4b795579e6bccc775d74ae05c89c29b3481bbbc1103a06a5924",
+    "src/afteregypt.rs": "406351891b5e4f17e100690815e8f6fff7f1d4a7f6cd8b13669b8e283ec5f9b9",
     "src/audio.rs": "4bfae461f4454aa3948b4fa837101de65d6ab2c117e7b06fa9d5bb3207485d4c",
     "src/bin/authorize_promote.rs": "d4db2ac4dac926e4e6bb805358b38544da67863a82d4c300c4aacf177685d10e",
     "src/bin/capture_game.rs": "2c5e09f3182ce99e4913bafc8b61c7ce4aa33649ab938e48c1d19711adab43e6",
     "src/bin/cortex_hud.rs": "0300f79ea452eb7c773df40e4f00b37e23a4004ccc22c9e7a408b01e4e656855",
     "src/bin/engine_authorize.rs": "150e16deec4e44f163a3630250983e3656c5add6024762fe2d4e87cb5f138621",
     "src/bin/engine_auto_loop.rs": "a3670ba5874b1a684a4beff9f516aa81d89701089b7fff0bdd7124defbdc2138",
-    "src/bin/engine_autonomous.rs": "98be668fa16fa9b15ce153916bca9b09843b577cc1ea18d6527c684d30634006",
+    "src/bin/engine_autonomous.rs": "dc08bd80bb19d05e58431b2fba9f63f3d3d20b361a04a56f0f1463a932398a12",
     "src/bin/engine_being.rs": "2a4bcc9369bfcd01e974e015394b6bfbf6e66b3c73a9f5ab6d778a6b192325f2",
     "src/bin/engine_experiment.rs": "125cd51f0af3351406a4806368139cde665c3cc9badd1140823b25a4e57f0e46",
     "src/bin/engine_heldout.rs": "6e6b1b8ffbbba218ad7699965f82b46205ccd24c6b26380e90fcae2baa111e22",
@@ -106,7 +107,7 @@
     "src/console.rs": "1aec7cb4741f59263b30d297ccd7e0fa5f05d325ff16ebc12f09c93fb3e0eb78",
     "src/crypto.rs": "a1f11f0f736f03c43eb2677350242b12a364dfe16733dfe12d54d4cc2da4df18",
     "src/doldoc.rs": "469907460dee8ab1b5c2b8a2ecdc6391a6ea131f48cba85375b027d313a7395f",
-    "src/doodle.rs": "a703d8361455e2f8833277d621c41ce25b21395d28d119bb46ca2104c562ff53",
+    "src/doodle.rs": "7a787613bdaa64f50d435612a77f48b16ee5813e90c8000faceda0ed7390db6a",
     "src/drivers/ata.rs": "f394a0c82f68371c68fd2907eb708cda4e05da624e159e4ff0242ca379d49a03",
     "src/drivers/mod.rs": "3d1e026ef5ff9712759dd6e03dc456f420f11d3924ce146ea5cbfa7c0d539bb3",
     "src/flapbat.rs": "275c3ee39d7a602ff18b045d2e2e45d08d43750da0f4fbfb62d74880d01f5fa6",
@@ -170,6 +171,6 @@
     "tools/unredsea.rs": "0e8754891b723b3ae42552c499b41c3f5db04e8cb883bae24a423c84ae507a1d",
     "tools/vad_segment_gate.rs": "b642fa687e630fdb4d97ab6dad28da853dfc6535da438df35d89690916175999"
   },
-  "image_sha256": "8b9d3e9eddd87e30db0183d9c49622d3aa43fae4bc1ee7428a3d492a32b958d7",
-  "snapshot_sha256": "adafd032da5311601597b677c9b7a86e6abc859cc40bd3a158666da5d0ea3683"
+  "image_sha256": "93ccbf0d9881317f3d76566fe43d6bf7e1015c0b8141f4776de52b7907b43c11",
+  "snapshot_sha256": "14233ab87ad111ead222155dffe71f422280306b6de14123185d8106f8e392bb"
 }

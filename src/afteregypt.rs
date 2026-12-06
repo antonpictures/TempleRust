@@ -291,71 +291,87 @@ fn line(x0: isize, y0: isize, x1: isize, y1: isize, c: u8) {
 
 fn draw_desert(px: isize, py: isize, t: u64) {
     console::clear_canvas();
-    // Sky gradient in horizontal dither bands.
+    let w = console::canvas_width() as isize;
+    let bottom = console::canvas_bottom_px() as isize;
+    let cx = w / 2;
+    let horizon = bottom * 2 / 3;
+    // Sky gradient in horizontal dither bands, across the full canvas.
     let mut y = 40isize;
-    while y < 380 {
+    while y < horizon {
         let band = ((y / 8 + (t / 4) as isize) & 1) as u8;
-        line(0, y, 639, y, if band == 0 { 9 } else { 1 });
+        line(0, y, w - 1, y, if band == 0 { 9 } else { 1 });
         y += 8;
     }
-    // Sinai ridges: three integer polylines.
-    let ridges: [(isize, isize); 9] = [
-        (0, 480), (90, 420), (170, 455), (260, 330), (320, 250),
-        (380, 330), (470, 430), (550, 390), (639, 470),
+    // Sinai ridges scaled to the canvas width and horizon.
+    let ridge_pts: [(isize, isize); 9] = [
+        (0, 10), (1, 8), (2, 9), (3, 6), (4, 4),
+        (5, 6), (6, 8), (7, 7), (8, 9),
     ];
+    let rw = w / 8;
+    let rh = (horizon - 40) / 12;
     let mut i = 0;
-    while i + 1 < ridges.len() {
-        line(ridges[i].0, ridges[i].1, ridges[i + 1].0, ridges[i + 1].1, 6);
+    while i + 1 < ridge_pts.len() {
+        let x0 = ridge_pts[i].0 * rw;
+        let y0 = horizon - ridge_pts[i].1 * rh;
+        let x1 = ridge_pts[i + 1].0 * rw;
+        let y1 = horizon - ridge_pts[i + 1].1 * rh;
+        line(x0, y0, x1, y1, 6);
         i += 1;
     }
-    // Mount Horeb summit, burning bush at (320, 250).
-    line(280, 340, 320, 250, 14);
-    line(320, 250, 360, 340, 14);
+    // Mount Horeb summit, burning bush at canvas center.
+    let summit = horizon - 10 * rh;
+    line(cx - 40, horizon - 6 * rh, cx, summit, 14);
+    line(cx, summit, cx + 40, horizon - 6 * rh, 14);
     let flick = ((t / 3) & 3) as u8;
     let flame = 8 + flick;
-    line(312, 250, 328, 250, flame);
-    line(315, 242, 325, 242, flame);
-    line(318, 234, 322, 234, flame);
+    line(cx - 8, summit, cx + 8, summit, flame);
+    line(cx - 5, summit - 8, cx + 5, summit - 8, flame);
+    line(cx - 2, summit - 16, cx + 2, summit - 16, flame);
     // Desert floor.
-    y = 470;
-    while y < 680 {
-        line(0, y, 639, y, 12);
+    y = horizon;
+    while y < bottom {
+        line(0, y, w - 1, y, 12);
         y += 12;
     }
-    // Pilgrim.
-    console::plot(py + 300, px, 15);
-    console::plot(py + 300, px + 1, 15);
+    // Pilgrim (player position, relative to center).
+    let py = py + cx;
+    console::plot(py, px, 15);
+    console::plot(py, px + 1, 15);
     console::draw_text(16, 16, "AFTER EGYPT - WALK TO MOUNT HOREB", console::YELLOW);
     console::draw_text(16, 40, "w/a/s/d move   e burning bush   b rock   c cloud   q quit", console::LIGHT_GRAY);
-    let near = py + 300 >= 300 && py + 300 <= 340 && px >= 240 && px <= 400;
-    if near {
-        console::draw_text(232, 200, "PRESS e : BURNING BUSH", console::LIGHT_GREEN);
+    let summit = horizon - 10 * rh;
+    if (py - cx).abs() <= 80 && px >= summit - 16 && px <= summit + 48 {
+        console::draw_text(cx.saturating_sub(110) as usize, 200, "PRESS e : BURNING BUSH", console::LIGHT_GREEN);
     }
 }
 
 fn draw_rock(t: u64) {
     console::clear_canvas();
+    let w = console::canvas_width() as isize;
+    let bottom = console::canvas_bottom_px() as isize;
+    let cx = w / 2;
     let mut y = 80isize;
-    while y < 640 {
-        line(120, y, 520, y, 3 + (((y / 16 + (t / 5) as isize) & 3) as u8));
+    while y < bottom {
+        line(w / 8, y, w * 7 / 8, y, 3 + (((y / 16 + (t / 5) as isize) & 3) as u8));
         y += 16;
     }
-    line(320, 80, 300, 620, 11);
-    line(320, 80, 340, 620, 11);
-    console::draw_text(180, 24, "THE ROCK - WATER FROM HOREB", console::LIGHT_CYAN);
-    console::draw_text(200, 660, "press q to return", console::LIGHT_GRAY);
+    line(cx, 80, cx - 20, bottom - 20, 11);
+    line(cx, 80, cx + 20, bottom - 20, 11);
+    console::draw_text(cx.saturating_sub(140) as usize, 24, "THE ROCK - WATER FROM HOREB", console::LIGHT_CYAN);
+    console::draw_text(cx.saturating_sub(80) as usize, bottom.saturating_sub(40) as usize, "press q to return", console::LIGHT_GRAY);
 }
 
 fn draw_cloud(t: u64) {
     console::clear_canvas();
-    let mut x = 80isize;
-    while x < 600 {
+    let w = console::canvas_width() as isize;
+    let mut x = w / 8;
+    while x < w * 7 / 8 {
         let y = 200 + (((x / 8 + (t / 6) as isize) & 7) * 4);
-        line(x, y, x + 40, y, 7);
-        x += 48;
+        line(x, y, x + 48, y, 7);
+        x += 56;
     }
-    console::draw_text(160, 360, "THE CLOUD LEADS THE CHILDREN", console::WHITE);
-    console::draw_text(200, 660, "press q to return", console::LIGHT_GRAY);
+    console::draw_text((w as usize).saturating_sub(29 * crate::console::CELL_W_PX) / 2, 360, "THE CLOUD LEADS THE CHILDREN", console::WHITE);
+    console::draw_text((w as usize).saturating_sub(17 * crate::console::CELL_W_PX) / 2, console::canvas_bottom_px().saturating_sub(40), "press q to return", console::LIGHT_GRAY);
 }
 
 fn bush_oracle() {
@@ -381,17 +397,26 @@ pub fn afteregypt_loop() {
     unsafe { PIETY = 0; GOD_SLOT = 0; GOD_FIFO_N = 0; }
     serial::puts("[AFTEREGYPT] start\r\n");
     console::puts("AFTER EGYPT - Mount Horeb. w/a/s/d, e=bush, b=rock, c=cloud, q=quit\n");
-    let mut px: isize = 360;
+    let bottom = console::canvas_bottom_px() as isize;
+    let horizon = bottom * 2 / 3;
+    let rh = (horizon - 40) / 12;
+    // Start on the slope near the burning bush, not on the far desert floor.
+    let mut px: isize = horizon - 10 * rh + 60;
     let mut py: isize = 0;
     let mut t: u64 = 0;
+    // A full-canvas repaint is expensive in Ring 0. Paint once, then only on a
+    // real state change (movement / scene switch) so the scene stays complete
+    // instead of being cleared mid-render on every tick.
+    let (mut last_px, mut last_py) = (px, py);
+    let mut dirty = true;
     loop {
         if let Some(ch) = keyboard::poll_char() {
             match ch {
                 b'q' | b'Q' => break,
                 b'a' | b'A' => px = (px - 12).max(0),
-                b'd' | b'D' => px = (px + 12).min(639),
-                b'w' | b'W' => py = (py - 12).max(-60),
-                b's' | b'S' => py = (py + 12).min(300),
+                b'd' | b'D' => px = (px + 12).min(console::canvas_bottom_px() as isize),
+                b'w' | b'W' => py = (py - 12).max((console::canvas_width() as isize / -2) + 8),
+                b's' | b'S' => py = (py + 12).min(console::canvas_width() as isize / 2 - 8),
                 b'e' | b'E' => bush_oracle(),
                 b'b' | b'B' => {
                     serial::puts("[AFTEREGYPT] rock\r\n");
@@ -399,6 +424,7 @@ pub fn afteregypt_loop() {
                     loop {
                         if let Some(c) = keyboard::poll_char() { if c == b'q' || c == b'Q' { break; } }
                     }
+                    dirty = true;
                 }
                 b'c' | b'C' => {
                     serial::puts("[AFTEREGYPT] cloud\r\n");
@@ -406,15 +432,22 @@ pub fn afteregypt_loop() {
                     loop {
                         if let Some(c) = keyboard::poll_char() { if c == b'q' || c == b'Q' { break; } }
                     }
+                    dirty = true;
                 }
                 _ => {}
             }
+            if px != last_px || py != last_py {
+                dirty = true;
+                last_px = px;
+                last_py = py;
+            }
         }
-        draw_desert(px, py, t);
-        god_tick();
-        t = t.wrapping_add(1);
-        let t0 = llama::rdtsc();
-        while llama::rdtsc().wrapping_sub(t0) < 30_000_000 {}
+        if dirty {
+            draw_desert(px, py, t);
+            god_tick();
+            t = t.wrapping_add(1);
+            dirty = false;
+        }
     }
     console::clear_canvas();
     serial::puts("[AFTEREGYPT] quit\r\n");
