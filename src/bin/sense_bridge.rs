@@ -143,18 +143,19 @@ pub fn discover_owner_av_indices() -> (Option<u32>, Option<u32>, String, String)
         }
         // "[0] MacBook Pro Camera" style entries.
         let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix('[') {
-            if let Some((idx, name)) = rest.split_once(']') {
-                let Ok(i) = idx.trim().parse::<u32>() else { continue };
-                let name = name.trim().to_string();
-                if mode == "v" && v_idx.is_none() && is_owner_eye_name(&name) {
-                    v_idx = Some(i);
-                    v_name = name;
-                } else if mode == "a" && a_idx.is_none() && is_owner_ear_name(&name) {
-                    a_idx = Some(i);
-                    a_name = name;
-                }
-            }
+        // ffmpeg prefixes every line with "[AVFoundation indev @ 0x...] ", so
+        // the device index is the LAST "[N]" pair on the line.
+        let Some(open) = trimmed.rfind('[') else { continue };
+        let Some(close_rel) = trimmed[open..].find(']') else { continue };
+        let idx = &trimmed[open + 1..open + close_rel];
+        let name = trimmed[open + close_rel + 1..].trim().to_string();
+        let Ok(i) = idx.trim().parse::<u32>() else { continue };
+        if mode == "v" && v_idx.is_none() && is_owner_eye_name(&name) {
+            v_idx = Some(i);
+            v_name = name;
+        } else if mode == "a" && a_idx.is_none() && is_owner_ear_name(&name) {
+            a_idx = Some(i);
+            a_name = name;
         }
     }
     (v_idx, a_idx, v_name, a_name)

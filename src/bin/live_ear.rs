@@ -168,6 +168,65 @@ fn write_wav(path: &str, samples: &[f32], sr: u32) -> Result<(), String> {
     Ok(())
 }
 
+fn ffmpeg_bin() -> String {
+    let preferred = "/opt/homebrew/bin/ffmpeg";
+    if std::path::Path::new(preferred).exists() {
+        preferred.to_string()
+    } else {
+        "ffmpeg".to_string()
+    }
+}
+
+fn is_owner_ear_name(name: &str) -> bool {
+    let t = name.to_lowercase();
+    if ["iphone", "ipad", "continuity", "blackhole", "virtual", "teams", "zoom"]
+        .iter()
+        .any(|b| t.contains(b))
+    {
+        return false;
+    }
+    ["macbook", "built-in", "built in", "internal"]
+        .iter()
+        .any(|o| t.contains(o))
+}
+
+/// Parse ffmpeg's AVFoundation device listing and return the first built-in
+/// microphone. The device index is the last `[N]` pair on each line because
+/// ffmpeg prefixes lines with `[AVFoundation indev @ 0x...]`.
+fn parse_builtin_microphone(listing: &str) -> Option<(u32, String)> {
+    let mut in_audio = false;
+    for line in listing.lines() {
+        if line.contains("AVFoundation audio devices") {
+            in_audio = true;
+            continue;
+        }
+        if line.contains("AVFoundation video devices") {
+            in_audio = false;
+            continue;
+        }
+        if !in_audio {
+            continue;
+        }
+        let trimmed = line.trim();
+        let Some(open) = trimmed.rfind('[') else { continue };
+        let Some(close_rel) = trimmed[open..].find(']') else { continue };
+        let Ok(idx) = trimmed[open + 1..open + close_rel].trim().parse::<u32>() else { continue };
+        let name = trimmed[open + close_rel + 1..].trim().to_string();
+        if is_owner_ear_name(&name) {
+            return Some((idx, name));
+        }
+    }
+    None
+}
+
+fn discover_builtin_microphone() -> Option<(u32, String)> {
+    let out = Command::new(ffmpeg_bin())
+        .args(["-hide_banner", "-f", "avfoundation", "-list_devices", "true", "-i", ""])
+        .output()
+        .ok()?;
+    parse_builtin_microphone(&String::from_utf8_lossy(&out.stderr))
+}
+
 struct FrameSource {
     reader: Box<dyn Read>,
     _child: Option<std::process::Child>,
@@ -183,22 +242,25 @@ impl FrameSource {
         Self { reader: Box::new(BufReader::new(std::io::stdin())), _child: None }
     }
 
-    fn from_mic() -> Result<Self, String> {
-        // macOS: ffmpeg avfoundation raw f32le; sox as fallback.
-        let attempts: [(&str, Vec<&str>); 2] = [
-            ("ffmpeg", vec!["-hide_banner", "-loglevel", "error", "-f", "avfoundation",
-                            "-i", ":0", "-ar", "16000", "-ac", "1", "-f", "f32le",
-                            "-acodec", "pcm_f32le", "pipe:1"]),
-            ("sox", vec!["-d", "-r", "16000", "-c", "1", "-e", "float", "-t", "raw", "-"]),
-        ];
-        for (prog, args) in attempts {
-            if let Ok(mut child) = Command::new(prog).args(args).stdout(Stdio::piped()).stderr(Stdio::null()).spawn() {
-                if let Some(out) = child.stdout.take() {
-                    return Ok(Self { reader: Box::new(BufReader::new(out)), _child: Some(child) });
-                }
-            }
-        }
-        Err("no mic backend (need ffmpeg or sox)".into())
+fn from_mic() -> Result<Self, String> {
+        // macOS: built-in mic only. Never silently fall back to AVFoundation
+        // :0 (which may be BlackHole/system audio) or a Continuity/iPhone mic.
+        let (idx, name) = discover_builtin_microphone()
+            .ok_or_else(|| "no built-in microphone found".to_string())?;
+        eprintln!("[LIVE_EAR] mic=built-in idx={} name={}", idx, name);
+        let device = format!(":{}", idx);
+        let mut child = Command::new(ffmpeg_bin())
+            .args([
+                "-hide_banner", "-loglevel", "error", "-f", "avfoundation",
+                "-i", &device, "-ar", "16000", "-ac", "1", "-f", "f32le",
+                "-acodec", "pcm_f32le", "pipe:1",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("spawn built-in mic capture: {}", e))?;
+        let stdout = child.stdout.take().ok_or_else(|| "built-in mic capture has no stdout".to_string())?;
+        Ok(Self { reader: Box::new(BufReader::new(stdout)), _child: Some(child) })
     }
 
     fn next_frame(&mut self) -> Option<Vec<f32>> {
@@ -408,5 +470,21 @@ mod tests {
             }
         }
         assert!(started && ended);
+    }
+
+    #[test]
+    fn builtin_mic_discovery_skips_loopback_and_continuity() {
+        let listing = "\
+[AVFoundation indev @ 0x1234] AVFoundation video devices:\n\
+[AVFoundation indev @ 0x1234] [0] MacBook Pro Camera\n\
+[AVFoundation indev @ 0x1234] AVFoundation audio devices:\n\
+[AVFoundation indev @ 0x1234] [0] BlackHole 2ch\n\
+[AVFoundation indev @ 0x1234] [1] iPhone Microphone\n\
+[AVFoundation indev @ 0x1234] [2] MacBook Pro Microphone\n";
+        assert_eq!(
+            parse_builtin_microphone(listing),
+            Some((2, "MacBook Pro Microphone".to_string()))
+        );
+        assert_eq!(parse_builtin_microphone("[x] [0] BlackHole 2ch\n"), None);
     }
 }

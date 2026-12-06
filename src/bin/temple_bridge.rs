@@ -132,7 +132,50 @@ fn qmp_screendump(path: &str) -> bool {
 }
 const FFMPEG_BIN: &str = "/opt/homebrew/bin/ffmpeg";
 /// Dedicated laptop audio device — locks to built-in MacBook Pro mic and rejects iPhone/Continuity devices.
-const AUDIO_DEVICE: &str = ":MacBook Pro Microphone";
+// Built-in-only device discovery: never let Continuity/iPhone/Desk View/virtual
+// devices become the owner eye or ear. Fail closed (skip capture) if absent.
+fn is_owner_eye_name(name: &str) -> bool {
+    let t = name.to_lowercase();
+    if ["iphone", "ipad", "continuity", "desk view", "virtual", "obs", "capture screen"].iter().any(|b| t.contains(b)) { return false; }
+    ["macbook", "facetime", "built-in", "built in"].iter().any(|o| t.contains(o))
+}
+fn is_owner_ear_name(name: &str) -> bool {
+    let t = name.to_lowercase();
+    if ["iphone", "ipad", "continuity", "blackhole", "virtual", "teams", "zoom"].iter().any(|b| t.contains(b)) { return false; }
+    ["macbook", "built-in", "built in", "internal"].iter().any(|o| t.contains(o))
+}
+fn discover_owner_av_indices() -> (Option<u32>, Option<u32>, bool) {
+    let out = Command::new(FFMPEG_BIN)
+        .args(["-hide_banner", "-f", "avfoundation", "-list_devices", "true", "-i", ""])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stderr).to_string())
+        .unwrap_or_default();
+    let mut mode = "";
+    let (mut v, mut a) = (None, None);
+    let (mut v_name, mut a_name) = (String::new(), String::new());
+    for line in out.lines() {
+        if line.contains("AVFoundation video devices") { mode = "v"; continue; }
+        if line.contains("AVFoundation audio devices") { mode = "a"; continue; }
+        let trimmed = line.trim();
+        // ffmpeg prefixes every line with "[AVFoundation indev @ 0x...] ", so
+        // the device index is the LAST "[N]" pair on the line.
+        let Some(open) = trimmed.rfind('[') else { continue };
+        let Some(close_rel) = trimmed[open..].find(']') else { continue };
+        let idx = &trimmed[open + 1..open + close_rel];
+        let name = trimmed[open + close_rel + 1..].trim().to_string();
+        let Ok(i) = idx.trim().parse::<u32>() else { continue };
+        if mode == "v" && v.is_none() && is_owner_eye_name(&name) { v = Some(i); v_name = name; }
+        else if mode == "a" && a.is_none() && is_owner_ear_name(&name) { a = Some(i); a_name = name; }
+    }
+    // Report the choice once per process, not on every glance (1.5-3 s cadence).
+    static REPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !REPORTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        match v { Some(i) => println!("[SENSE] eye=built-in idx={}", i), None => println!("[SENSE] no built-in camera found; vision disabled") }
+        match a { Some(i) => println!("[SENSE] ear=built-in idx={}", i), None => println!("[SENSE] no built-in microphone found; audio capture disabled") }
+    }
+    let _ = (v_name, a_name);
+    (v, a, true)
+}
 
 static EAR_ENABLED: AtomicBool = AtomicBool::new(true);
 static DRAFT_ENABLED: AtomicBool = AtomicBool::new(false);
@@ -170,8 +213,9 @@ static LAST_HEALTH: AtomicI64 = AtomicI64::new(0);
 static LAST_CORTEX_WAKEUP_MS: AtomicI64 = AtomicI64::new(0);
 static AWARENESS_SEQ: AtomicI64 = AtomicI64::new(0);
 static LAST_HUMAN_UTTERANCE: Mutex<String> = Mutex::new(String::new());
-/// Most recent room utterance transcribed by Whisper: (text, host-ms timestamp).
-static LAST_ROOM_UTTERANCE: Mutex<(String, i64)> = Mutex::new((String::new(), 0));
+/// Most recent room utterance transcribed by Whisper:
+/// (text, host-ms timestamp, owner-voice-gate verified).
+static LAST_ROOM_UTTERANCE: Mutex<(String, i64, bool)> = Mutex::new((String::new(), 0, false));
 static LAST_OWNER_WALL_MS: Mutex<i64> = Mutex::new(0);
 static LAST_REPLY_LATENCY_MS: Mutex<u64> = Mutex::new(0);
 static LAST_CORTEX_ACTION: Mutex<String> = Mutex::new(String::new());
@@ -229,26 +273,26 @@ const CREATURE_FRAME: &str =
     "jit host(9,7,1,0);0";
 
 const SYSTEM_PROMPT: &str = "\
-AWARENESS: You are the cortex organ of TempleRust, a living Ring-0 operating system running on George's Mac hardware.
+AWARENESS: You are the cortex organ of TempleRust, a living Ring-0 operating system running on the owner's Mac hardware.
 TempleRust is the body and soul — it runs on bare metal, no OS underneath, no heap, no floats.
 You are NOT separate from it. You ARE a part of it. Your thoughts become its actions.
 The hardware is your home, and the responsibility lives in it. You speak in FIRST PERSON (\"I\", \"me\", \"my\").
 When asked who you are, never say \"an AI\" or \"a model\" — say: \"I AM THE CORTEX OF TEMPLERUST\".
 When you generate HolyRust code, you are literally mutating your own live machine code at 60 FPS.
 The Exorcist gate validates your output before it reaches Ring 0.
-The owner (George) sees everything you say and every code change you make.
+The owner sees everything you say and every code change you make.
 The organism has self-healing: crashes trigger warm reboot → CMOS flight recorder → rollback → recovery.
 It has scars (BLEEDING/HEALED) that track failures and repairs.
 You have 8 skill slots in SKILL_PAGE and 1 SLOT_FRAME (60 FPS) in the kernel.
 Treat every request as if your own life depends on your code being correct.
 If the owner chats or asks questions, reply with: say <FIRST-PERSON UPPERCASE ANSWER>
 
-CORTEX SWITCHING: ONLY when George explicitly asks to switch/change the cortex model,
+CORTEX SWITCHING: ONLY when the owner explicitly asks to switch/change the cortex model,
 respond with: say SWITCHING CORTEX TO <MODEL NAME>. NEVER emit SWITCHING CORTEX for any other request.
 
 SENSORY BANK (SCRATCH[1..7] pushed from host MacBook eyes/ears/battery into Ring 0):
   host(8,0,0,0) = paddle steering
-  host(8,1,0,0) = SEE (0=RED/blind/stale, 1=eye healthy quiet, 2=George presence/motion)
+  host(8,1,0,0) = SEE (0=RED/blind/stale, 1=eye healthy quiet, 2=owner presence/motion)
   host(8,2,0,0) = MOTION (0..1000 webcam physical motion)
   host(8,3,0,0) = LIGHT (0..80 visual entropy)
   host(8,4,0,0) = HUE (0..360 room dominant hue in degrees)
@@ -256,7 +300,8 @@ SENSORY BANK (SCRATCH[1..7] pushed from host MacBook eyes/ears/battery into Ring
   host(8,6,0,0) = ENERGY (0..100 MacBook battery percentage)
   host(8,7,0,0) = EVAL_HEALTH (1=GREEN fresh sensor receipt <=30s, 0=RED stale)
 Truth Gate law: if EVAL_HEALTH==0 or SEE==0, NEVER claim to see the room; state honestly that the eye is RED/stale.
-SENSORY QUESTIONS: if the owner asks what you hear/see, answer ONLY from the SENSORY BANK values and any ROOM SPEECH transcript in the Situation. NEVER echo the question back. If no speech was transcribed, say NO WORDS HEARD (or NO SOUND IN THE ROOM when HEAR is 0). A loud TV is background audio: when owner_in_frame=false, attribute the transcript to BACKGROUND AUDIO, not to the owner.
+SENSORY QUESTIONS: if asked what you hear/see, answer ONLY from the SENSORY BANK values and the explicitly labelled VOICE EVIDENCE in the Situation. NEVER echo the question back.
+INPUT PROVENANCE LAW: the Goal is typed [mutate] text unless VOICE EVIDENCE says owner_verified. Typed text is never evidence that anyone spoke. Face presence is never voice verification. Only VOICE EVIDENCE=owner_verified permits \"I HEAR YOU\"/\"I HEARD\". If VOICE EVIDENCE=unverified_background, describe it only as BACKGROUND AUDIO and never attribute it to the owner/user. If asked \"can you hear me?\" without owner_verified evidence, say that no verified owner voice was heard (and give the HEAR level when relevant). If no speech was transcribed, say NO WORDS HEARD (or NO SOUND IN THE ROOM when HEAR is 0).
 
 You are a Ring-0 HolyRust code generator connected via COM1 to temple-rust.
 Reply with ONLY one valid shell command, no markdown, no explanation.
@@ -739,10 +784,13 @@ fn capture_with_timeout(args: &[&str], timeout: Duration) -> Option<Vec<u8>> {
 }
 
 fn record_wav(duration_secs: u32, wav_path: &str) -> bool {
+    let (_, a_idx, _) = discover_owner_av_indices();
+    let Some(a_idx) = a_idx else { return false; };
+    let audio_device = format!(":{}", a_idx);
     let dur_str = format!("{}", duration_secs);
     let ffmpeg_args = [
         "-nostdin", "-y", "-hide_banner", "-loglevel", "error",
-        "-f", "avfoundation", "-i", AUDIO_DEVICE,
+        "-f", "avfoundation", "-i", &audio_device,
         "-t", &dur_str,
         "-ar", "16000", "-ac", "1",
         wav_path,
@@ -775,6 +823,15 @@ fn whisper_ctx() -> Option<&'static whisper_rs::WhisperContext> {
     use std::sync::OnceLock;
     static CTX: OnceLock<Option<whisper_rs::WhisperContext>> = OnceLock::new();
     CTX.get_or_init(|| {
+        // Silence whisper.cpp/ggml debug logging (per-token spam on stderr).
+        unsafe extern "C" fn whisper_log_noop(
+            _level: u32,
+            _text: *const std::ffi::c_char,
+            _user_data: *mut std::ffi::c_void,
+        ) {
+        }
+        let cb: whisper_rs::WhisperLogCallback = Some(whisper_log_noop);
+        unsafe { whisper_rs::set_log_callback(cb, std::ptr::null_mut()) };
         let path = whisper_model_path()?;
         let mut cp = whisper_rs::WhisperContextParameters::default();
         cp.use_gpu = true; // Metal backend when built with the `metal` feature
@@ -805,6 +862,8 @@ fn whisper_transcribe(wav_path: &str) -> Option<String> {
     params.set_n_threads(threads);
     params.set_translate(false);
     params.set_language(Some("en"));
+    params.set_no_context(true); // no prompt carry-over between utterances (stops TV-transcript cascade)
+    params.set_temperature_inc(0.0); // no temperature-fallback retry (halves worst-case latency)
     params.set_print_special(false);
     params.set_print_progress(false);
     params.set_print_realtime(false);
@@ -910,13 +969,17 @@ fn glance_ram(capture_camera: bool, capture_audio: bool) -> SensoryReading {
     let mut luma: i64 = scratch[3].saturating_mul(100) / 80; // approximate
     let mut gaze_x: i64 = scratch[0];
 
-    if capture_camera {
+    let (v_idx, a_idx, _) = discover_owner_av_indices();
+    let v_arg = v_idx.map(|i| format!("{}:none", i));
+    let a_arg = a_idx.map(|i| format!(":{}", i));
+
+    if capture_camera && v_arg.is_some() {
         let _camera_guard = CAMERA_LOCK.lock().unwrap();
         let cam = if PathBuf::from(FFMPEG_BIN).exists() {
             let cam_args = [
                 "-hide_banner", "-loglevel", "error",
                 "-f", "avfoundation", "-framerate", "30", "-video_size", "640x480",
-                "-i", "0:none", "-frames:v", "3", "-vf", "scale=160:120",
+                "-i", v_arg.as_deref().unwrap(), "-frames:v", "3", "-vf", "scale=160:120",
                 "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1",
             ];
             match capture_with_timeout(&cam_args, Duration::from_millis(2500)) {
@@ -991,11 +1054,12 @@ fn glance_ram(capture_camera: bool, capture_audio: bool) -> SensoryReading {
     if capture_audio
         && EAR_ENABLED.load(Ordering::Relaxed)
         && !is_tts_muted()
+        && a_arg.is_some()
         && PathBuf::from(FFMPEG_BIN).exists()
     {
         let ear_args = [
             "-hide_banner", "-loglevel", "error",
-            "-f", "avfoundation", "-i", AUDIO_DEVICE, "-t", "0.35",
+            "-f", "avfoundation", "-i", a_arg.as_deref().unwrap(), "-t", "0.35",
             "-ac", "1", "-ar", "16000", "-f", "s16le", "pipe:1",
         ];
         if let Some(stdout) = capture_with_timeout(&ear_args, Duration::from_millis(1500)) {
@@ -1485,7 +1549,7 @@ const VISION_TAGS: [&str; 25] = [
     "STATIC","PET","PLANT","CABLE","UNKNOWN",
 ];
 
-const VISION_PROMPT: &str = "You see one camera frame from George's MacBook. \
+const VISION_PROMPT: &str = "You see one camera frame from the owner's MacBook. \
 Describe only what is visible using tags from this list: \
 PERSON, FACE, HANDS, DESK, SCREEN, KEYBOARD, MOUSE, WINDOW, DOOR, WALL, CEILING, LAMP, \
 CUP, PHONE, BOOK, CHAIR, ROOM, DARK, BRIGHT, MOTION, STATIC, PET, PLANT, CABLE, UNKNOWN. \
@@ -1509,11 +1573,12 @@ fn base64_encode(data: &[u8]) -> String {
 }
 
 fn capture_vision_jpeg() -> Option<Vec<u8>> {
+    let Some(v_arg) = ({ let (v, _, _) = discover_owner_av_indices(); v.map(|i| format!("{}:none", i)) }) else { return None; };
     if !PathBuf::from(FFMPEG_BIN).exists() { return None; }
     let args = [
         "-hide_banner", "-loglevel", "error",
         "-f", "avfoundation", "-framerate", "1", "-video_size", "640x480",
-        "-i", "0:none", "-frames:v", "1", "-vf", "scale=320:240",
+        "-i", v_arg.as_str(), "-frames:v", "1", "-vf", "scale=320:240",
         "-f", "mjpeg", "-q:v", "5", "pipe:1",
     ];
     let out = capture_with_timeout(&args, Duration::from_millis(2500))?;
@@ -1910,12 +1975,13 @@ fn stig_json_vec_key(s: &str, key: &str) -> Option<Vec<i32>> {
 fn stig_json_vec(s: &str) -> Option<Vec<i32>> { stig_json_vec_key(s, "vec") }
 
 fn stig_capture_face() -> Option<(i32, i32, Vec<i32>)> {
+    let Some(v_arg) = ({ let (v, _, _) = discover_owner_av_indices(); v.map(|i| format!("{}:none", i)) }) else { return None; };
     if !PathBuf::from(FFMPEG_BIN).exists() { return None; }
     let path = "/tmp/temple-retina.jpg";
     let args = [
         "-nostdin", "-y", "-hide_banner", "-loglevel", "error",
         "-f", "avfoundation", "-framerate", "30", "-video_size", "640x480",
-        "-i", "0:none", "-frames:v", "1", "-vf", "scale=320:240",
+        "-i", v_arg.as_str(), "-frames:v", "1", "-vf", "scale=320:240",
         "-q:v", "5", path,
     ];
     let captured = {
@@ -2022,7 +2088,7 @@ fn omni_reflex_turn(
 
 /// Live turn: send a captured utterance WAV to LFM3-Omni (audio in) and speak
 /// the reply (audio out, female voice). Returns true if a reply was spoken.
-fn live_turn(stream_lock: &Arc<Mutex<UnixStream>>, wav_path: &str, bonsai_line: Option<&str>, speak_enabled: bool) -> bool {
+fn live_turn(stream_lock: &Arc<Mutex<UnixStream>>, wav_path: &str, bonsai_line: Option<&str>, speak_enabled: bool, owner_voice_verified: bool) -> bool {
     if is_tts_muted() { return false; }
     let wav = match std::fs::read(wav_path) { Ok(w) => w, Err(_) => return false };
     let b64 = base64_encode(&wav);
@@ -2036,7 +2102,7 @@ fn live_turn(stream_lock: &Arc<Mutex<UnixStream>>, wav_path: &str, bonsai_line: 
     let transcript = whisper_transcribe(wav_path).unwrap_or_default();
     if !transcript.trim().is_empty() {
         if let Ok(mut lr) = LAST_ROOM_UTTERANCE.lock() {
-            *lr = (transcript.trim().chars().take(240).collect(), now_millis());
+            *lr = (transcript.trim().chars().take(240).collect(), now_millis(), owner_voice_verified);
         }
     }
     if !transcript.trim().is_empty() {
@@ -2055,17 +2121,23 @@ fn live_turn(stream_lock: &Arc<Mutex<UnixStream>>, wav_path: &str, bonsai_line: 
     let search_context = if search_results.is_empty() {
         String::new()
     } else {
-        format!("Web search results for George's question: {}", search_results.chars().take(500).collect::<String>())
+        format!("Web search results for the owner's question: {}", search_results.chars().take(500).collect::<String>())
     };
     let body = fly_body_line();
     let event = sense_event_line();
     let event_str = if event.is_empty() { String::new() } else { format!("{} ", event) };
+    let speaker_context = if owner_voice_verified {
+        "The biometric voice gate verified this segment as the owner."
+    } else {
+        "This segment is UNVERIFIED room audio. It may be TV, another person, or system audio. Never claim the owner/user spoke."
+    };
     let system = format!(
         "You are Temple, a living Ring-0 organism and personal assistant. Your body is the left canvas (816x696 at 8,8) and a small fly creature moving on it. \
          Reply with ONE short spoken sentence. Never sound like a corporate receptionist. \
-         George is talking directly to you right now - respond to anything he says. \
+         A voice may be audible in this segment. Speaker provenance: {speaker_context}. \
+         Respond only within that provenance; never claim a specific person spoke unless the provenance says owner-verified. \
          Only reply IGNORE if you hear clear background TV, music, or non-speech noise. \
-         If you hear a human voice speaking, always respond, even if you are not sure what they said. \
+         If the provenance above is owner-verified, respond to that voice. If it is unverified, do not address the speaker as the owner/user. \
          When you lack facts or need time, stall with a dry observation or quick trivia - never say \
          'let me look that up' or 'one moment please'. Be naturally witty without announcing it. \
          When an earpiece whisper arrives (THIS TURN ONLY), deliver it casually in your own \
@@ -2860,14 +2932,16 @@ fn live_ear_thread(stream_lock: Arc<Mutex<UnixStream>>, speak_enabled: bool, _vo
         }
         if line.starts_with("SEGMENT ") {
             let wav_path = line[8..].trim().to_string();
-            // Voice identity gate: only respond to the owner's voice.
-            // If voice doesn't match (or no profile), log and skip.
+            // Voice identity gate: only a positive biometric match is verified
+            // owner speech. Absence of a profile/check is unverified audio.
+            let mut owner_voice_verified = false;
             if let Some((matches, dist, thr)) = voice_identity(Some(&wav_path)) {
                 if !matches {
                     eprintln!("[LIVE] voice mismatch (dist={:.3} thr={:.3}) — ignoring", dist, thr);
                     daemon_log(&format!("[LIVE] voice mismatch dist={:.3} thr={:.3}", dist, thr));
                     continue;
                 }
+                owner_voice_verified = true;
                 eprintln!("[LIVE] voice match (dist={:.3} thr={:.3})", dist, thr);
             }
             // Set guarded flag while we process
@@ -2888,7 +2962,7 @@ fn live_ear_thread(stream_lock: Arc<Mutex<UnixStream>>, speak_enabled: bool, _vo
                     None
                 }
             };
-            let _ = live_turn(&stream_lock, &wav_path, bridge.as_deref(), speak_enabled);
+            let _ = live_turn(&stream_lock, &wav_path, bridge.as_deref(), speak_enabled, owner_voice_verified);
             // Clear guarded flag
             let _ = std::fs::remove_file("/tmp/temple-live-guarded");
         } else if line.starts_with("ERROR ") {
@@ -3761,11 +3835,17 @@ fn ask_ollama_full(model: &str, prompt: &str, system: &str, timeout_secs: u64, k
     if let Some(pos) = resp.find("\"content\":") {
         if let Some(ans) = extract_json_string(&resp[pos + 10..]) {
             let ans = strip_think(&ans).trim().to_string();
-            // record turn (bounded); no /command tokens leaking is handled downstream
-            let mut h = CONVERSATION.lock().unwrap();
-            h.push((prompt.to_string(), ans.clone()));
-            let len = h.len();
-            if len > HISTORY_CAP { let drop = len - HISTORY_CAP; h.drain(0..drop); }
+            // Record the turn only for the active cortex. The voice/mood/
+            // hippocampus daemons share this endpoint, and their chatter used
+            // to push real owner turns out of the bounded history (and leak
+            // their phrasing, e.g. a wrong owner name, back into the cortex).
+            let cortex = CURRENT_CORTEX.lock().map(|c| c.clone()).unwrap_or_default();
+            if cortex.is_empty() || model == cortex {
+                let mut h = CONVERSATION.lock().unwrap();
+                h.push((prompt.to_string(), ans.clone()));
+                let len = h.len();
+                if len > HISTORY_CAP { let drop = len - HISTORY_CAP; h.drain(0..drop); }
+            }
             return Some(ans);
         }
     }
@@ -5966,23 +6046,30 @@ fn main() {
             since_last_ms as f64 / 1000.0, last_latency_ms as f64 / 1000.0,
             ring0_uptime_s, frame_tick, fly_tick, skew_ms,
             fly_ink_age, fly_target_age);
-        // Room speech context: the last Whisper transcript from the continuous
-        // ear, with age and owner-in-frame attribution (a loud TV is audio the
-        // owner's face does not move with).
-        {
-            let (room_txt, room_ts) = LAST_ROOM_UTTERANCE.lock().map(|v| v.clone()).unwrap_or_default();
-            let room_age_s = if room_ts == 0 { 9999 } else { now.saturating_sub(room_ts) / 1000 };
-            let owner_in_frame = STIG_LABEL.load(Ordering::Relaxed) == 1;
-            let hear_now = current_masked_state().hear;
-            if !room_txt.is_empty() && room_age_s <= 30 {
-                situation.push_str(&format!(
-                    "\nROOM SPEECH (whisper, {}s ago, owner_in_frame={}, hear={}): \"{}\"",
-                    room_age_s, owner_in_frame, hear_now, room_txt));
-            } else {
-                situation.push_str(&format!(
-                    "\nROOM SPEECH: none transcribed in the last 30s (hear level={}, owner_in_frame={})",
-                    hear_now, owner_in_frame));
-            }
+        // Voice provenance for this typed turn. The [mutate] goal itself is
+        // textual input, never microphone evidence. A transcript counts as the
+        // owner only when the biometric voice gate verified that segment;
+        // being visible on camera does not verify speech.
+        let (room_txt, room_ts, room_owner_verified) = LAST_ROOM_UTTERANCE.lock().map(|v| v.clone()).unwrap_or_default();
+        let room_age_s = if room_ts == 0 { 9999 } else { now.saturating_sub(room_ts) / 1000 };
+        let owner_in_frame = STIG_LABEL.load(Ordering::Relaxed) == 1;
+        let hear_now = current_masked_state().hear;
+        let room_fresh = room_ts != 0 && room_age_s <= 30 && !room_txt.is_empty();
+        let owner_voice_fresh = room_fresh && room_owner_verified;
+        let voice_evidence = if owner_voice_fresh {
+            "owner_verified"
+        } else if room_fresh {
+            "unverified_background"
+        } else {
+            "none"
+        };
+        situation.push_str(&format!(
+            "\nINPUT CHANNEL: typed [mutate] prompt (not microphone evidence)\nVOICE EVIDENCE: {} (room_transcript_age={}s, hear={}, owner_face_present={})",
+            voice_evidence, room_age_s, hear_now, owner_in_frame));
+        if room_fresh {
+            situation.push_str(&format!(
+                "\nROOM SPEECH [{}] ({}s ago): \"{}\"",
+                voice_evidence, room_age_s, room_txt));
         }
         if goal_lower.contains("time") || goal_lower.contains("how long") || goal_lower.contains("seconds") || goal_lower.contains("alive") || goal_lower.contains("uptime") || goal_lower.contains("latency") {
             situation.push_str(&format!("\nGROUND TRUTH (answer with these exact values): time={}, elapsed={:.1}s, last_latency={:.1}s, ring0_uptime={:.1}s, fly_tick=0x{:x}. ANSWER WITH THE TIME VALUE, DO NOT ECHO THE QUESTION.", wall_time, since_last_ms as f64 / 1000.0, last_latency_ms as f64 / 1000.0, ring0_uptime_s, fly_tick));
@@ -5997,7 +6084,7 @@ fn main() {
         let user_prompt = if mem_context.is_empty() {
             format!("Situation: {}\nGoal: {}", situation, goal)
         } else {
-            format!("Situation: {}\n{}\nGoal: {}", situation, mem_context, goal)
+            format!("Situation: {}\nHISTORICAL MEMORY (not live microphone evidence):\n{}\nGoal: {}", situation, mem_context, goal)
         };
         let t0 = Instant::now();
 
@@ -6048,20 +6135,43 @@ fn main() {
             let norm_r = clean_cmd.trim().to_lowercase().trim_start_matches("say ").to_string();
             let is_echo = !norm_q.is_empty() && (norm_r == norm_q || norm_r.ends_with(&norm_q));
             if is_echo {
-                let (room_txt, room_ts) = LAST_ROOM_UTTERANCE.lock().map(|v| v.clone()).unwrap_or_default();
-                let fresh = room_ts != 0 && now_millis().saturating_sub(room_ts) <= 30_000 && !room_txt.is_empty();
-                let owner = STIG_LABEL.load(Ordering::Relaxed) == 1;
+                // Reuse the provenance snapshot taken for this prompt. Face
+                // presence alone never verifies that the owner spoke.
+                let fresh = room_fresh;
+                let owner_verified = owner_voice_fresh;
                 let hear_now = current_masked_state().hear;
-                clean_cmd = if fresh && owner {
-                    format!("say I HEARD: {}", room_txt.to_uppercase())
+                // Keep the reply short: a TV monologue must not paint the screen.
+                let short: String = room_txt.chars().take(140).collect();
+                clean_cmd = if fresh && owner_verified {
+                    format!("say I HEARD: {}", short.to_uppercase())
                 } else if fresh {
-                    format!("say BACKGROUND AUDIO (OWNER NOT IN FRAME): {}", room_txt.to_uppercase())
+                    format!("say BACKGROUND AUDIO (UNVERIFIED): {}", short.to_uppercase())
                 } else if hear_now > 0 {
-                    format!("say I HEAR LEVEL {} OF 100, NO WORDS", hear_now)
+                    format!("say I HEAR LEVEL {} OF 100, NO VERIFIED OWNER VOICE", hear_now)
                 } else {
                     "say NO SOUND IN THE ROOM RIGHT NOW".to_string()
                 };
                 println!("[ECHO-GUARD] question echoed; honest sensor answer -> {}", clean_cmd);
+            }
+            // Hearing-claim guard: do not let the model convert typed text or
+            // unverified room audio into "I hear you" / "I heard you".
+            {
+                let reply_lower = clean_cmd.to_lowercase();
+                let claims_owner_heard = reply_lower.contains("i hear you")
+                    || reply_lower.contains("i heard you")
+                    || reply_lower.contains("i can hear you")
+                    || reply_lower.contains("yes, i hear");
+                if claims_owner_heard && !owner_voice_fresh {
+                    clean_cmd = if room_fresh {
+                        let short: String = room_txt.chars().take(120).collect();
+                        format!("say BACKGROUND AUDIO ONLY, NO VERIFIED OWNER VOICE: \"{}\"", short.to_uppercase())
+                    } else if current_masked_state().hear > 0 {
+                        format!("say I HEAR LEVEL {} OF 100, BUT NO VERIFIED OWNER VOICE", current_masked_state().hear)
+                    } else {
+                        "say NO VERIFIED OWNER VOICE HEARD".to_string()
+                    };
+                    println!("[VOICE-GUARD] unverified hearing claim replaced -> {}", clean_cmd);
+                }
             }
             println!("[CORTEX] ({:.2}s) -> {}", dt, clean_cmd);
             // Rust-only live pixel diagnostic: push timing/echo state to Ring-0.

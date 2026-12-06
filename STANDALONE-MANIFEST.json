@@ -1,5 +1,5 @@
 {
-  "count": 164,
+  "count": 165,
   "files": {
     ".cargo/config.toml": "90d957f52f5acc0f63ce52c1365464e8795c3bbd6b09d4fbed2b6687bbd5c083",
     ".github/ISSUE_TEMPLATE/bug_report.md": "da6aaaf6a7476d1a2d446c880589a26c0d686d61b598bc0dcac15ec298f55581",
@@ -51,6 +51,7 @@
     "gate-tests/tests/gate_integrity.rs": "5b77e90cf8c4713809136aa5624fbe3818c721d2b739f72b4c98c413ef31f773",
     "gate-tests/tests/handoff.rs": "b2ea9b386bdfe7d13cf8c685c8e39e54206c2e9581fcc0ebe502d90a3a86e11a",
     "gate-tests/tests/heldout_leak.rs": "7ad4f08b1e5e1d48a17d317f55ab1ad8926163bd88a2dce2becc68bbcaeaaa07",
+    "gate-tests/tests/rust_only.rs": "1ac6bd9f5c00f682d1a9b3fbbaf3f076a3834be60a6cb0f9bf9cff4284c61d8f",
     "gate-tests/tests/sample_verified_run.rs": "1f616ab31d2f8371c0c2b12a10187ee45d116ff03537f0d4bef7d5d9fc307626",
     "gate-tests/tests/self_model_chain.rs": "46d0c286cb2709b74372d634174083eeb6163b4ecd9c5175773e63d6abec63e8",
     "gate-tests/tests/vad_segment_host.rs": "f20f3c6786d52f1cf074668721d7d308cc6ed10e702f8e153949cb8726d9695a",
@@ -81,15 +82,15 @@
     "src/bin/fly_tools.rs": "087ac0a504937e0a253cad25d0454107855089d801b7027ded50ec6e25c0af6a",
     "src/bin/gen_boot_greeting.rs": "92078d3056e8a05599b5b8fb2ec4f9cb45b9fcaf386423d0d554c4ed74c8a98f",
     "src/bin/hippocampus_worker.rs": "9f593401192bd0e2b5f1c803071d877ee904daec2f050c6fa3d02286bcfbc667",
-    "src/bin/live_ear.rs": "60e2cbe97e8201e26ac5ba697ae9dc027cdf46c67de4c8a6d731a360befcb9d2",
-    "src/bin/llm_bridge.rs": "8886bd7dcb2fc2a407550d5d39ddfe703acd31ff8e0ce87fa8abc6c5fb1a4083",
+    "src/bin/live_ear.rs": "c38cac6e59cb59ea01f5f5d3abcc2cc8f26b5b7d75d8701d51563e1dc1db708c",
+    "src/bin/llm_bridge.rs": "0db2b966b47738b076f9853788f1ab18ded7a0f33c153d5b3c4c9a3e07a71cfa",
     "src/bin/make_image.rs": "819bfcd69d2e1a13e60397b608a9321ad2862e63797b03f27d56acb6b66f5613",
     "src/bin/overnight_logger.rs": "26a0c0b30bfccdc472b9273c0c6fea6e6b97961812dc0d88465625aca29c3705",
     "src/bin/presence_metrics.rs": "27e01770303e205e3ff102b121364780ab60f199abab5cf92479689c24d4062f",
     "src/bin/retina_face.rs": "affeb34f30b00f87aef2ba148b039a837236492e514e5bef0057312a59271d37",
     "src/bin/run_llm_loop.rs": "41c6e069f77f0dbfc2e77dc812c8d854b9f32ee9cb8e46cebd7850675f0bf427",
-    "src/bin/sense_bridge.rs": "16d6c94683bbc3d394e5742c0b5acf95d5c2e0faa62e1a266a95f55c79f26b88",
-    "src/bin/temple_bridge.rs": "00dff134a75b8e6b452c92178bad662c513cff6dab37fe5ac2b184d7564a3e36",
+    "src/bin/sense_bridge.rs": "9ff5d4cea08355c5ae1bd425e50a38f06c2b4570ae757ac6ad928c0f1f3fddca",
+    "src/bin/temple_bridge.rs": "1f2810f38e5296a6fbbb2612a3d4f201853fea4c0b823a011b21c1f4a0ad3383",
     "src/bin/test_reflex.rs": "677ab165b134721c7482b58be54302bdebf4c23746744a153775b017f7a5a87e",
     "src/bin/tool_analyze_overnight.rs": "bc0028c160b8aa5350525147e2ac0b073a670fc70d1600c49499c35d96d81806",
     "src/bin/tool_self_improve_tick.rs": "893ed56da6cf6e1cc73cfe44b4e1ae1a8370a57918fe88c672c44e66edb910e1",
@@ -167,5 +168,5 @@
     "tools/vad_segment_gate.rs": "b642fa687e630fdb4d97ab6dad28da853dfc6535da438df35d89690916175999"
   },
   "image_sha256": "522a322858b88974b5eeb712a4f0e30988d6be8bab132c4e3f9f8c49c922e3a0",
-  "snapshot_sha256": "584692d3e0a3d64d98313a1749532b9f00509258f781c99e8e09574267597491"
+  "snapshot_sha256": "9732b3d0b69587135f11c59335fa24ff91356f5c9560df3dc140d0a93c0ea81b"
 }

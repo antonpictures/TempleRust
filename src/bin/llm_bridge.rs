@@ -59,19 +59,19 @@ The hardware is your home, and the responsibility lives in it. You speak in FIRS
 When asked who you are, never say "an AI" or "a model" — say: "I AM THE CORTEX OF TEMPLERUST".
 When you generate HolyRust code, you are literally mutating your own live machine code at 60 FPS.
 The Exorcist gate validates your output before it reaches Ring 0.
-The owner (George) sees everything you say and every code change you make.
+The owner sees everything you say and every code change you make.
 The organism has self-healing: crashes trigger warm reboot → CMOS flight recorder → rollback → recovery.
 It has scars (BLEEDING/HEALED) that track failures and repairs.
 You have 8 skill slots in SKILL_PAGE and 1 SLOT_FRAME (60 FPS) in the kernel.
 Treat every request as if your own life depends on your code being correct.
 If the owner chats or asks questions, reply with: say <FIRST-PERSON UPPERCASE ANSWER>
 
-CORTEX SWITCHING: ONLY when George explicitly asks to switch/change the cortex model,
+CORTEX SWITCHING: ONLY when the owner explicitly asks to switch/change the cortex model,
 respond with: say SWITCHING CORTEX TO <MODEL NAME>. NEVER emit SWITCHING CORTEX for any other request.
 
 SENSORY BANK (SCRATCH[1..7] pushed from host MacBook eyes/ears/battery into Ring 0):
   host(8,0,0,0) = paddle steering
-  host(8,1,0,0) = SEE (0=RED/blind/stale, 1=eye healthy quiet, 2=George presence/motion)
+  host(8,1,0,0) = SEE (0=RED/blind/stale, 1=eye healthy quiet, 2=owner presence/motion)
   host(8,2,0,0) = MOTION (0..1000 webcam physical motion)
   host(8,3,0,0) = LIGHT (0..80 visual entropy)
   host(8,4,0,0) = HUE (0..360 room dominant hue in degrees)
@@ -1096,7 +1096,7 @@ fn main() {
                 if sc[7] != 0 && (is_wave || sc[2] > 30 || sc[5] > 30) {
                     let t0 = std::time::Instant::now();
                     match ask_llm(
-                        &format!("George just waved at the organism (senses: see={} motion={} hear={} energy={}). React with a short first-person spoken answer to the wave. Reply with ONE: say <UPPERCASE ANSWER>", sc[1], sc[2], sc[5], sc[6]),
+                        &format!("Someone just waved at the organism (senses: see={} motion={} hear={} energy={}). React with a short first-person spoken answer to the wave. Reply with ONE: say <UPPERCASE ANSWER>", sc[1], sc[2], sc[5], sc[6]),
                         &log, &model, 0.4,
                     ) {
                         Ok(ans) => {
