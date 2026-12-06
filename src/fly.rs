@@ -4,6 +4,11 @@
 use crate::console;
 use crate::serial;
 
+fn frame_count() -> u64 {
+    crate::idt::FRAME_TICK.load(core::sync::atomic::Ordering::Relaxed)
+        .wrapping_add(crate::shell::sim_frames())
+}
+
 const N: usize = 30;
 const SENS: usize = 8;
 const MOT: usize = 6;
@@ -88,6 +93,9 @@ static mut F: Fly = Fly {
     last_serial_tx: 0,
     serial_traffic: 0,
 };
+
+// A spoken reply hides the fly's ink, but never freezes its body again.
+static mut WAS_REPLY: bool = false;
 
 const W: [[i8; N]; N] = build_weights();
 
@@ -458,7 +466,12 @@ fn draw_ink_or_fly() {
 fn tick_once() {
     unsafe {
         if !F.on { return; }
-        if crate::stigmergy::reply_active() { erase_footprint(); return; }
+        // Replies used to freeze the creature entirely. Motion now continues;
+        // only ink deposition and footprint erase are suppressed while the
+        // reply is on screen, with one cleanup erase when it ends.
+        let reply = crate::stigmergy::reply_active();
+        if WAS_REPLY && !reply { erase_footprint(); }
+        WAS_REPLY = reply;
 
         // Sample hardware interoception before sensory processing
         sample_hardware(true);
@@ -500,7 +513,7 @@ fn tick_once() {
         let mut m = 0usize;
         while m < MOT { if F.spike[M0 + m] != 0 { F.acc[m] += 1; } m += 1; }
         F.tick = F.tick.wrapping_add(1);
-        if !F.ink_on { erase_footprint(); }
+        if !F.ink_on && !reply { erase_footprint(); }
         if (F.tick % 4) == 0 { flush_motor_window(); }
         // Pixel seek: snap target to nearest bright pixels and orbit
         if F.seek_on {
@@ -544,8 +557,13 @@ fn tick_once() {
                 }
             }
         }
-        draw_ink_or_fly();
-        if F.ink_on { F.last_ink_tick = F.tick; }
+        if reply {
+            // Motion/heading/seeking already ran above; leave the reply text
+            // unobscured until it clears.
+        } else {
+            draw_ink_or_fly();
+            if F.ink_on { F.last_ink_tick = F.tick; }
+        }
     }
 }
 
@@ -698,7 +716,7 @@ fn print_status() {
         serial::puts(match F.mood { 0 => "calm", 2 => "alert", 3 => "drowsy", _ => "curious" });
         serial::puts(" energy="); serial::put_hex(F.energy as u64);
         serial::puts(" tick="); serial::put_hex(F.tick as u64);
-        serial::puts(" frames="); serial::put_hex(crate::idt::FRAME_TICK.load(core::sync::atomic::Ordering::Relaxed));
+        serial::puts(" frames="); serial::put_hex(frame_count());
         serial::puts(" age="); serial::put_hex(F.tick as u64);
         serial::puts(" ink_age="); serial::put_hex(F.tick.wrapping_sub(F.last_ink_tick) as u64);
         serial::puts(" target_age="); serial::put_hex(F.tick.wrapping_sub(F.last_target_tick) as u64);
@@ -733,7 +751,7 @@ pub fn cmd(line: &str) {
     if line == "fly time" {
         unsafe {
             serial::puts("[FLY] time tick=0x"); serial::put_hex(F.tick as u64);
-            serial::puts(" frames=0x"); serial::put_hex(crate::idt::FRAME_TICK.load(core::sync::atomic::Ordering::Relaxed));
+            serial::puts(" frames=0x"); serial::put_hex(frame_count());
             serial::puts(" ink_age=0x"); serial::put_hex(F.tick.wrapping_sub(F.last_ink_tick) as u64);
             serial::puts(" target_age=0x"); serial::put_hex(F.tick.wrapping_sub(F.last_target_tick) as u64);
             serial::puts("\r\n");
@@ -758,17 +776,19 @@ pub fn cmd(line: &str) {
     }
     if line == "fly sense on" { unsafe { F.sense_on = true; } serial::puts("[FLY] sense on\r\n"); return; }
     if line == "fly sense off" { unsafe { F.sense_on = false; } serial::puts("[FLY] sense off\r\n"); return; }
-    if line == "fly ink on" { unsafe { F.ink_on = true; F.last_ink_tick = F.tick; } serial::puts("[FLY] ink on\r\n"); return; }
+    if line == "fly ink on" { unsafe { F.ink_on = true; F.last_ink_tick = F.tick; crate::paint::set_size(F.ink_brush); crate::paint::set_color(F.ink_color); } serial::puts("[FLY] ink on\r\n"); return; }
     if line == "fly ink off" { unsafe { F.ink_on = false; } serial::puts("[FLY] ink off\r\n"); return; }
     if let Some(rest) = line.strip_prefix("fly ink color ") {
         let c = rest.trim().parse::<u8>().unwrap_or(14).min(15);
         unsafe { F.ink_color = c; }
+        crate::paint::set_color(c); // one palette for fly + paint mode
         serial::puts("[FLY] ink color="); serial::put_hex(c as u64); serial::puts("\r\n");
         return;
     }
     if let Some(rest) = line.strip_prefix("fly ink brush ") {
         let b = rest.trim().parse::<u8>().unwrap_or(2).clamp(1, 5);
         unsafe { F.ink_brush = b; }
+        crate::paint::set_size(b); // one brush size for fly + paint mode
         serial::puts("[FLY] ink brush="); serial::put_hex(b as u64); serial::puts("\r\n");
         return;
     }

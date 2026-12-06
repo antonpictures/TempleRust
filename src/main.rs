@@ -42,6 +42,7 @@ mod cycles;
 mod replay;
 mod tinyllm;
 mod fly;
+mod paint;
 mod time_diag;
 
 use bootloader_api::config::{BootloaderConfig, Mapping};

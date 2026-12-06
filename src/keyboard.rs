@@ -50,7 +50,20 @@ pub fn poll_char() -> Option<u8> {
             // F12 (extended 0x58) toggles the terminal drawer.
             0x58 if extended => { if !released { TERM_TOGGLE.store(true, core::sync::atomic::Ordering::Relaxed); } return None; }
             _ if released => return None,
-            _ if extended => return None,
+            _ if extended => {
+                // Paint-mode arrows arrive as control bytes so the shell input
+                // loop can steer the cursor; other extended keys are ignored.
+                if !released {
+                    match code {
+                        0x48 => return Some(0x11), // up
+                        0x50 => return Some(0x12), // down
+                        0x4B => return Some(0x13), // left
+                        0x4D => return Some(0x14), // right
+                        _ => return None,
+                    }
+                }
+                return None;
+            }
             _ => {}
         }
 
@@ -149,7 +162,20 @@ pub fn take_term_toggle() -> bool { TERM_TOGGLE.swap(false, core::sync::atomic::
         match code {
             0x2A | 0x36 => { SHIFT = !released; return None; }
             _ if released => return None,
-            _ if extended => return None,
+            _ if extended => {
+                // Paint-mode arrows arrive as control bytes so the shell input
+                // loop can steer the cursor; other extended keys are ignored.
+                if !released {
+                    match code {
+                        0x48 => return Some(0x11), // up
+                        0x50 => return Some(0x12), // down
+                        0x4B => return Some(0x13), // left
+                        0x4D => return Some(0x14), // right
+                        _ => return None,
+                    }
+                }
+                return None;
+            }
             _ => {}
         }
         let shift = SHIFT;

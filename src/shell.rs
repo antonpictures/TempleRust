@@ -1,6 +1,7 @@
 //! Ring-0 shell: framebuffer console + PS/2 keyboard, COM1 mirror.
 
 use crate::{console, keyboard, serial, slogln};
+use core::sync::atomic::{AtomicU64, Ordering};
 use crate::fs::redsea::BlockDevice;
 
 const MAX: usize = 512;
@@ -9,6 +10,11 @@ const PROTO_MAX: usize = 512;
 const CUBE_PRESET: &str = "host(4,0,0,0);t=host(7,0,0,0)/16;x=320;y=360;s=90;a=host(5,t,0,0);b=host(6,t,0,0);x0=x-s;y0=y-s;x1=x+s;y1=y-s;x2=x+s;y2=y+s;x3=x-s;y3=y+s;host(3,x0,y0,x1,14);host(3,x1,y0,x2,14);host(3,x2,y0,x3,14);host(3,x3,y0,x0,14);0";
 static mut TICK: u64 = 0;
 pub fn tick_count() -> u64 { unsafe { TICK } }
+
+/// TSC-driven frame count used when IRQ0 is not enabled. `fly status` reports
+/// FRAME_TICK + SIM_FRAMES so the body shows real progress either way.
+pub static SIM_FRAMES: AtomicU64 = AtomicU64::new(0);
+pub fn sim_frames() -> u64 { SIM_FRAMES.load(Ordering::Relaxed) }
 
 pub fn run() -> ! {
     let mut buf = [0u8; MAX];
@@ -60,6 +66,9 @@ fn read_line(buf: &mut [u8; MAX], overflow: &mut bool) -> usize {
                 continue;
             }
             if len == 0 && ch == b'@' { proto = true; proto_overflow = false; proto_buf[0] = ch; proto_len = 1; continue; }
+            // Paint mode consumes arrows/space; spaces at a non-empty prompt
+            // still belong to typed shell commands such as `paint off`.
+            if crate::paint::active() && crate::paint::key(ch, len == 0) { continue; }
             if len == 0 { console::scroll_to_live(); }
             // Scrollback keys (PgUp/PgDn mapped to 0x0B/0x0C by keyboard.rs).
             if ch == 0x0B { console::scrollback(10); continue; }
@@ -102,6 +111,61 @@ fn read_line(buf: &mut [u8; MAX], overflow: &mut bool) -> usize {
     }
 }
 
+// IRQ0 is never unmasked in this kernel (there is no `sti`), so FRAME_TICK
+// stays 0. Drive the 60 Hz simulation from a boot-calibrated TSC clock; the
+// PIT path above still wins whenever FRAME_TICK starts advancing.
+static mut TSC_PER_FRAME: u64 = 3_000_000_000 / 60;
+static mut TSC_LAST: u64 = 0;
+static mut TSC_READY: bool = false;
+
+#[inline(always)]
+unsafe fn port_inb(port: u16) -> u8 {
+    let v: u8;
+    core::arch::asm!("in al, dx", in("dx") port, out("al") v, options(nostack, preserves_flags));
+    v
+}
+
+#[inline(always)]
+unsafe fn port_outb(port: u16, v: u8) {
+    core::arch::asm!("out dx, al", in("dx") port, in("al") v, options(nostack, preserves_flags));
+}
+
+/// One-time TSC calibration: PIT channel 2 counts a 50 ms window (3 frames at
+/// 60 Hz). A failed/unplausible reading keeps the deterministic fallback.
+fn calibrate_tsc_frame() {
+    unsafe {
+        let divisor: u16 = 59_659; // 1_193_182 Hz * 0.050 s
+        port_outb(0x43, 0xB0);     // channel 2, mode 0, lo/hi
+        port_outb(0x42, (divisor & 0xFF) as u8);
+        port_outb(0x42, ((divisor >> 8) & 0xFF) as u8);
+        let gate = port_inb(0x61);
+        port_outb(0x61, gate | 0x10); // gate channel 2 on
+        // Spin on the TSC alone (no port I/O inside the loop — a port read per
+        // iteration is prohibitively slow under emulation), then read the PIT
+        // count once to learn how much real time those cycles represented.
+        let t0 = crate::llama::rdtsc();
+        let mut spin = 0u64;
+        while spin < 20_000_000 {
+            spin = crate::llama::rdtsc().wrapping_sub(t0);
+        }
+        let t1 = crate::llama::rdtsc();
+        port_outb(0x43, 0x80); // latch channel 2
+        let lo = port_inb(0x42) as u64;
+        let hi = port_inb(0x42) as u64;
+        let remaining = lo | (hi << 8);
+        port_outb(0x61, gate & !0x10);
+        let elapsed_ticks = (divisor as u64).wrapping_sub(remaining);
+        let cycles = t1.wrapping_sub(t0);
+        if elapsed_ticks > 32 && cycles > 1_000_000 {
+            // 1_193_182 PIT ticks per second; derive TSC Hz, then /60.
+            let hz = cycles * 1_193_182 / elapsed_ticks;
+            TSC_PER_FRAME = hz / 60;
+        }
+        TSC_LAST = crate::llama::rdtsc();
+        TSC_READY = true;
+    }
+}
+
 fn tick_frame() {
     unsafe { TICK = TICK.wrapping_add(1); }
     crate::idt::kick_watchdog();
@@ -127,24 +191,35 @@ fn tick_frame() {
         crate::console::draw_dock();
     }
     // Hardware 60Hz frame: catch up on every PIT tick we missed (capped).
+    // If IRQ0 never fires, fall back to the calibrated TSC clock.
     let frame_tick = crate::idt::FRAME_TICK.load(core::sync::atomic::Ordering::Relaxed);
     let last = unsafe { LAST_FRAME };
-    let delta = frame_tick.saturating_sub(last);
-    let n = delta.min(4) as usize;
+    let mut n = 0usize;
+    if frame_tick > last {
+        n = frame_tick.saturating_sub(last).min(4) as usize;
+        unsafe { LAST_FRAME = last + n as u64; }
+    } else {
+        if frame_tick < last { unsafe { LAST_FRAME = frame_tick; } }
+        if !unsafe { TSC_READY } { calibrate_tsc_frame(); }
+        let now = crate::llama::rdtsc();
+        let d = now.wrapping_sub(unsafe { TSC_LAST });
+        let per = unsafe { TSC_PER_FRAME }.max(1);
+        if d >= per {
+            n = (d / per).min(4) as usize;
+            unsafe { TSC_LAST = now.wrapping_sub(d % per); }
+        }
+    }
     for _ in 0..n {
         crate::stigmergy::tick();
         crate::fly::tick();
         crate::homeostasis::tick();
+        crate::paint::tick();
     }
-    unsafe { LAST_FRAME = last + n as u64; }
+    if n > 0 {
+        SIM_FRAMES.fetch_add(n as u64, Ordering::Relaxed);
+    }
     if n > 0 && unsafe { !FIRST } { unsafe { FIRST = true; } serial::puts("[HEARTBEAT] 60Hz frame loop alive\r\n"); }
-    if unsafe { TICK } % 2000 != 0 { return; }
-    // Fallback for when timer isn't firing (legacy path)
-    if frame_tick == 0 {
-        crate::stigmergy::tick();
-        crate::fly::tick();
-        crate::homeostasis::tick();
-    }
+    if n == 0 { return; }
     if let Some(f) = crate::hooks::frame() {
         // Flight recorder: mark that a JIT frame is executing.
         if let Some((_, _, nlen)) = crate::slots::active_jit_slot() {
@@ -1478,6 +1553,19 @@ fn exec(line: &str) {
         }
         cmd if cmd.starts_with("jit ") => { crate::jit::run(&cmd[4..]); }
         "jit" => { console::puts("usage: jit 1+2*3\n"); }
+        cmd if cmd.starts_with("paint") => {
+            if !crate::paint::exec(cmd) {
+                console::puts("paint: unknown command\n");
+            } else {
+                serial::puts("[PAINT] ");
+                serial::puts(crate::paint::tool_name());
+                serial::puts(" color="); serial::put_hex(crate::paint::color() as u64);
+                serial::puts(" size="); serial::put_hex(crate::paint::size() as u64);
+                serial::puts(" undo="); serial::put_hex(crate::paint::undo_depth() as u64);
+                serial::puts("\r\n");
+                console::puts("paint: ok\n");
+            }
+        }
         cmd if cmd == "time" || cmd.starts_with("dmn ")
             || cmd == "stigmergy" || cmd == "heatmap" || cmd.starts_with("heatmap ")
             || cmd == "dots" || cmd == "dots off" || cmd == "dots on"
