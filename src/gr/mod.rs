@@ -37,7 +37,7 @@ pub struct CDC {
 impl Default for CDC {
     fn default() -> Self {
         CDC {
-            x0:0,y0:0,width:832,width_internal:832,height:720,flags:0,
+            x0:0,y0:0,width:1280,width_internal:1280,height:720,flags:0,
             palette:[CBGR48::default();COLORS_NUM],
             color:15,bkcolor:0,color2:0,ls:CD3I32{x:0,y:0,z:65536},
             dither_probability_u16:0,r:Mat4x4::ident(),r_norm:0,x:0,y:0,z:0,thick:1,

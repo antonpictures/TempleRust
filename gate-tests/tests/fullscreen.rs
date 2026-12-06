@@ -77,3 +77,21 @@ fn afteregypt_repaints_only_on_mutation() {
     assert!(src.contains("if dirty {\n            draw_desert(px, py, t);"));
     assert!(!src.contains("while llama::rdtsc().wrapping_sub(t0) < 30_000_000 {}"));
 }
+
+#[test]
+fn shell_draw_clamps_to_full_canvas() {
+    let src = fs::read_to_string(repo_root().join("src/shell.rs")).unwrap();
+    assert!(!src.contains(".clamp(8, 824)"), "draw still clipped to the old pane");
+    assert!(!src.contains(".clamp(8, 800)"), "draw text still clipped to the old pane");
+    let gr = fs::read_to_string(repo_root().join("src/gr/mod.rs")).unwrap();
+    assert!(gr.contains("width:1280,width_internal:1280"), "CDC still clips at 832");
+    for required in [
+        "crate::console::canvas_width().saturating_sub(8) as isize",
+        ".clamp(1, 1240)",
+        ".clamp(1, 670)",
+        "crate::console::canvas_width().saturating_sub(24)",
+        "crate::console::canvas_bottom_px().saturating_sub(20)",
+    ] {
+        assert!(src.contains(required), "shell.rs missing full-canvas clamp {:?}", required);
+    }
+}

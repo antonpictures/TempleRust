@@ -1503,9 +1503,9 @@ fn exec(line: &str) {
                 console::puts("draw: cleared\n");
             } else if rest.starts_with("line ") {
                 let mut it = rest[5..].split_whitespace().filter_map(|t| t.parse::<isize>().ok());
-                let x1 = it.next().unwrap_or(0).clamp(8, 824);
+                let x1 = it.next().unwrap_or(0).clamp(8, crate::console::canvas_width().saturating_sub(8) as isize);
                 let y1 = it.next().unwrap_or(0).clamp(8, crate::console::canvas_bottom_px() as isize);
-                let x2 = it.next().unwrap_or(0).clamp(8, 824);
+                let x2 = it.next().unwrap_or(0).clamp(8, crate::console::canvas_width().saturating_sub(8) as isize);
                 let y2 = it.next().unwrap_or(0).clamp(8, crate::console::canvas_bottom_px() as isize);
                 let c = it.next().map(|v| (v as u8).min(15)).unwrap_or(15);
                 if x1 != 0 || y1 != 0 || x2 != 0 || y2 != 0 {
@@ -1517,7 +1517,7 @@ fn exec(line: &str) {
                 }
             } else if rest.starts_with("circle ") {
                 let mut it = rest[7..].split_whitespace().filter_map(|t| t.parse::<isize>().ok());
-                let cx = it.next().unwrap_or(0).clamp(8, 824);
+                let cx = it.next().unwrap_or(0).clamp(8, crate::console::canvas_width().saturating_sub(8) as isize);
                 let cy = it.next().unwrap_or(0).clamp(8, crate::console::canvas_bottom_px() as isize);
                 let r = it.next().unwrap_or(10).clamp(1, 200);
                 let c = it.next().map(|v| (v as u8).min(15)).unwrap_or(15);
@@ -1526,10 +1526,12 @@ fn exec(line: &str) {
                 console::puts("draw: circle ok\n");
             } else if rest.starts_with("rect ") {
                 let mut it = rest[5..].split_whitespace().filter_map(|t| t.parse::<isize>().ok());
-                let x = it.next().unwrap_or(0).clamp(8, 824);
+                let x = it.next().unwrap_or(0).clamp(8, crate::console::canvas_width().saturating_sub(8) as isize);
                 let y = it.next().unwrap_or(0).clamp(8, crate::console::canvas_bottom_px() as isize);
-                let w = it.next().unwrap_or(10).clamp(1, 400);
-                let h = it.next().unwrap_or(10).clamp(1, 400);
+                let max_x = crate::console::canvas_width().saturating_sub(8) as isize;
+                let max_y = crate::console::canvas_bottom_px() as isize;
+                let w = it.next().unwrap_or(10).clamp(1, 1240).min((max_x - x).max(1));
+                let h = it.next().unwrap_or(10).clamp(1, 670).min((max_y - y).max(1));
                 let c = it.next().map(|v| (v as u8).min(15)).unwrap_or(15);
                 let dc = crate::gr::CDC::default();
                 crate::gr::gr_line(&dc, x as i32, y as i32, (x+w) as i32, y as i32, c);
@@ -1539,7 +1541,7 @@ fn exec(line: &str) {
                 console::puts("draw: rect ok\n");
             } else if rest.starts_with("fill ") {
                 let mut it = rest[5..].split_whitespace().filter_map(|t| t.parse::<isize>().ok());
-                let x = it.next().unwrap_or(0).clamp(8, 824);
+                let x = it.next().unwrap_or(0).clamp(8, crate::console::canvas_width().saturating_sub(8) as isize);
                 let y = it.next().unwrap_or(0).clamp(8, crate::console::canvas_bottom_px() as isize);
                 let c = it.next().map(|v| (v as u8).min(15)).unwrap_or(15);
                 let dc = crate::gr::CDC::default();
@@ -1547,7 +1549,7 @@ fn exec(line: &str) {
                 console::puts("draw: fill ok\n");
             } else if rest.starts_with("pixel ") {
                 let mut it = rest[6..].split_whitespace().filter_map(|t| t.parse::<isize>().ok());
-                let x = it.next().unwrap_or(0).clamp(8, 824);
+                let x = it.next().unwrap_or(0).clamp(8, crate::console::canvas_width().saturating_sub(8) as isize);
                 let y = it.next().unwrap_or(0).clamp(8, crate::console::canvas_bottom_px() as isize);
                 let c = it.next().map(|v| (v as u8).min(15)).unwrap_or(15);
                 console::plot(x, y, c);
@@ -1558,8 +1560,8 @@ fn exec(line: &str) {
                     if let Some(q2) = after[q1+1..].find('"') {
                         let x_str = after[..q1].trim();
                         let mut it = x_str.split_whitespace().filter_map(|t| t.parse::<usize>().ok());
-                        let x = it.next().unwrap_or(24).clamp(8, 800);
-                        let y = it.next().unwrap_or(24).clamp(8, 680);
+                        let x = it.next().unwrap_or(24).clamp(8, crate::console::canvas_width().saturating_sub(24));
+                        let y = it.next().unwrap_or(24).clamp(8, crate::console::canvas_bottom_px().saturating_sub(20));
                         let msg = &after[q1+1..q1+1+q2];
                         // sanitize: strip control chars, cap at 40, into fixed buffer
                         let mut buf = [0u8; 40];

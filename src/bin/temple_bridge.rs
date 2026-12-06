@@ -2480,7 +2480,7 @@ fn live_turn(stream_lock: &Arc<Mutex<UnixStream>>, wav_path: &str, bonsai_line: 
         "This segment is UNVERIFIED room audio. It may be TV, another person, or system audio. Never claim the owner/user spoke."
     };
     let system = format!(
-        "You are Temple, a living Ring-0 organism and personal assistant. Your body is the left canvas (816x696 at 8,8) and a small fly creature moving on it. \
+        "You are Temple, a living Ring-0 organism and personal assistant. Your body is the left canvas (1264x684 at 8,8, x 8..1272, y 8..692) and a small fly creature moving on it. \
          Reply with ONE short spoken sentence, or with MUTATE: <short intent> when the room calls for a visual change. \
          Never output HolyRust, draw commands, or coordinates; AliceG4U compiles your MUTATE intent into HolyRust. \
          A voice may be audible in this segment. Speaker provenance: {speaker_context}. \
@@ -2568,7 +2568,7 @@ fn live_turn(stream_lock: &Arc<Mutex<UnixStream>>, wav_path: &str, bonsai_line: 
                  draw fill x y color\n\
                  draw pixel x y color\n\
                  draw text x y \"msg\" color\n\
-                 Colors 0-15. Canvas 816x696 at 8,8. Work in small steps (1-3 commands).\n\
+                 Colors 0-15. Canvas 1264x684 at 8,8 (x 8..1272, y 8..692). Work in small steps (1-3 commands).\n\
                  User request: {}",
                 search_q
             );
@@ -3478,6 +3478,160 @@ fn validate_fly(line: &str) -> bool {
     }
 }
 
+
+// ---- Bio Screen Creature (screen_mind) ----
+// AliceG4U sees the real canvas every beat and steers it with opcode lines
+// only. Sensation -> mood -> form: vitals + rolling memory keep the creature
+// coherent instead of amnesia-scribbling. Zero prose is ever spoken from here.
+
+static SCREEN_MIND_ACTIVE: AtomicBool = AtomicBool::new(false);
+static SCREEN_MIND_GOAL: Mutex<String> = Mutex::new(String::new());
+
+fn screen_mind_set_goal(s: &str) {
+    if let Ok(mut g) = SCREEN_MIND_GOAL.lock() { *g = s.to_string(); }
+}
+
+fn screen_mind_goal() -> String {
+    SCREEN_MIND_GOAL.lock().map(|g| g.clone()).unwrap_or_default()
+}
+
+/// Metabolic pacing: a calm room breathes slowly; movement, sound or a new
+/// directive quickens the beat.
+fn screen_mind_pace_ms(motion: i64, hear: i64, goal_changed: bool) -> u64 {
+    if motion >= 20 || hear >= 15 || goal_changed { 1500 } else { 4500 }
+}
+
+fn screen_mind_label() -> &'static str {
+    match STIG_LABEL.load(Ordering::Relaxed) {
+        1 => "OWNER", 2 => "STRANGER", 3 => "FRIEND", _ => "UNKNOWN",
+    }
+}
+
+fn screen_mind_coords_sane(cmd: &str) -> bool {
+    if cmd.contains("host(") || cmd.contains("say ") || cmd.starts_with("say") { return false; }
+    cmd.split_whitespace()
+        .filter_map(|w| w.parse::<i32>().ok())
+        .all(|v| (-64..=4096).contains(&v))
+}
+
+/// Strict opcode parser: one INTENT line plus at most four OP: lines.
+/// Everything else (prose, markdown, say, host calls) is dropped on the floor.
+fn parse_screen_mind(resp: &str) -> (String, Vec<String>) {
+    let mut intent = String::new();
+    let mut ops: Vec<String> = Vec::new();
+    for raw in resp.lines() {
+        let line = raw.trim().trim_matches('`').trim();
+        let line = line.trim_start_matches(['-', '>', '*']).trim();
+        if let Some(rest) = line.strip_prefix("INTENT:") {
+            intent = rest.trim().trim_matches('`').chars().take(80).collect();
+        } else if let Some(rest) = line.strip_prefix("OP:") {
+            if ops.len() >= 4 { continue; }
+            let cmd = rest.trim().trim_matches('`').trim().to_string();
+            if (validate_draw(&cmd) || validate_fly(&cmd)) && screen_mind_coords_sane(&cmd) {
+                ops.push(cmd);
+            }
+        }
+    }
+    (intent, ops)
+}
+
+/// Anti-flicker: a fresh clear is suppressed for 3 beats after the last one,
+/// so the creature evolves additively instead of strobing.
+fn screen_mind_filter_ops(ops: Vec<String>, beats_since_clear: usize) -> Vec<String> {
+    ops.into_iter()
+        .filter(|op| !(op == "draw clear" && beats_since_clear < 3))
+        .collect()
+}
+
+fn screen_mind_sleep(ms: u64) {
+    let mut left = ms;
+    while left > 0 && SCREEN_MIND_ACTIVE.load(Ordering::Relaxed) {
+        let chunk = left.min(250);
+        thread::sleep(Duration::from_millis(chunk));
+        left -= chunk;
+    }
+}
+
+fn screen_mind_loop(stream_lock: Arc<Mutex<UnixStream>>) {
+    let model = env::var("TEMPLE_SCREEN_MIND_MODEL").unwrap_or_else(|_| "AliceG4U:latest".to_string());
+    println!("[MIND] bio screen creature awake (model={})", model);
+    daemon_log("[MIND] awake");
+    let mut beat: usize = 0;
+    let mut last_clear: Option<usize> = None;
+    let mut prev_intent = String::new();
+    let mut history: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+    let mut last_goal = screen_mind_goal();
+    while SCREEN_MIND_ACTIVE.load(Ordering::Relaxed) {
+        // Yield instantly to the human: voice, typed turns, loops, TTS.
+        if CORTEX_BUSY.load(Ordering::Relaxed)
+            || LOOP_ACTIVE.load(Ordering::Relaxed)
+            || is_tts_muted()
+        {
+            thread::sleep(Duration::from_millis(400));
+            continue;
+        }
+        let _guard = match OLLAMA_IN_FLIGHT.try_lock() {
+            Ok(g) => g,
+            Err(_) => {
+                thread::sleep(Duration::from_millis(400));
+                continue;
+            }
+        };
+        if !SCREEN_MIND_ACTIVE.load(Ordering::Relaxed) { break; }
+
+        let grid = read_canvas_grid(&stream_lock);
+        let scratch = *LAST_SCRATCH.lock().unwrap();
+        let (motion, hear, hue) = (scratch[2], scratch[5], scratch[4]);
+        let goal = screen_mind_goal();
+        let goal_changed = goal != last_goal;
+        last_goal = goal.clone();
+        let hist: Vec<String> = history.iter().cloned().collect();
+        let prompt = format!(
+            "You are the Bio Screen Creature growing on a 1264x684 canvas (x 8..1272, y 8..692, colors 0-15).\n             Canvas grid 25 (hex colors, rows separated by /): {}\n             Vitals: label={} motion={} light={} hue={} hear={} energy={} dwell_s={} absent_s={}\n             Goal: {}\nLast intent: {}\nYour last 10 ops:\n{}\n             Grow a coherent living form in 1-4 small additive strokes. Output ONLY these lines, no prose:\n             INTENT: <at most 10 words>\n             OP: draw line x1 y1 x2 y2 c\n             OP: draw circle cx cy r c\n             OP: draw rect x y w h c  (w and h are WIDTH and HEIGHT, not corners)\n             OP: draw fill x y c | OP: draw pixel x y c | OP: draw text x y \"msg\" c\n             OP: fly target x y | OP: fly mood calm|curious|alert|drowsy\n             OP: draw clear is rare - only to start a new form.",
+            if grid.is_empty() { "(blank)".to_string() } else { grid.chars().take(1500).collect() },
+            screen_mind_label(), motion, scratch[3], hue, hear, scratch[6],
+            stigmergy_temporal(4), stigmergy_temporal(5),
+            if goal.is_empty() { "(none - evolve a coherent form)".to_string() } else { goal },
+            if prev_intent.is_empty() { "(none yet)".to_string() } else { prev_intent.clone() },
+            if hist.is_empty() { "(none)".to_string() } else { hist.join("\n") },
+        );
+        let payload = format!(
+            "{{\"model\":\"{}\",\"prompt\":\"{}\",\"stream\":false,\"think\":false,\"keep_alive\":-1,\"options\":{{\"temperature\":0.65,\"num_predict\":140}}}}",
+            json_escape(&model), json_escape(&prompt)
+        );
+        let raw = http_post_json("/api/generate", &payload, 6);
+        drop(_guard);
+        let Some(raw) = raw else {
+            screen_mind_sleep(screen_mind_pace_ms(motion, hear, goal_changed));
+            continue;
+        };
+        let text = raw.find("\"response\":")
+            .and_then(|pos| extract_json_string(&raw[pos + 11..]))
+            .unwrap_or(raw);
+        let (intent, parsed) = parse_screen_mind(&text);
+        let since_clear = match last_clear {
+            Some(c) => beat.saturating_sub(c),
+            None => usize::MAX,
+        };
+        let ops = screen_mind_filter_ops(parsed, since_clear);
+        for op in &ops {
+            let out = stig_send(&stream_lock, op);
+            daemon_log(out.trim());
+            history.push_back(op.clone());
+            while history.len() > 10 { history.pop_front(); }
+            if op == "draw clear" { last_clear = Some(beat); }
+        }
+        if !intent.is_empty() { prev_intent = intent.clone(); }
+        println!("[MIND] beat={} intent={} ops={}", beat, intent, ops.len());
+        daemon_log(&format!("[MIND] intent={} ops={}", intent, ops.len()));
+        beat += 1;
+        screen_mind_sleep(screen_mind_pace_ms(motion, hear, goal_changed));
+    }
+    println!("[MIND] asleep");
+    daemon_log("[MIND] asleep");
+}
+
+
 /// Parse Bonsai director response into (thought, draws, voice, fly cmds).
 fn parse_director(resp: &str) -> (String, Vec<String>, String, Vec<String>) {
     let mut thought = String::new();
@@ -3521,7 +3675,7 @@ fn bonsai_direct(subject: &str, k: usize, n: usize, grid: &str, prev_ops: &str, 
     let body = fly_body_line();
     let sense = LAST_SENSE.lock().ok().map(|v| v.clone()).unwrap_or_default();
     let prompt = format!(
-        "You are directing a drawing robot and its small fly creature on an 816x696 screen (x 8..824, y 8..704, colors 0-15).\n\
+        "You are directing a drawing robot and its small fly creature on an 1264x684 screen (x 8..1272, y 8..692, colors 0-15).\n\
          Goal: draw a recognizable {}.\n\
          Step {}/{}. Fly/body state: {}\n\
          Hardware sense: {}\n\
@@ -4635,7 +4789,7 @@ fn run_competition(stream_lock: Arc<Mutex<UnixStream>>, theme: String, models: V
             // Ask the model
             let prompt = if mode == "fly" {
                 format!(
-                    "You are in a drawing competition. Theme: {}. Canvas 816x696. Step {}/{}.\n\
+                    "You are in a drawing competition. Theme: {}. Canvas 1264x684 (x 8..1272, y 8..692). Step {}/{}.\n\
                      You control a fly with a paintbrush. Emit FLY: fly target x y waypoints to trace the subject.\n\
                      The fly moves continuously and leaves ink. Plan a path. You may also DRAW: for text/labels.\n\
                      Canvas grid (hex): {}\nPrevious: {}\nCritique: {}\n\n\
@@ -4648,7 +4802,7 @@ fn run_competition(stream_lock: Arc<Mutex<UnixStream>>, theme: String, models: V
                 )
             } else {
                 format!(
-                    "You are in a drawing competition. Theme: {}. Canvas 816x696. Step {}/{}.\n\
+                    "You are in a drawing competition. Theme: {}. Canvas 1264x684 (x 8..1272, y 8..692). Step {}/{}.\n\
                      Draw a recognizable {}. Use 2-5 primitives per step.\n\
                      Canvas grid (hex): {}\nPrevious: {}\nCritique: {}\n\n\
                      OUTPUT: THOUGHT: <critique>\nDRAW: draw clear (step 1 only)\nDRAW: draw circle x y r c\n...\nFLY: fly target x y (optional)\nVOICE: <narration>\n\n\
@@ -5328,6 +5482,12 @@ fn main() {
         thread::spawn(move || hippocampus_worker_loop(hippo_stream));
     }
 
+    if env::var("TEMPLE_SCREEN_MIND").map(|v| v == "1").unwrap_or(false) {
+        SCREEN_MIND_ACTIVE.store(true, Ordering::Relaxed);
+        let ls = Arc::clone(&stream_lock);
+        thread::spawn(move || screen_mind_loop(ls));
+    }
+
     // Interactive CLI loop
     let stdin = std::io::stdin();
     let mut reader = stdin.lock();
@@ -5372,6 +5532,46 @@ fn main() {
                 Some(steps) => run_auto(&steps),
                 None => println!("[AUTO] unknown script: {}", goal[4..].trim()),
             }
+            continue;
+        }
+
+        // mind on/off/goal/status - the Bio Screen Creature (screen_mind)
+        if goal_lower == "mind on" {
+            if SCREEN_MIND_ACTIVE.load(Ordering::Relaxed) {
+                println!("[MIND] already awake");
+            } else {
+                SCREEN_MIND_ACTIVE.store(true, Ordering::Relaxed);
+                let ls = Arc::clone(&stream_lock);
+                println!("[MIND] waking the bio screen creature");
+                daemon_log("[MIND] on");
+                thread::spawn(move || screen_mind_loop(ls));
+            }
+            continue;
+        }
+        if goal_lower == "mind off" {
+            SCREEN_MIND_ACTIVE.store(false, Ordering::Relaxed);
+            println!("[MIND] going to sleep");
+            daemon_log("[MIND] off");
+            continue;
+        }
+        if goal_lower == "mind status" {
+            println!("[MIND] active={} goal={}",
+                SCREEN_MIND_ACTIVE.load(Ordering::Relaxed), screen_mind_goal());
+            continue;
+        }
+        if goal_lower.starts_with("mind goal") {
+            // Typed owner directive only. Background TV / Stranger Channel
+            // speech never reaches this stdin path, by construction.
+            let directive = goal[9..].trim();
+            if directive.is_empty() || directive.eq_ignore_ascii_case("clear") {
+                screen_mind_set_goal("");
+                println!("[MIND] goal cleared");
+            } else {
+                let d = directive.strip_prefix("goal").map(|s| s.trim()).unwrap_or(directive);
+                screen_mind_set_goal(d);
+                println!("[MIND] goal set: {}", d);
+            }
+            daemon_log("[MIND] goal updated");
             continue;
         }
 
@@ -6793,3 +6993,53 @@ mod answer_drawing_tests {
     }
 }
 
+
+#[cfg(test)]
+mod screen_mind_tests {
+    use super::*;
+
+    #[test]
+    fn parse_extracts_intent_and_ops_rejects_rest() {
+        let resp = "Here is your reef!\n\
+            INTENT: grow reef tendrils\n\
+            OP: draw line 8 8 1200 300 11\n\
+            OP: say hello there\n\
+            OP: host(9, 1, 2, 3)\n\
+            OP: draw rect 10 10 999999 20 5\n\
+            OP: draw pixel 640 360 14\n\
+            some prose OP: draw pixel 1 2 3\n\
+            ```\n";
+        let (intent, ops) = parse_screen_mind(resp);
+        assert_eq!(intent, "grow reef tendrils");
+        assert_eq!(ops, vec![
+            "draw line 8 8 1200 300 11".to_string(),
+            "draw pixel 640 360 14".to_string(),
+        ]);
+    }
+
+    #[test]
+    fn parse_caps_at_four_ops() {
+        let mut resp = String::from("INTENT: x\n");
+        for i in 0..6 {
+            resp.push_str(&format!("OP: draw pixel {} {} 5\n", 10 + i, 10 + i));
+        }
+        let (_intent, ops) = parse_screen_mind(&resp);
+        assert_eq!(ops.len(), 4);
+    }
+
+    #[test]
+    fn antiflicker_suppresses_back_to_back_clear() {
+        let ops = vec!["draw clear".to_string(), "draw pixel 8 8 5".to_string()];
+        assert_eq!(screen_mind_filter_ops(ops.clone(), 1), vec!["draw pixel 8 8 5".to_string()]);
+        assert!(screen_mind_filter_ops(ops.clone(), 3).contains(&"draw clear".to_string()));
+        assert!(screen_mind_filter_ops(ops, usize::MAX).contains(&"draw clear".to_string()));
+    }
+
+    #[test]
+    fn metabolic_pace_fast_vs_calm() {
+        assert_eq!(screen_mind_pace_ms(0, 0, false), 4500);
+        assert_eq!(screen_mind_pace_ms(20, 0, false), 1500);
+        assert_eq!(screen_mind_pace_ms(0, 15, false), 1500);
+        assert_eq!(screen_mind_pace_ms(0, 0, true), 1500);
+    }
+}
