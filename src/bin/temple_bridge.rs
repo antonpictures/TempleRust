@@ -2726,6 +2726,10 @@ fn stigmergy_temporal(what: usize) -> i64 {
 }
 
 fn parse_hex_field(s: &str, key: &str) -> Option<u64> {
+    // Callers may pass either "dist" or "dist="; normalize so the needle is
+    // always exactly "dist=". Without this, callers passing "dist=" searched
+    // for "dist==" and never matched (face learning never fired).
+    let key = key.trim_end_matches('=');
     let needle = format!("{}=", key);
     let i = s.find(&needle)? + needle.len();
     let rest = &s[i..];
@@ -7250,5 +7254,31 @@ mod body_schema_tests {
         }
         // Header + exactly the four mapped body lines.
         assert_eq!(s.lines().count(), 5, "body schema must stay a compact 4-line block");
+    }
+}
+
+#[cfg(test)]
+mod face_parse_tests {
+    use super::*;
+
+    const FACE: &str = "[STIGMERGY] face label=OWNER slot=0x0 dist=0x0000000000000576 d2=0x800 lock=0x1";
+
+    #[test]
+    fn callers_may_pass_the_equals_sign() {
+        assert_eq!(parse_hex_i32(FACE, "dist="), Some(1398));
+        assert_eq!(parse_hex_i32(FACE, "d2="), Some(2048));
+        assert_eq!(parse_hex_i32(FACE, "lock="), Some(1));
+    }
+
+    #[test]
+    fn bare_keys_still_parse() {
+        assert_eq!(parse_hex_i32(FACE, "dist"), Some(1398));
+        assert_eq!(parse_hex_field(FACE, "lock"), Some(1));
+    }
+
+    #[test]
+    fn missing_field_is_none_not_a_false_match() {
+        assert_eq!(parse_hex_i32(FACE, "nope="), None);
+        assert_eq!(parse_hex_i32("[STIGMERGY] face label=UNKNOWN no_face lock=0", "dist="), None);
     }
 }
