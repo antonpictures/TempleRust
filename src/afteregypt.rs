@@ -333,14 +333,12 @@ fn draw_desert(px: isize, py: isize, t: u64) {
         line(0, y, w - 1, y, 12);
         y += 12;
     }
-    // Pilgrim (player position, relative to center).
-    let py = py + cx;
-    console::plot(py, px, 15);
-    console::plot(py, px + 1, 15);
+    // Pilgrim: px is horizontal, py vertical (screen space, not swapped).
+    console::plot(px, py, 15);
+    console::plot(px, py + 1, 15);
     console::draw_text(16, 16, "AFTER EGYPT - WALK TO MOUNT HOREB", console::YELLOW);
     console::draw_text(16, 40, "w/a/s/d move   e burning bush   b rock   c cloud   q quit", console::LIGHT_GRAY);
-    let summit = horizon - 10 * rh;
-    if (py - cx).abs() <= 80 && px >= summit - 16 && px <= summit + 48 {
+    if (px - cx).abs() <= 80 && py >= summit - 16 && py <= summit + 48 {
         console::draw_text(cx.saturating_sub(110) as usize, 200, "PRESS e : BURNING BUSH", console::LIGHT_GREEN);
     }
 }
@@ -397,12 +395,13 @@ pub fn afteregypt_loop() {
     unsafe { PIETY = 0; GOD_SLOT = 0; GOD_FIFO_N = 0; }
     serial::puts("[AFTEREGYPT] start\r\n");
     console::puts("AFTER EGYPT - Mount Horeb. w/a/s/d, e=bush, b=rock, c=cloud, q=quit\n");
+    let w = console::canvas_width() as isize;
     let bottom = console::canvas_bottom_px() as isize;
     let horizon = bottom * 2 / 3;
     let rh = (horizon - 40) / 12;
-    // Start on the slope near the burning bush, not on the far desert floor.
-    let mut px: isize = horizon - 10 * rh + 60;
-    let mut py: isize = 0;
+    // Start centered on the slope near the burning bush.
+    let mut px: isize = w / 2;
+    let mut py: isize = horizon - 10 * rh + 60;
     let mut t: u64 = 0;
     // A full-canvas repaint is expensive in Ring 0. Paint once, then only on a
     // real state change (movement / scene switch) so the scene stays complete
@@ -413,10 +412,10 @@ pub fn afteregypt_loop() {
         if let Some(ch) = keyboard::poll_char() {
             match ch {
                 b'q' | b'Q' => break,
-                b'a' | b'A' => px = (px - 12).max(0),
-                b'd' | b'D' => px = (px + 12).min(console::canvas_bottom_px() as isize),
-                b'w' | b'W' => py = (py - 12).max((console::canvas_width() as isize / -2) + 8),
-                b's' | b'S' => py = (py + 12).min(console::canvas_width() as isize / 2 - 8),
+                b'a' | b'A' => px = (px - 12).max(8),
+                b'd' | b'D' => px = (px + 12).min(w - 8),
+                b'w' | b'W' => py = (py - 12).max(8),
+                b's' | b'S' => py = (py + 12).min(bottom - 8),
                 b'e' | b'E' => bush_oracle(),
                 b'b' | b'B' => {
                     serial::puts("[AFTEREGYPT] rock\r\n");
