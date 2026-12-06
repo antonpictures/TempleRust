@@ -860,43 +860,36 @@ fn exec(line: &str) {
             crate::hooks::clear_frame();
             crate::console::clear_banner();
             crate::console::draw_text(24, 24, "RING-0 REPLY:", crate::console::LIGHT_CYAN);
-            // Wrap to the measured left-canvas width (SPLIT_X) on word
-            // boundaries, never splitting a UTF-8 char. No allocation needed.
-            let max_chars = (crate::console::SPLIT_X
-                .saturating_sub(24 + 8)) / crate::console::CELL_W_PX;
+            // Wrap to the measured left-canvas width (SPLIT_X). No allocation.
+            // CELL_W_PX = 8 * GLYPH_SCALE = 16 px per char; reserve 24 px margin.
+            let max_chars = (crate::console::SPLIT_X.saturating_sub(24 + 8)) / crate::console::CELL_W_PX;
             let max_chars = if max_chars < 8 { 8 } else { max_chars };
             let mut row_y = 56usize;
             let mut start = 0usize;
             while start < msg.len() && row_y < 680 {
-                let mut count = 0usize;
+                // Find the byte end of at most max_chars chars.
                 let mut end = start;
-                let mut last_space: Option<usize> = None;
+                let mut count = 0usize;
                 for (off, ch) in msg[start..].char_indices() {
-                    if count >= max_chars {
-                        break;
-                    }
-                    if ch == ' ' {
-                        last_space = Some(start + off);
-                    }
-                    count += 1;
+                    if count >= max_chars { break; }
                     end = start + off + ch.len_utf8();
+                    count += 1;
                 }
+                // Prefer breaking on a space inside the window.
+                let mut break_at = end;
                 if end < msg.len() {
-                    if let Some(sp) = last_space {
-                        if sp > start {
-                            end = sp;
-                        }
+                    if let Some(sp) = msg[start..end].rfind(' ') {
+                        if sp > start { break_at = start + sp; }
                     }
                 }
-                let slice = msg[start..end].trim();
+                let slice = msg[start..break_at].trim();
                 if !slice.is_empty() {
                     crate::console::draw_text(24, row_y, slice, crate::console::YELLOW);
                 }
-                row_y += 24;
-                start = end;
-                while start < msg.len() && msg.as_bytes()[start] == b' ' {
-                    start += 1;
-                }
+                row_y += crate::console::LINE_PITCH_PX;
+                start = break_at;
+                while start < msg.len() && msg.as_bytes()[start] == b' ' { start += 1; }
+                if break_at == start { start += 1; } // safety against infinite loop
             }
             console::puts(msg);
             console::puts("\n");
