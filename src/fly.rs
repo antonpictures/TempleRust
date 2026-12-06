@@ -28,6 +28,14 @@ const Y_MAX: i32 = 700;
 const MAX_WAYPOINTS: usize = 32;
 const WP_ARRIVE: i32 = 14;
 
+// Interoception: variables, not adjectives. Each one integrates history,
+// drives behavior and is logged as a number. None is ever narrated as a
+// feeling: the dock shows `E0320 F012 N045`, and the human may feel whatever
+// those numbers earn.
+const SEEN_RING: usize = 16;
+const FEAR_DECAY: i16 = 2;
+const NOVELTY_DECAY: i16 = 2;
+
 struct Fly {
     on: bool,
     x: i32,
@@ -68,6 +76,12 @@ struct Fly {
     wp_idx: u8,
     wp_on: bool,
     wp_loop: bool,
+    // Interoception (mechanisms, not adjectives)
+    fear: i16,              // 0..255: rises on motion/load/depletion, decays
+    novelty: i16,           // 0..255: rises on unseen patches, habituates
+    patch_hash: u32,        // hash of the 5x5 view under the fly
+    seen: [u32; SEEN_RING],  // recent view hashes for habituation
+    seen_idx: u8,
 }
 
 static mut F: Fly = Fly {
@@ -108,6 +122,11 @@ static mut F: Fly = Fly {
     wp_idx: 0,
     wp_on: false,
     wp_loop: false,
+    fear: 0,
+    novelty: 0,
+    patch_hash: 0,
+    seen: [0; SEEN_RING],
+    seen_idx: 0,
 };
 
 // A spoken reply hides the fly's ink, but never freezes its body again.
@@ -163,6 +182,47 @@ fn rng_next() -> u32 {
 
 fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32 { if v < lo { lo } else if v > hi { hi } else { v } }
 fn clamp_i16(v: i16, lo: i16, hi: i16) -> i16 { if v < lo { lo } else if v > hi { hi } else { v } }
+
+/// Novelty earned by one look: a fresh view pulls hard, and the response
+/// halves as the same view repeats (8, 4, 2, 1). Habituation is arithmetic,
+/// not a claim.
+pub fn novelty_gain(repeats: u32) -> i16 {
+    match repeats {
+        0 => 8,
+        1..=3 => 4,
+        4..=7 => 2,
+        _ => 1,
+    }
+}
+
+/// One fear step from real signals plus decay. Fear is an integrator over
+/// canvas motion, serial activity, energy depletion and wall proximity,
+/// bounded 0..255. Deliberately not driven by raw TSC delta: that measures
+/// elapsed cycles between ticks (constant by design), not jitter.
+pub fn fear_step(prev: i16, motion: u8, serial: u8, energy: i16, wall: i16) -> i16 {
+    let mut input: i16 = 0;
+    if motion > 100 { input += 6; }
+    if serial > 40 { input += 2; }
+    if energy < 200 { input += 2; }
+    if wall > 15 { input += 2; }
+    clamp_i16(prev + input - FEAR_DECAY, 0, 255)
+}
+
+/// One novelty step: gain from this look minus constant decay. With a repeated
+/// view the gain collapses to 1 < decay, so novelty falls back to zero.
+pub fn novelty_step(prev: i16, repeats: u32) -> i16 {
+    clamp_i16(prev + novelty_gain(repeats) - NOVELTY_DECAY, 0, 255)
+}
+
+/// Energy cost or gain of one motor action: darting spends 10, resting
+/// recovers 2, everything else is free. Clamped to 0..1200.
+pub fn energy_step(energy: i16, motor: usize) -> i16 {
+    match motor {
+        3 => (energy - 10).max(0),
+        5 => (energy + 2).min(1200),
+        _ => energy,
+    }
+}
 
 #[inline(always)]
 fn rdtsc() -> u64 {
@@ -269,6 +329,9 @@ fn sample_sensory() -> [i16; SENS] {
         let mut max_b: i16 = 0;
         let mut left_sum: i16 = 0;
         let mut right_sum: i16 = 0;
+        // FNV-1a over the 5x5 brightness patch: the fly's view fingerprint,
+        // used by habituation (a repeated fingerprint earns less novelty).
+        let mut hash: u32 = 2_166_136_261;
         let mut i = -2i32;
         while i <= 2 {
             let mut j = -2i32;
@@ -280,6 +343,7 @@ fn sample_sensory() -> [i16; SENS] {
                     match c { 0=>0, 1=>3, 2=>5, 3=>8, 4=>4, 5=>6, 6=>3, 7=>10,
                               8=>2, 9=>7, 10=>9, 11=>12, 12=>6, 13=>8, 14=>13, _=>15 }
                 } else { 0 };
+                hash = (hash ^ b as u32).wrapping_mul(16_777_619);
                 if b < min_b { min_b = b; }
                 if b > max_b { max_b = b; }
                 if j < 0 { left_sum += b; } else if j > 0 { right_sum += b; }
@@ -287,6 +351,7 @@ fn sample_sensory() -> [i16; SENS] {
             }
             i += 1;
         }
+        F.patch_hash = hash;
         s[0] = clamp_i16(max_b - min_b, 0, 20);
         s[1] = clamp_i16((right_sum - left_sum) / 3, -20, 20);
         // S2/S3 pheromone gradient
@@ -319,6 +384,29 @@ fn sample_sensory() -> [i16; SENS] {
         // S7 energy
         s[7] = (F.energy / 64).clamp(-10, 20);
         s
+    }
+}
+
+/// Advance the interoceptive variables from the freshly sampled body state.
+/// Habituation is a ring of recent view hashes: a repeated view earns less.
+fn update_interoception() {
+    unsafe {
+        let mut repeats = 0u32;
+        let mut i = 0usize;
+        while i < SEEN_RING {
+            if F.seen[i] == F.patch_hash { repeats += 1; }
+            i += 1;
+        }
+        F.seen[F.seen_idx as usize] = F.patch_hash;
+        F.seen_idx = (((F.seen_idx as usize) + 1) % SEEN_RING) as u8;
+        F.novelty = novelty_step(F.novelty, repeats);
+        // Wall proximity in the same 0..20 units the retina uses.
+        let wd = [F.x - X_MIN, X_MAX - F.x, F.y - Y_MIN, Y_MAX - F.y];
+        let mut minw = wd[0];
+        let mut w = 1usize;
+        while w < 4 { if wd[w] < minw { minw = wd[w]; } w += 1; }
+        let wall = if minw < 30 { ((30 - minw) as i16).min(20) } else { 0 };
+        F.fear = fear_step(F.fear, F.canvas_motion, F.serial_traffic, F.energy, wall);
     }
 }
 
@@ -359,6 +447,11 @@ fn reset_state(seed: u32) {
         F.wp_idx = 0;
         F.wp_on = false;
         F.wp_loop = false;
+        F.fear = 0;
+        F.novelty = 0;
+        F.patch_hash = 0;
+        F.seen = [0; SEEN_RING];
+        F.seen_idx = 0;
     }
 }
 
@@ -507,7 +600,8 @@ fn flush_motor_window() {
         let strength = F.acc[best];
         i = 0usize; while i < MOT { F.acc[i] = 0; i += 1; }
         if strength <= 0 { return; }
-        let step = match F.mood { 2 => 5, 3 => 1, 0 => 2, _ => 3 };
+        // Fear adds drive: a bounded +0..+1 step on top of the mood gait.
+        let step = match F.mood { 2 => 5, 3 => 1, 0 => 2, _ => 3 } + (F.fear / 128) as i32;
         let dir = ((F.heading >> 4) & 0x0F) as usize;
         match best {
             0 => { // forward
@@ -520,11 +614,11 @@ fn flush_motor_window() {
                 let d = step * 2;
                 F.x += (DIR_X[dir] * d) / 64;
                 F.y += (DIR_Y[dir] * d) / 64;
-                F.energy = (F.energy - 10).max(0);
             }
             4 => { /* wingbeat visual only */ }
-            _ => { F.energy = (F.energy + 2).min(1200); } // rest
+            _ => {} // rest
         }
+        F.energy = energy_step(F.energy, best);
         F.x = clamp_i32(F.x, X_MIN, X_MAX);
         F.y = clamp_i32(F.y, Y_MIN, Y_MAX);
     }
@@ -570,20 +664,25 @@ fn tick_once() {
         // Sample hardware interoception before sensory processing
         sample_hardware(true);
 
-        // Hardware-driven mood: high load -> alert, low load + idle -> drowsy
+        // Sense first, then update the inner variables from what was sensed.
+        let sens = sample_sensory();
+        update_interoception();
+
+        // Moods are read off the numbers, never asserted: fear alerts,
+        // novelty curioises, drowsy needs quiet AND low energy.
         if F.sense_on {
-            if F.tsc_delta > 150 {
+            if F.fear > 120 || F.tsc_delta > 150 {
                 F.mood = 2; // alert
-            } else if F.tsc_delta < 30 && F.canvas_motion == 0 && F.tick % 100 == 0 {
-                // Only drift to drowsy on sustained quiet
-                if F.energy < 400 { F.mood = 3; } // drowsy
-            } else if F.canvas_motion > 100 {
+            } else if F.novelty > 96 {
                 F.mood = 1; // curious
+            } else if F.tsc_delta < 30 && F.canvas_motion == 0 && F.energy < 400 && F.tick % 100 == 0 {
+                F.mood = 3; // drowsy
+            } else if F.canvas_motion > 100 {
+                F.mood = 1;
             }
         }
 
         let (gain, leak, thr, noise_amp) = mood_params();
-        let sens = sample_sensory();
         let mut next_spike = [0u8; N];
         let mut i = 0usize;
         while i < N {
@@ -607,6 +706,13 @@ fn tick_once() {
         let mut m = 0usize;
         while m < MOT { if F.spike[M0 + m] != 0 { F.acc[m] += 1; } m += 1; }
         F.tick = F.tick.wrapping_add(1);
+        // Novelty steers exploration: a fresh view earns a heading turn every
+        // 8 ticks; a habituated one earns none. Fear already shortens the beat
+        // through mood_params and adds motor step, not a louder color alone.
+        if F.novelty > 64 && (F.tick % 8) == 0 {
+            let turn: u8 = if (rng_next() & 1) == 0 { 16 } else { 240 };
+            F.heading = F.heading.wrapping_add(turn);
+        }
         if !F.ink_on && !reply { erase_footprint(); }
         if (F.tick % 4) == 0 { flush_motor_window(); }
         // Pixel seek: snap target to nearest bright pixels and orbit
@@ -669,13 +775,15 @@ pub fn tick_forced() {
         if !F.on { return; }
         wp_advance();
         sample_hardware(true);
+        // Sense, then update the inner variables (same path as tick_once).
+        let sens = sample_sensory();
+        update_interoception();
         // Hardware-driven mood
         if F.sense_on {
-            if F.tsc_delta > 150 { F.mood = 2; }
-            else if F.canvas_motion > 100 { F.mood = 1; }
+            if F.fear > 120 || F.tsc_delta > 150 { F.mood = 2; }
+            else if F.novelty > 96 || F.canvas_motion > 100 { F.mood = 1; }
         }
         let (gain, leak, thr, noise_amp) = mood_params();
-        let sens = sample_sensory();
         let mut next_spike = [0u8; N];
         let mut i = 0usize;
         while i < N {
@@ -749,6 +857,12 @@ pub fn pos() -> (i32, i32) {
 }
 pub fn ticks() -> u32 { unsafe { F.tick } }
 
+/// The three inner variables as numbers, for the dock and for tests:
+/// (energy, fear, novelty). They are mechanisms, not mood words.
+pub fn interoception() -> (i16, i16, i16) {
+    unsafe { (F.energy, F.fear, F.novelty) }
+}
+
 pub fn set_target(x: i32, y: i32) {
     unsafe {
         F.wp_on = false;
@@ -800,6 +914,8 @@ fn status_crc() -> u32 {
         b = 0; let yb = F.y.to_le_bytes(); while b < 4 { crc = crc32_update(crc, yb[b]); b += 1; }
         crc = crc32_update(crc, F.mood);
         b = 0; let eb = F.energy.to_le_bytes(); while b < 2 { crc = crc32_update(crc, eb[b]); b += 1; }
+        b = 0; let fb = F.fear.to_le_bytes(); while b < 2 { crc = crc32_update(crc, fb[b]); b += 1; }
+        b = 0; let nb = F.novelty.to_le_bytes(); while b < 2 { crc = crc32_update(crc, nb[b]); b += 1; }
         crc = crc32_update(crc, F.heading);
         b = 0; let txb = F.tx.to_le_bytes(); while b < 4 { crc = crc32_update(crc, txb[b]); b += 1; }
         b = 0; let tyb = F.ty.to_le_bytes(); while b < 4 { crc = crc32_update(crc, tyb[b]); b += 1; }
@@ -819,6 +935,8 @@ fn print_status() {
         serial::puts(" mood=");
         serial::puts(match F.mood { 0 => "calm", 2 => "alert", 3 => "drowsy", _ => "curious" });
         serial::puts(" energy="); serial::put_hex(F.energy as u64);
+        serial::puts(" fear="); serial::put_hex(F.fear as u64);
+        serial::puts(" novelty="); serial::put_hex(F.novelty as u64);
         serial::puts(" tick="); serial::put_hex(F.tick as u64);
         serial::puts(" frames="); serial::put_hex(frame_count());
         serial::puts(" age="); serial::put_hex(F.tick as u64);
@@ -1050,6 +1168,9 @@ pub fn cmd(line: &str) {
             serial::puts(" h=0x"); serial::put_hex(F.heading as u64);
             serial::puts(" mood=0x"); serial::put_hex(F.mood as u64);
             serial::puts(" e=0x"); serial::put_hex(F.energy as u64);
+            serial::puts(" fear=0x"); serial::put_hex(F.fear as u64);
+            serial::puts(" novelty=0x"); serial::put_hex(F.novelty as u64);
+            serial::puts(" patch=0x"); serial::put_hex(F.patch_hash as u64);
             serial::puts("\r\n");
         }
         return;

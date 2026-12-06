@@ -118,6 +118,9 @@ fn dock_repaints_only_when_a_field_changes() {
         "if unsafe { LAST_LABEL } != label_buf",
         "if unsafe { LAST_ORACLE_N } != on",
         "if unsafe { LAST_TOGGLE } != toggle",
+        "LAST_BODY",
+        "crate::fly::interoception()",
+        "E0000 F000 N000",
     ] {
         assert!(console.contains(required), "console.rs missing dock field-diff {:?}", required);
     }

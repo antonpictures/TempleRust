@@ -8,7 +8,9 @@
 use std::sync::Mutex;
 
 pub mod console {
-    pub fn peek(_x: isize, _y: isize) -> u8 { 0 }
+    /// Host-controlled pixel value: tests change the view between ticks.
+    pub static PIX: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+    pub fn peek(_x: isize, _y: isize) -> u8 { PIX.load(core::sync::atomic::Ordering::Relaxed) }
     pub fn plot(_x: isize, _y: isize, _c: u8) {}
     pub fn left_canvas_crc32() -> u32 { 0 }
 }
@@ -162,5 +164,91 @@ fn waypoints_are_bounded_static_storage() {
     assert!(src.contains("wp: [[i32; 2]; MAX_WAYPOINTS]"));
     for banned in ["Vec<", "Box<", "alloc::", "f32", "f64"] {
         assert!(!src.contains(banned), "fly.rs contains banned token {:?}", banned);
+    }
+}
+
+// ---- Interoception: variables, not adjectives -------------------------------
+
+#[test]
+fn novelty_gain_halves_with_familiarity() {
+    assert_eq!(fly::novelty_gain(0), 8);
+    assert_eq!(fly::novelty_gain(1), 4);
+    assert_eq!(fly::novelty_gain(3), 4);
+    assert_eq!(fly::novelty_gain(4), 2);
+    assert_eq!(fly::novelty_gain(7), 2);
+    assert_eq!(fly::novelty_gain(8), 1);
+    assert_eq!(fly::novelty_gain(1000), 1);
+}
+
+#[test]
+fn novelty_habituates_to_zero_on_a_repeated_view() {
+    let _g = fresh();
+    console::PIX.store(0, std::sync::atomic::Ordering::Relaxed);
+    fly::cmd("fly tick 1");
+    let after_one = fly::interoception().2;
+    assert!(after_one > 0, "a first look should earn novelty, got {}", after_one);
+
+    fly::cmd("fly tick 64");
+    let after_many = fly::interoception().2;
+    assert_eq!(after_many, 0, "a repeated view must habituate, got {}", after_many);
+    assert!(after_many < after_one);
+}
+
+#[test]
+fn novelty_returns_when_the_view_changes() {
+    let _g = fresh();
+    console::PIX.store(0, std::sync::atomic::Ordering::Relaxed);
+    fly::cmd("fly tick 64");
+    assert_eq!(fly::interoception().2, 0, "baseline view must be habituated");
+
+    // A different view is a different patch hash: the response must return,
+    // which is what makes this a sensor and not a counter.
+    console::PIX.store(9, std::sync::atomic::Ordering::Relaxed);
+    fly::cmd("fly tick 1");
+    assert!(fly::interoception().2 > 0, "a changed view must earn novelty again");
+}
+
+#[test]
+fn fear_integrates_real_signals_and_decays() {
+    // Quiet, rested body away from walls: nothing to fear, decay floors at zero.
+    assert_eq!(fly::fear_step(0, 0, 0, 1000, 0), 0);
+    // Sudden canvas motion alone raises fear.
+    assert!(fly::fear_step(0, 200, 0, 1000, 0) > 0);
+    // Serial bursts, depletion and a wall each add to it.
+    assert!(fly::fear_step(0, 200, 100, 100, 20) > fly::fear_step(0, 200, 0, 1000, 0));
+    // Bounded, never negative.
+    assert_eq!(fly::fear_step(250, 200, 100, 100, 20), 255);
+    assert_eq!(fly::fear_step(1, 0, 0, 1000, 0), 0);
+}
+
+#[test]
+fn energy_depletes_on_dart_and_recovers_on_rest() {
+    assert_eq!(fly::energy_step(1000, 3), 990, "a dart must cost");
+    assert_eq!(fly::energy_step(1000, 5), 1002, "rest must recover");
+    assert_eq!(fly::energy_step(1000, 0), 1000, "forward is free");
+    assert_eq!(fly::energy_step(1000, 4), 1000, "wingbeat is free");
+    // Bounded both ways.
+    assert_eq!(fly::energy_step(5, 3), 0);
+    assert_eq!(fly::energy_step(1199, 5), 1200);
+}
+
+#[test]
+fn energy_stays_bounded_live() {
+    let _g = fresh();
+    fly::cmd("fly tick 2000");
+    let (energy, fear, novelty) = fly::interoception();
+    assert!((0..=1200).contains(&energy), "energy out of bounds: {}", energy);
+    assert!((0..=255).contains(&fear));
+    assert!((0..=255).contains(&novelty));
+}
+
+#[test]
+fn interoception_is_logged_as_numbers_not_narrated() {
+    let src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../src/fly.rs")).unwrap();
+    for required in ["pub fn interoception", "pub fn novelty_gain", "pub fn fear_step", "fear=", "novelty="] {
+        assert!(src.contains(required), "fly.rs missing interoception receipt {:?}", required);
+    }
+    for adjective_claim in ["I feel", "i feel", "my soul", "I am conscious"] {
+        assert!(!src.contains(adjective_claim), "fly.rs narrates a feeling: {:?}", adjective_claim);
     }
 }

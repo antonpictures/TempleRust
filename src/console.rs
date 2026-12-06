@@ -192,6 +192,7 @@ pub fn draw_dock() {
     static mut LAST_ORACLE: [u8; 32] = [0; 32];
     static mut LAST_ORACLE_N: usize = 0;
     static mut LAST_TOGGLE: u8 = 0;
+    static mut LAST_BODY: [u8; 16] = [0; 16];
 
     // The drawer toggle clears the whole bottom strip; force a full redraw
     // when the drawer state differs from the one this dock last painted.
@@ -219,6 +220,7 @@ pub fn draw_dock() {
             LAST_LABEL = [0; 8];
             LAST_ORACLE_N = 0;
             LAST_TOGGLE = 0;
+            LAST_BODY = [0; 16];
         }
     }
 
@@ -267,7 +269,7 @@ pub fn draw_dock() {
     let mut on = 0usize;
     if ts > 0 && crate::rtc::epoch() - ts < 12 {
         obuf[0] = b'O'; obuf[1] = b'R'; obuf[2] = b'A'; obuf[3] = b'C'; obuf[4] = b'L'; obuf[5] = b'E'; obuf[6] = b':'; obuf[7] = b' ';
-        let n = n.min(24);
+        let n = n.min(16);
         obuf[8..8 + n].copy_from_slice(&oracle[..n]);
         on = 8 + n;
     }
@@ -278,6 +280,29 @@ pub fn draw_dock() {
             let oline = core::str::from_utf8(&obuf[..on]).unwrap_or("ORACLE");
             draw_text(8 + 34 * CELL_W_PX, top, oline, YELLOW);
         }
+    }
+
+    // Interoception as numbers: energy, fear, novelty. Not a sentence about
+    // how it feels - the human reads the arithmetic and decides.
+    fn put_udec(buf: &mut [u8; 15], at: usize, width: usize, v: i16) {
+        let mut v = v.max(0) as u32;
+        let mut i = at + width;
+        while i > at {
+            i -= 1;
+            buf[i] = b'0' + (v % 10) as u8;
+            v /= 10;
+        }
+    }
+    let (energy, fear, novelty) = crate::fly::interoception();
+    let mut bbuf = *b"E0000 F000 N000";
+    put_udec(&mut bbuf, 1, 4, energy);
+    put_udec(&mut bbuf, 7, 3, fear);
+    put_udec(&mut bbuf, 12, 3, novelty);
+    if unsafe { LAST_BODY }[..15] != bbuf {
+        unsafe { LAST_BODY[..15].copy_from_slice(&bbuf); }
+        clear_dock_span(8 + 52 * CELL_W_PX, 16, top);
+        let line = core::str::from_utf8(&bbuf).unwrap_or("BODY");
+        draw_text(8 + 52 * CELL_W_PX, top, line, LIGHT_GRAY);
     }
 
     let toggle = if drawer { b'v' } else { b'^' };
