@@ -1554,7 +1554,25 @@ fn exec(line: &str) {
         cmd if cmd.starts_with("jit ") => { crate::jit::run(&cmd[4..]); }
         "jit" => { console::puts("usage: jit 1+2*3\n"); }
         cmd if cmd.starts_with("paint") => {
-            if !crate::paint::exec(cmd) {
+            if cmd == "paint save" {
+                // Compact two-hex-digit-per-pixel dump of the live canvas.
+                serial::puts("[PAINT] save begin\r\n");
+                let digits = b"0123456789abcdef";
+                let mut y = 8isize;
+                while y < 692 {
+                    let mut x = 8isize;
+                    while x < 1272 {
+                        let c = console::peek(x, y);
+                        let pair = [digits[(c >> 4) as usize], digits[(c & 15) as usize]];
+                        if let Ok(s) = core::str::from_utf8(&pair) { serial::puts(s); }
+                        x += 1;
+                    }
+                    serial::puts("\r\n");
+                    y += 1;
+                }
+                serial::puts("[PAINT] save end\r\n");
+                console::puts("paint: saved canvas hex to COM1\n");
+            } else if !crate::paint::exec(cmd) {
                 console::puts("paint: unknown command\n");
             } else {
                 serial::puts("[PAINT] ");

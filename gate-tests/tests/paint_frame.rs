@@ -148,6 +148,7 @@ fn tsc_fallback_drives_frames_without_irq0() {
     assert!(shell.contains("SIM_FRAMES.fetch_add"), "TSC frames not counted for status");
     assert!(!shell.contains("% 2000 != 0"), "old sparse fallback still present");
     assert!(shell.contains("cmd if cmd.starts_with(\"paint\")"), "paint commands not routed");
+    assert!(shell.contains("if cmd == \"paint save\""), "paint save hex dump missing");
 }
 
 #[test]
