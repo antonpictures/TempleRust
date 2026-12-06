@@ -2203,7 +2203,7 @@ fn live_turn(stream_lock: &Arc<Mutex<UnixStream>>, wav_path: &str, bonsai_line: 
                  User request: {}",
                 search_q
             );
-            let draw_payload = format!(r#"{{"model":"eriktonon/bonsai-2-uncensored:9b","prompt":{},"stream":false,"options":{{"temperature":0.3}}}}"#, json_quote(&draw_prompt));
+            let draw_payload = format!(r#"{{"model":"AliceG4U:latest","prompt":{},"stream":false,"options":{{"temperature":0.3}}}}"#, json_quote(&draw_prompt));
             if let Some(resp) = http_post_json("/api/generate", &draw_payload, 10) {
                 if let Some(pos) = resp.find("\"response\":") {
                     if let Some(ans) = extract_json_string(&resp[pos + 11..]) {
@@ -2237,7 +2237,7 @@ fn live_turn(stream_lock: &Arc<Mutex<UnixStream>>, wav_path: &str, bonsai_line: 
             if !results.is_empty() && !results.starts_with("Search failed") {
                 let distilled = if Command::new("ollama").arg("list").output().is_ok() {
                     let prompt = format!("Distill these search results into 1-2 short factual bullet points for a voice assistant to say: {}", results.chars().take(500).collect::<String>());
-                    let payload = format!(r#"{{"model":"eriktonon/bonsai-2-uncensored:9b","prompt":{},"stream":false}}"#, json_quote(&prompt));
+                    let payload = format!(r#"{{"model":"AliceG4U:latest","prompt":{},"stream":false}}"#, json_quote(&prompt));
                     match http_post_json("/api/generate", &payload, 10) {
                         Some(resp) => {
                             if let Some(pos) = resp.find("\"response\":") {
@@ -3111,7 +3111,7 @@ fn bonsai_direct(subject: &str, k: usize, n: usize, grid: &str, prev_ops: &str, 
         if prev_thought.is_empty() { "(none)" } else { prev_thought },
         hints, subject
     );
-    let payload = format!(r#"{{"model":"eriktonon/bonsai-2-uncensored:9b","prompt":{},"stream":false,"options":{{"temperature":0.4,"num_predict":300}}}}"#, json_quote(&prompt));
+    let payload = format!(r#"{{"model":"AliceG4U:latest","prompt":{},"stream":false,"options":{{"temperature":0.4,"num_predict":300}}}}"#, json_quote(&prompt));
     match http_post_json("/api/generate", &payload, 15) {
         Some(resp) => {
             if let Some(pos) = resp.find("\"response\":") {
@@ -5884,7 +5884,7 @@ fn main() {
                 } else if target.contains("huihui") || target.contains("27b") {
                     "huihui-qwen-27b:latest".into()
                 } else if target.contains("bonsai") {
-                    "eriktonon/bonsai-2-uncensored:9b".into()
+                    "AliceG4U:latest".into()
                 } else {
                     target.into()
                 };
@@ -6091,8 +6091,8 @@ fn main() {
         // Nugget 2: Shallow-Draft (bonsai) -> Exorcist-Verify -> Deep fallback (qwen-27b)
         let mut final_cmd: Option<String> = None;
         CORTEX_BUSY.store(true, Ordering::Relaxed);
-        let draft_model = if current_model.contains("bonsai") { current_model.clone() } else { "eriktonon/bonsai-2-uncensored:9b".into() };
-        if DRAFT_ENABLED.load(Ordering::Relaxed) && !current_model.contains("bonsai") {
+        let draft_model = if current_model.contains("bonsai") { current_model.clone() } else { "AliceG4U:latest".into() };
+        if DRAFT_ENABLED.load(Ordering::Relaxed) && !current_model.contains("bonsai") && final_cmd.is_none() {
             println!("[DRAFT] Shallow draft via {}...", draft_model);
             if let Some(draft) = ask_ollama(&draft_model, &user_prompt, SYSTEM_PROMPT) {
                 let (ok, _why) = exorcist_validate(&draft);
