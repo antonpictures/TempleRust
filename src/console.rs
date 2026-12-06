@@ -41,6 +41,8 @@ struct FbConsole {
     row: usize,
     fg: Color,
     bg: Color,
+    /// Bottom terminal drawer visible (hidden by default).
+    drawer_open: bool,
 }
 
 static mut CONSOLE: Option<FbConsole> = None;
@@ -55,6 +57,10 @@ pub const ROW_GAP_PX: usize = 4;
 pub const LINE_PITCH_PX: usize = font::HEIGHT * GLYPH_SCALE + ROW_GAP_PX;
 /// Character cell width in pixels.
 pub const CELL_W_PX: usize = font::WIDTH * GLYPH_SCALE;
+/// Terminal drawer height in text rows (hidden by default).
+pub const DRAWER_ROWS: usize = 12;
+/// Always-visible bottom dock height in text rows.
+pub const DOCK_ROWS: usize = 1;
 
 // ---- Static right-console line-ring scrollback (zero heap) ----
 pub const RING_LINES: usize = 64;
@@ -120,28 +126,116 @@ pub fn init(fb: &'static mut FrameBuffer) {
             stride: info.stride,
             bpp: info.bytes_per_pixel,
             format: info.pixel_format,
-            origin_x: SPLIT_X,
-            origin_y: 0,
-            width_px: info.width.saturating_sub(SPLIT_X),
-            height_px: info.height,
-            origin_col: SPLIT_X / CELL_W_PX,
-            origin_row: 0,
-            col: SPLIT_X / font::WIDTH,
-            row: 0,
+            origin_x: 0,
+            origin_y: info.height.saturating_sub((DOCK_ROWS + DRAWER_ROWS) * LINE_PITCH_PX),
+            width_px: info.width,
+            height_px: DRAWER_ROWS * LINE_PITCH_PX,
+            origin_col: 0,
+            origin_row: info.height.saturating_sub((DOCK_ROWS + DRAWER_ROWS) * LINE_PITCH_PX) / LINE_PITCH_PX,
+            col: 0,
+            row: info.height.saturating_sub((DOCK_ROWS + DRAWER_ROWS) * LINE_PITCH_PX) / LINE_PITCH_PX,
             fg: LIGHT_GREEN,
             bg: BLACK,
+            drawer_open: false,
         });
     }
 }
 
+/// Bottom-drawer layout: the terminal lives in a hidden 12-row drawer above a
+/// one-row dock. The canvas uses the full width.
 pub fn init_split() {
     with_console(|c| {
-        c.origin_x = SPLIT_X; c.width_px = c.width.saturating_sub(SPLIT_X); c.origin_y = 0; c.height_px = c.height;
-        c.origin_col = SPLIT_X / CELL_W_PX; c.origin_row = 0; c.col = c.origin_col; c.row = 0;
+        c.drawer_open = false;
+        layout_drawer(c);
     });
-    clear_right();
+    clear_bottom_strips();
+    draw_dock();
     draw_left_border();
 }
+
+fn layout_drawer(c: &mut FbConsole) {
+    c.origin_x = 0;
+    c.width_px = c.width;
+    c.height_px = DRAWER_ROWS * LINE_PITCH_PX;
+    c.origin_y = c.height.saturating_sub((DOCK_ROWS + DRAWER_ROWS) * LINE_PITCH_PX);
+    c.origin_col = 0;
+    c.origin_row = c.origin_y / LINE_PITCH_PX;
+    c.col = 0;
+    c.row = c.origin_row;
+}
+
+fn clear_bottom_strips() {
+    with_console(|c| {
+        let top = c
+            .height
+            .saturating_sub((DOCK_ROWS + DRAWER_ROWS) * LINE_PITCH_PX);
+        for y in top..c.height {
+            for x in 0..c.width {
+                c.put_pixel(x, y, BLACK);
+            }
+        }
+    });
+}
+
+/// One-row dock with a clickable `[TERM]` button.
+pub fn draw_dock() {
+    with_console(|c| {
+        let top = c.height.saturating_sub(DOCK_ROWS * LINE_PITCH_PX);
+        for y in top..c.height {
+            for x in 0..c.width {
+                c.put_pixel(x, y, BLACK);
+            }
+        }
+        for x in 0..c.width {
+            c.put_pixel(x, top, DARK_GRAY);
+        }
+    });
+    let top = dock_top_px();
+    draw_text(8, top + 2, "TempleRust terminal", LIGHT_GRAY);
+    let label = if drawer_is_open() { "[TERM v]" } else { "[TERM ^]" };
+    draw_text(width().saturating_sub(8 * CELL_W_PX), top + 2, label, LIGHT_CYAN);
+}
+
+pub fn drawer_is_open() -> bool { with_console(|c| c.drawer_open) }
+pub fn dock_top_px() -> usize {
+    with_console(|c| c.height.saturating_sub(DOCK_ROWS * LINE_PITCH_PX))
+}
+pub fn drawer_top_px() -> usize {
+    with_console(|c| {
+        c.height
+            .saturating_sub((DOCK_ROWS + DRAWER_ROWS) * LINE_PITCH_PX)
+    })
+}
+fn canvas_bottom() -> usize {
+    with_console(|c| {
+        if c.drawer_open {
+            c.height.saturating_sub((DOCK_ROWS + DRAWER_ROWS) * LINE_PITCH_PX)
+        } else {
+            c.height.saturating_sub(DOCK_ROWS * LINE_PITCH_PX)
+        }
+    })
+}
+
+/// Show/hide the terminal drawer (the canvas grows into the freed space).
+pub fn set_drawer(open: bool) {
+    let changed = with_console(|c| {
+        let was = c.drawer_open;
+        c.drawer_open = open;
+        layout_drawer(c);
+        was != open
+    });
+    if !changed {
+        return;
+    }
+    clear_bottom_strips();
+    if open {
+        with_console(|c| c.redraw_right());
+    }
+    draw_dock();
+    draw_left_border();
+}
+
+pub fn toggle_drawer() { set_drawer(!drawer_is_open()); }
 
 pub fn clear_all() {
     with_console(|c| {
@@ -153,17 +247,18 @@ pub fn clear_all() {
 
 pub fn clear_right() {
     with_console(|c| {
-        for y in 0..c.height {
-            for x in SPLIT_X..c.width { c.put_pixel(x, y, BLACK); }
+        for y in c.origin_y..c.origin_y + c.height_px {
+            for x in c.origin_x..c.origin_x + c.width_px { c.put_pixel(x, y, BLACK); }
         }
-        c.col = c.origin_col; c.row = 0;
+        c.col = c.origin_col; c.row = c.origin_row;
     });
 }
 
 pub fn clear_left_canvas() {
+    let bottom = canvas_bottom();
     with_console(|c| {
-        for y in 8..c.height.saturating_sub(8) {
-            for x in 8..SPLIT_X.saturating_sub(8) { c.put_pixel(x, y, BLACK); }
+        for y in 8..bottom.saturating_sub(8) {
+            for x in 8..c.width.saturating_sub(8) { c.put_pixel(x, y, BLACK); }
         }
     });
     draw_left_border();
@@ -173,15 +268,16 @@ pub fn clear_left_canvas() {
 pub fn clear_banner() {
     with_console(|c| {
         for y in 8..240usize {
-            for x in 8..SPLIT_X.saturating_sub(8) { c.put_pixel(x, y, BLACK); }
+            for x in 8..c.width.saturating_sub(8) { c.put_pixel(x, y, BLACK); }
         }
     });
 }
 
 fn draw_left_border() {
+    let bottom = canvas_bottom();
     with_console(|c| {
-        let max_x = SPLIT_X.saturating_sub(1);
-        let max_y = c.height.saturating_sub(1);
+        let max_x = c.width.saturating_sub(1);
+        let max_y = bottom.saturating_sub(1);
         for x in 0..SPLIT_X { c.put_pixel(x,0, LIGHT_CYAN); c.put_pixel(x,1, CYAN); c.put_pixel(x,max_y-1,CYAN); c.put_pixel(x,max_y,LIGHT_CYAN); }
         for y in 0..c.height { c.put_pixel(0,y,LIGHT_CYAN); c.put_pixel(1,y,CYAN); c.put_pixel(max_x-1,y,CYAN); c.put_pixel(max_x,y,LIGHT_CYAN); }
     });
@@ -189,6 +285,11 @@ fn draw_left_border() {
 
 pub fn clear() {
     with_console(|c| {
+        if !c.drawer_open {
+            c.col = c.origin_col;
+            c.row = c.origin_row;
+            return;
+        }
         c.col = c.origin_col;
         c.row = c.origin_row;
         for y in c.origin_y..c.origin_y + c.height_px {
@@ -220,8 +321,9 @@ pub fn cursor_state() -> (usize, usize, usize, usize) {
 
 pub fn plot(x: isize, y: isize, color: u8) {
     let c = palette(color);
+    let bottom = canvas_bottom();
     with_console(|fb| {
-        if x >= 8 && y >= 8 && x < (SPLIT_X as isize - 8) && y < (fb.height as isize - 8) {
+        if x >= 8 && y >= 8 && x < (fb.width as isize - 8) && y < (bottom as isize - 8) {
             fb.put_pixel(x as usize, y as usize, c);
         }
     });
@@ -252,7 +354,7 @@ pub fn plot_line(x0: isize, y0: isize, x1: isize, color: u8) {
         let mut x = x0; let y = y0;
         let dx = if x1 > x0 { 1 } else { -1 };
         while x != x1 {
-            if x >= 8 && y >= 8 && x < (SPLIT_X as isize - 8) && y < (fb.height as isize - 8) {
+            if x >= 8 && y >= 8 && x < (fb.width as isize - 8) && y < (fb.height as isize - 8) {
                 fb.put_pixel(x as usize, y as usize, c);
             }
             x += dx;
@@ -341,7 +443,7 @@ pub fn draw_mouse_cursor(x: i32, y: i32) {
 /// Draw one ASCII glyph on the left canvas using a 0..15 palette index.
 /// Used by JIT host(10, ascii, x, y, color) and by the `say` banner.
 pub fn draw_char_at(x: isize, y: isize, ascii: u8, color: u8) {
-    if x < 8 || y < 8 || x >= (SPLIT_X as isize - 8 * GLYPH_SCALE as isize) || y >= 704 { return; }
+    if x < 8 || y < 8 || x >= (width() as isize - 8 * GLYPH_SCALE as isize) || y >= canvas_bottom().saturating_sub(8) as isize { return; }
     let ch = if ascii >= 32 && ascii <= 126 { ascii } else { b'?' };
     let buf = [ch];
     if let Ok(s) = core::str::from_utf8(&buf) {
@@ -466,6 +568,7 @@ impl FbConsole {
     }
 
     fn scroll_up(&mut self) {
+        if !self.drawer_open { return; }
         let row_h = LINE_PITCH_PX;
         let rows = self.rows();
         if rows <= 1 { return; }
@@ -554,7 +657,7 @@ impl FbConsole {
                 else if self.row > self.origin_row { self.row -= 1; self.col = self.cols().saturating_sub(1); }
                 unsafe { if LINE_LEN > 0 { LINE_LEN -= 1; LINE_CHARS[LINE_LEN] = 0; } }
                 let col = self.col; let row = self.row;
-                self.draw_char(b' ', col, row);
+                if self.drawer_open { self.draw_char(b' ', col, row); }
             },
             0x20..=0x7e => {
                 if self.col >= self.cols() { ring_push_line(); self.newline(); }
@@ -567,7 +670,7 @@ impl FbConsole {
                         LINE_LEN += 1;
                     }
                 }
-                self.draw_char(ch, col, row);
+                if self.drawer_open { self.draw_char(ch, col, row); }
                 self.col += 1;
             }
             _ => {}

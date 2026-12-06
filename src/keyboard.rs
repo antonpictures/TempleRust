@@ -13,6 +13,10 @@ unsafe fn inb(port: u16) -> u8 {
     v
 }
 
+/// Set by F12; consumed by the shell frame tick.
+pub static TERM_TOGGLE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+pub fn take_term_toggle() -> bool { TERM_TOGGLE.swap(false, core::sync::atomic::Ordering::Relaxed) }
+
 pub fn poll_char() -> Option<u8> {
     static mut SHIFT: bool = false;
     static mut EXTENDED: bool = false;
@@ -43,6 +47,8 @@ pub fn poll_char() -> Option<u8> {
         let code = sc & 0x7F;
         match code {
             0x2A | 0x36 => { SHIFT = !released; return None; }
+            // F12 (extended 0x58) toggles the terminal drawer.
+            0x58 if extended => { if !released { TERM_TOGGLE.store(true, core::sync::atomic::Ordering::Relaxed); } return None; }
             _ if released => return None,
             _ if extended => return None,
             _ => {}
@@ -132,6 +138,9 @@ pub fn poll_char_ps2() -> Option<u8> {
         // (simplified: reuse the same scancode table via a static extended flag)
         static mut SHIFT: bool = false;
         static mut EXTENDED: bool = false;
+/// Set by F12; consumed by the shell frame tick.
+pub static TERM_TOGGLE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+pub fn take_term_toggle() -> bool { TERM_TOGGLE.swap(false, core::sync::atomic::Ordering::Relaxed) }
         if sc == 0xE0 { EXTENDED = true; return None; }
         let extended = EXTENDED;
         EXTENDED = false;

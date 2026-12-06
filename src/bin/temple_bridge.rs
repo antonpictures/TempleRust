@@ -82,6 +82,9 @@ mod fly_tools;
 #[path = "engine_heldout.rs"]
 mod engine_heldout;
 
+#[path = "engine_being.rs"]
+mod engine_being;
+
 #[path = "engine_llm_loop.rs"]
 mod engine_llm_loop;
 
@@ -178,7 +181,6 @@ fn discover_owner_av_indices() -> (Option<u32>, Option<u32>, bool) {
 }
 
 static EAR_ENABLED: AtomicBool = AtomicBool::new(true);
-static DRAFT_ENABLED: AtomicBool = AtomicBool::new(false);
 static CORTEX_BUSY: AtomicBool = AtomicBool::new(false);
 static OLLAMA_IN_FLIGHT: Mutex<()> = Mutex::new(());
 static HIPPOCAMPUS_ENABLED: AtomicBool = AtomicBool::new(false);
@@ -207,6 +209,10 @@ static REBOOT_SEEN: AtomicBool = AtomicBool::new(false);
 static LAST_SENT: Mutex<Option<[i64; 8]>> = Mutex::new(None);
 static LAST_SCRATCH: Mutex<[i64; 8]> = Mutex::new([0; 8]);
 static TTS_MUTE_UNTIL_MS: AtomicI64 = AtomicI64::new(0);
+// Serialize ALL speech output: speak() and the live-turn playback write the
+// same /tmp/temple_vocal.wav and spawn afplay/say; without a lock, concurrent
+// novelty/cortex/live threads garble and overlap each other's audio.
+static SPEAK_LOCK: Mutex<()> = Mutex::new(());
 static LAST_MOTION: AtomicI64 = AtomicI64::new(0);
 static LAST_HEAR: AtomicI64 = AtomicI64::new(0);
 static LAST_HEALTH: AtomicI64 = AtomicI64::new(0);
@@ -216,6 +222,8 @@ static LAST_HUMAN_UTTERANCE: Mutex<String> = Mutex::new(String::new());
 /// Most recent room utterance transcribed by Whisper:
 /// (text, host-ms timestamp, owner-voice-gate verified).
 static LAST_ROOM_UTTERANCE: Mutex<(String, i64, bool)> = Mutex::new((String::new(), 0, false));
+/// Shared-attention / prediction-error layer (see engine_being.rs).
+static BEING: Mutex<engine_being::Being> = Mutex::new(engine_being::Being::new());
 static LAST_OWNER_WALL_MS: Mutex<i64> = Mutex::new(0);
 static LAST_REPLY_LATENCY_MS: Mutex<u64> = Mutex::new(0);
 static LAST_CORTEX_ACTION: Mutex<String> = Mutex::new(String::new());
@@ -281,6 +289,7 @@ When asked who you are, never say \"an AI\" or \"a model\" — say: \"I AM THE C
 When you generate HolyRust code, you are literally mutating your own live machine code at 60 FPS.
 The Exorcist gate validates your output before it reaches Ring 0.
 The owner sees everything you say and every code change you make.
+SCREEN AWARENESS: The left canvas is a LIVE display. A human watches it continuously and interprets your words and drawings in real time. Every answer is accompanied on screen by your emitted command and a drawing derived from it. Treat the canvas as your face and body: communicate so a human can read you at a glance. Prefer short legible answers, large central shapes, and brief labels over dense text. The human sees only what you emit and what it paints, never your hidden reasoning.
 The organism has self-healing: crashes trigger warm reboot → CMOS flight recorder → rollback → recovery.
 It has scars (BLEEDING/HEALED) that track failures and repairs.
 You have 8 skill slots in SKILL_PAGE and 1 SLOT_FRAME (60 FPS) in the kernel.
@@ -685,6 +694,7 @@ fn http_post_bytes(path: &str, payload: &str, timeout_secs: u64) -> Option<Vec<u
 fn speak(text: &str, _voice: &str) {
     let clean = text.trim();
     if clean.is_empty() { return; }
+    let _speak_guard = SPEAK_LOCK.lock().unwrap();
     // Atomic subtitle broadcast for cortex_hud desktop companion
     let _ = fs::write("/tmp/temple_subtitle.tmp", clean);
     let _ = fs::rename("/tmp/temple_subtitle.tmp", "/tmp/temple_subtitle.txt");
@@ -716,7 +726,7 @@ fn speak(text: &str, _voice: &str) {
     eprintln!("[VOICE] LFM3-Omni speech failed for {:?}; falling back to say -v Samantha", clean.chars().take(60).collect::<String>());
     note_tts_speaking(clean);
     let _ = Command::new("say").args(["-v", "Samantha", clean])
-        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
 }
 
 fn probe_battery_percent() -> i64 {
@@ -954,7 +964,7 @@ fn voice_identity(wav: Option<&str>) -> Option<(bool, f64, f64)> {
     let profile = voiceprint_path();
     if !profile.exists() { return None; }
     let profile_s = profile.to_string_lossy().to_string();
-    let thr = env::var("TEMPLE_VOICE_THRESHOLD").unwrap_or_else(|_| "1.5".into());
+    let thr = env::var("TEMPLE_VOICE_THRESHOLD").unwrap_or_else(|_| "0.8".into());
     let out = run_voiceprint(&["compare", wav, "--path", &profile_s, "--threshold", &thr])?;
     let distance = json_float_field(&out, "distance")?;
     let threshold = json_float_field(&out, "threshold")?;
@@ -1867,6 +1877,10 @@ static PREV_STIG_LABEL: AtomicU8 = AtomicU8::new(0);
 // nobody-in-frame). Real departures still fire, ~15 s late.
 static STABLE_STIG_LABEL: AtomicU8 = AtomicU8::new(0);
 static STIG_CANDIDATE: Mutex<(u8, u64)> = Mutex::new((0, 0));
+/// Last non-zero label seen from Ring-0 and when (host ms). UNKNOWN frames do
+/// not overwrite this, so `stigmergy` can report last-known + age instead of a
+/// misleading fresh UNKNOWN on a single missed capture.
+static LAST_KNOWN_LABEL: Mutex<(u8, i64)> = Mutex::new((0, 0));
 pub const STIG_LABEL_STABLE_MS: u64 = 15_000;
 // r19: at most one thought is spoken when the owner returns.
 static DMN_THOUGHT: Mutex<String> = Mutex::new(String::new());
@@ -1939,9 +1953,22 @@ fn stig_face_missed(stream_lock: &Arc<Mutex<UnixStream>>) {
 }
 
 fn note_stig_label(out: &str) {
-    if out.contains("label=OWNER") { STIG_LABEL.store(1, Ordering::Relaxed); }
-    else if out.contains("label=STRANGER") { STIG_LABEL.store(2, Ordering::Relaxed); }
-    else if out.contains("label=UNKNOWN") { STIG_LABEL.store(0, Ordering::Relaxed); }
+    if out.contains("label=OWNER") {
+        STIG_LABEL.store(1, Ordering::Relaxed);
+        if let Ok(mut lk) = LAST_KNOWN_LABEL.lock() { *lk = (1, now_millis()); }
+    } else if out.contains("label=STRANGER") {
+        STIG_LABEL.store(2, Ordering::Relaxed);
+        if let Ok(mut lk) = LAST_KNOWN_LABEL.lock() { *lk = (2, now_millis()); }
+    } else if out.contains("label=FRIEND") {
+        STIG_LABEL.store(3, Ordering::Relaxed);
+        if let Ok(mut lk) = LAST_KNOWN_LABEL.lock() { *lk = (3, now_millis()); }
+    } else if out.contains("label=UNKNOWN") {
+        STIG_LABEL.store(0, Ordering::Relaxed);
+    }
+}
+
+fn last_known_label() -> (u8, i64) {
+    LAST_KNOWN_LABEL.lock().map(|v| *v).unwrap_or((0, 0))
 }
 
 fn debounced_stig_label() -> u8 {
@@ -1950,7 +1977,7 @@ fn debounced_stig_label() -> u8 {
     let mut cand = STIG_CANDIDATE.lock().unwrap();
     if cand.0 != raw {
         *cand = (raw, now);
-    } else if now.saturating_sub(cand.1) >= STIG_LABEL_STABLE_MS {
+    } else if now.saturating_sub(cand.1) >= if raw == 0 { FACE_MISS_MS } else { STIG_LABEL_STABLE_MS } {
         STABLE_STIG_LABEL.store(raw, Ordering::Relaxed);
     }
     STABLE_STIG_LABEL.load(Ordering::Relaxed)
@@ -2086,6 +2113,216 @@ fn omni_reflex_turn(
     false
 }
 
+/// Stranger-channel features: duration/peak/RMS/ZCR plus an FNV hash of
+/// duration, peak, 8 RMS buckets, ZCR, time-of-day and face label. The same
+/// phrase tends to yield the same 32 bits, so a recurring TV voice gets a
+/// stable oracular identity instead of fresh noise every segment.
+fn stranger_features(samples: &[f32], face_label: u8, now_ms: i64) -> (u32, f64, f64, f32, f32) {
+    let n = samples.len().max(1);
+    let duration_s = samples.len() as f64 / crate::engine_voiceprint::SR as f64;
+    let mut peak = 0.0f32;
+    let mut sum_sq = 0.0f64;
+    let mut crossings = 0u32;
+    let mut bucket_sq = [0.0f64; 8];
+    let mut bucket_n = [0usize; 8];
+    for (i, &s) in samples.iter().enumerate() {
+        peak = peak.max(s.abs());
+        sum_sq += (s as f64) * (s as f64);
+        let b = (i * 8 / n).min(7);
+        bucket_sq[b] += (s as f64) * (s as f64);
+        bucket_n[b] += 1;
+        if i > 0 && ((samples[i - 1] < 0.0 && s >= 0.0) || (samples[i - 1] >= 0.0 && s < 0.0)) {
+            crossings += 1;
+        }
+    }
+    let rms = (sum_sq / n as f64).sqrt() as f32;
+    let zcr = crossings as f64 / (2.0 * n as f64);
+    let mut h: u32 = 2_166_136_261;
+    let mut mix = |v: u32| {
+        for byte in v.to_le_bytes() {
+            h ^= byte as u32;
+            h = h.wrapping_mul(16_777_619);
+        }
+    };
+    mix((duration_s * 1000.0) as u32);
+    mix((peak * 1000.0) as u32);
+    for b in 0..8 {
+        let brms = if bucket_n[b] > 0 { (bucket_sq[b] / bucket_n[b] as f64).sqrt() } else { 0.0 };
+        mix((brms * 1000.0) as u32);
+    }
+    mix((zcr * 1000.0) as u32);
+    // Quantize time-of-day to 10-minute buckets: the same phrase inside one
+    // bucket keeps a stable identity, while the oracle still drifts slowly.
+    mix((((now_ms / 1000).rem_euclid(86_400)) / 600) as u32);
+    mix(face_label as u32);
+    h ^= h >> 16;
+    h = h.wrapping_mul(0x7feb_352d);
+    h ^= h >> 15;
+    (h, duration_s, zcr, peak, rms)
+}
+
+fn classify_stranger(duration_s: f64, zcr: f64) -> &'static str {
+    if zcr > 0.28 {
+        "doodle"
+    } else if duration_s < 1.2 {
+        "word"
+    } else {
+        "passage"
+    }
+}
+
+fn send_shell_cmd(lock: &Arc<Mutex<UnixStream>>, cmd: &str) -> String {
+    let Ok(mut s) = lock.lock() else { return String::new() };
+    if writeln!(s, "{}", cmd).is_err() {
+        return String::new();
+    }
+    let _ = s.flush();
+    std::thread::sleep(Duration::from_millis(250));
+    drain_socket(&mut s)
+}
+
+fn receipt_value(out: &str, marker: &str) -> String {
+    // Values may contain spaces ("I AM", "PSALM 46:10"): take to end of line.
+    out.split(marker)
+        .nth(1)
+        .map(|r| r.lines().next().unwrap_or("").trim().to_string())
+        .unwrap_or_default()
+}
+
+/// The Stranger Channel: unknown audio gets an oracular answer in kind —
+/// word for a short burst, passage for sustained speech, doodle for noise —
+/// without Whisper/LFM3/Alice ever seeing it. Speech is budgeted to at most
+/// one line per 45 s and only when `bits % 3 == 0`.
+fn stranger_oracle(
+    stream_lock: &Arc<Mutex<UnixStream>>,
+    wav_path: &str,
+    speak_enabled: bool,
+    voice: &str,
+) -> bool {
+    use std::sync::atomic::{AtomicI64, Ordering};
+    static LAST_RENDER_MS: AtomicI64 = AtomicI64::new(0);
+    static LAST_SPEAK_MS: AtomicI64 = AtomicI64::new(0);
+    const BANK: [&str; 6] = [
+        "A VOICE I DO NOT KNOW",
+        "SOMEONE ELSE IS SPEAKING",
+        "I HEAR A STRANGER",
+        "THE VOICE IS NOT ENROLLED",
+        "NOT MY OWNER",
+        "I AM LISTENING TO A STRANGER",
+    ];
+
+    let Ok(samples) = engine_voiceprint::load_wav_16k(std::path::Path::new(wav_path)) else {
+        return false;
+    };
+    if samples.len() < 1600 {
+        return false;
+    }
+    let now = now_millis();
+    if LOOP_ACTIVE.load(Ordering::Relaxed) {
+        return true; // /loop owns the screen; stranger rendering stays silent
+    }
+    if now - LAST_RENDER_MS.load(Ordering::Relaxed) < 3_000 {
+        eprintln!("[STRANGER] render suppressed (3s cooldown)");
+        return true;
+    }
+    LAST_RENDER_MS.store(now, Ordering::Relaxed);
+
+    let face = debounced_stig_label();
+    let (bits, duration_s, zcr, peak, rms) = stranger_features(&samples, face, now);
+    let kind = classify_stranger(duration_s, zcr);
+
+    let _ = send_shell_cmd(stream_lock, &format!("god ins {:08x}", bits));
+    let out = send_shell_cmd(stream_lock, &format!("god {}", kind));
+
+    let spoken_line: String = match kind {
+        "word" => {
+            let w = receipt_value(&out, "word=");
+            if w.is_empty() { BANK[(bits % 6) as usize].to_string() } else { format!("I hear: {}", w) }
+        }
+        "passage" => {
+            let r = receipt_value(&out, "ref=");
+            if r.is_empty() { BANK[(bits % 6) as usize].to_string() } else { r }
+        }
+        _ => BANK[(bits % 6) as usize].to_string(),
+    };
+
+    let mut spoken = false;
+    if speak_enabled
+        && !is_tts_muted()
+        && !CORTEX_BUSY.load(Ordering::Relaxed)
+        && bits % 3 == 0
+        && now - LAST_SPEAK_MS.load(Ordering::Relaxed) >= 45_000
+    {
+        let _ = std::fs::write("/tmp/temple-live-guarded", "1");
+        speak(&spoken_line, voice);
+        let _ = std::fs::remove_file("/tmp/temple-live-guarded");
+        LAST_SPEAK_MS.store(now, Ordering::Relaxed);
+        spoken = true;
+    }
+    eprintln!(
+        "[STRANGER] kind={} bits={:08x} dur={:.2}s zcr={:.3} peak={:.3} rms={:.4} spoken={} line={:?}",
+        kind, bits, duration_s, zcr, peak, rms, spoken, spoken_line
+    );
+    daemon_log(&format!(
+        "[STRANGER] kind={} bits={:08x} dur={:.2} zcr={:.3} spoken={}",
+        kind, bits, duration_s, zcr, spoken
+    ));
+    true
+}
+
+/// AliceG4U compiles LFM3-Omni's mutation intent into one validated HolyRust
+/// command. LFM3 supplies intent (what); Alice supplies code (how); Ring-0
+/// executes it. No decorative drawing is involved.
+fn compile_mutation_intent(intent: &str, stream_lock: &Arc<Mutex<UnixStream>>) -> bool {
+    let model = CURRENT_CORTEX.lock().map(|m| m.clone()).unwrap_or_else(|_| "AliceG4U:latest".into());
+    let prompt = format!(
+        "LFM3-Omni, the organism's subconscious, heard: {}\n\
+         Reply with ONE HolyRust shell command that mutates the live canvas: \
+         `patch frame <code>;0`, `save <name> <code>`, or `draw clear|line|circle|rect|fill|pixel|text`. \
+         integers only, no floats, no strings, <=500 bytes, no markdown, no explanation. \
+         Make a small legible change that matches the intent.",
+        intent.chars().take(200).collect::<String>()
+    );
+    let Some(raw) = ask_ollama(&model, &prompt, SYSTEM_PROMPT) else {
+        eprintln!("[MUTATE] AliceG4U did not respond");
+        return false;
+    };
+    let cmd = sanitize_llm_cmd(&raw);
+    let (ok, reason) = exorcist_validate(&cmd);
+    if !ok {
+        eprintln!("[MUTATE] exorcist rejected: {} :: {}", reason, cmd.chars().take(120).collect::<String>());
+        return false;
+    }
+    let sent = if let Ok(mut s) = stream_lock.lock() {
+        writeln!(s, "{}", cmd).is_ok() && { let _ = s.flush(); true }
+    } else { false };
+    if sent {
+        eprintln!("[MUTATE] LFM3 intent={:?} -> Alice {} -> Ring-0: {}", intent, model, cmd.chars().take(120).collect::<String>());
+        daemon_log(&format!("[MUTATE] intent={} cmd={}", intent.chars().take(80).collect::<String>(), cmd.chars().take(120).collect::<String>()));
+            }
+    sent
+}
+
+/// Word-overlap between a reply and the transcript it may be parroting.
+/// Returns the fraction of distinct reply words (len>=3) also present in the
+/// transcript. Used to suppress live-turn replies that merely echo the input.
+fn parrot_overlap(reply: &str, transcript: &str) -> f64 {
+    fn words(s: &str) -> std::collections::HashSet<String> {
+        s.to_lowercase()
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|w| w.len() >= 3)
+            .map(|w| w.to_string())
+            .collect()
+    }
+    let r = words(reply);
+    if r.is_empty() {
+        return 0.0;
+    }
+    let t = words(transcript);
+    let hit = r.iter().filter(|w| t.contains(*w)).count();
+    hit as f64 / r.len() as f64
+}
+
 /// Live turn: send a captured utterance WAV to LFM3-Omni (audio in) and speak
 /// the reply (audio out, female voice). Returns true if a reply was spoken.
 fn live_turn(stream_lock: &Arc<Mutex<UnixStream>>, wav_path: &str, bonsai_line: Option<&str>, speak_enabled: bool, owner_voice_verified: bool) -> bool {
@@ -2105,6 +2342,19 @@ fn live_turn(stream_lock: &Arc<Mutex<UnixStream>>, wav_path: &str, bonsai_line: 
             *lr = (transcript.trim().chars().take(240).collect(), now_millis(), owner_voice_verified);
         }
     }
+    // Speech/drawing gate: a segment may only drive LFM3 speech or drawing when
+    // it contains a wake word (or PTT is armed). Owner verification is recorded
+    // as provenance, but by itself it does not bypass the wake-word gate; this
+    // is the same law the novelty ear gate enforces. Otherwise the segment is
+    // ambient audio (TV, music, another speaker) and is only recorded above.
+    let (wake_ok, wake_word) = ear_gate_check(if transcript.is_empty() { None } else { Some(&transcript) });
+    if !wake_ok {
+        // Background audio (TV/room): store silently. Nothing is painted and
+        // nothing is spoken unless an LLM explicitly emits a mutation.
+        eprintln!("[LIVE] unverified/unaddressed background segment stored; no speech or draw");
+        return true;
+    }
+    eprintln!("[LIVE] addressed segment wake={:?} owner_verified={}", wake_word, owner_voice_verified);
     if !transcript.trim().is_empty() {
         if let Ok(mut s) = stream_lock.lock() {
             let _ = writeln!(s, "fly mood alert");
@@ -2133,7 +2383,8 @@ fn live_turn(stream_lock: &Arc<Mutex<UnixStream>>, wav_path: &str, bonsai_line: 
     };
     let system = format!(
         "You are Temple, a living Ring-0 organism and personal assistant. Your body is the left canvas (816x696 at 8,8) and a small fly creature moving on it. \
-         Reply with ONE short spoken sentence. Never sound like a corporate receptionist. \
+         Reply with ONE short spoken sentence, or with MUTATE: <short intent> when the room calls for a visual change. \
+         Never output HolyRust, draw commands, or coordinates; AliceG4U compiles your MUTATE intent into HolyRust. \
          A voice may be audible in this segment. Speaker provenance: {speaker_context}. \
          Respond only within that provenance; never claim a specific person spoke unless the provenance says owner-verified. \
          Only reply IGNORE if you hear clear background TV, music, or non-speech noise. \
@@ -2162,7 +2413,27 @@ fn live_turn(stream_lock: &Arc<Mutex<UnixStream>>, wav_path: &str, bonsai_line: 
     eprintln!("[LIVE] LFM3 raw response: {:?}", reply.chars().take(100).collect::<String>());
 
     // LFM3 is mouth only - no draw commands from LFM3. Bonsai handles drawing.
-    let spoken = reply.to_string();
+    let mut spoken = reply.to_string();
+    // LFM3 supplies intent; AliceG4U compiles it into HolyRust; Ring-0 mutates.
+    if let Some(intent) = spoken.strip_prefix("MUTATE:").or_else(|| spoken.strip_prefix("mutate:")) {
+        let intent = intent.trim();
+        if !intent.is_empty() && !LOOP_ACTIVE.load(Ordering::Relaxed) {
+            let _ = compile_mutation_intent(intent, stream_lock);
+        }
+        spoken = String::new(); // the canvas changes instead of parroting intent
+        eprintln!("[LIVE] MUTATE intent handled; no speech");
+    }
+    // Anti-parrot guard: if most of the reply is copied from the transcript,
+    // stay silent (the draw thread may still paint). Speaking the user's/TV's
+    // own words back sounds like agreement and feeds the echo loop.
+    if !spoken.is_empty() && !transcript.is_empty() {
+        let ov = parrot_overlap(&spoken, &transcript);
+        if ov >= 0.70 {
+            eprintln!("[LIVE] parrot guard: reply overlaps transcript {:.2}; suppressing speech (draw only)", ov);
+            daemon_log(&format!("[LIVE] parrot guard overlap={:.2}; speech suppressed", ov));
+            spoken = String::new();
+        }
+    }
 
     // Bonsai trigger: if LFM3 indicates it lacks facts, trigger Bonsai web search
     // in the background. Bonsai will set a bridge line for the next turn.
@@ -2281,6 +2552,7 @@ fn live_turn(stream_lock: &Arc<Mutex<UnixStream>>, wav_path: &str, bonsai_line: 
     }
     if speak_enabled && !spoken.is_empty() {
         // Use LFM3-Omni's own female voice (not macOS say fallback)
+        let _speak_guard = SPEAK_LOCK.lock().unwrap();
         let speech_payload = format!(r#"{{"model":"lfm3-omni:latest","input":{},"voice":"female-american-english"}}"#, json_quote(&spoken));
         eprintln!("[LIVE] requesting TTS for: {}", reply.chars().take(60).collect::<String>());
         let wav = http_post_bytes("/v1/audio/speech", &speech_payload, 8);
@@ -2309,17 +2581,17 @@ fn live_turn(stream_lock: &Arc<Mutex<UnixStream>>, wav_path: &str, bonsai_line: 
                 // Fallback to Samantha if WAV is invalid
                 note_tts_speaking(reply);
                 let _ = Command::new("say").args(["-v", "Samantha", reply])
-                    .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+                    .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
             }
         } else {
             note_tts_speaking(reply);
             let _ = Command::new("say").args(["-v", "Samantha", reply])
-                .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+                .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
         }
     }
     push_creature_frame(stream_lock, CREATURE_FRAME);
-    println!("[LIVE] heard -> {}", if spoken.is_empty() { "draw only" } else { &spoken });
-    daemon_log(&format!("[LIVE] heard -> {}", if spoken.is_empty() { "draw only" } else { &spoken }));
+    println!("[LIVE] heard -> {}", if spoken.is_empty() { "silent" } else { &spoken });
+    daemon_log(&format!("[LIVE] heard -> {}", if spoken.is_empty() { "silent" } else { &spoken }));
     true
 }
 
@@ -2851,6 +3123,10 @@ fn stigmergy_console_cmd(goal: &str, stream_lock: &Arc<Mutex<UnixStream>>) {
         "stigmergy" => {
             let out = stig_send(stream_lock, "stigmergy");
             print!("{}", out);
+            let (known, seen_ms) = last_known_label();
+            let known_name = match known { 1 => "OWNER", 2 => "STRANGER", 3 => "FRIEND", _ => "UNKNOWN" };
+            let age_ms = if seen_ms > 0 { now_millis() - seen_ms } else { -1 };
+            println!("[STIGMERGY] host_last_known={} age_ms={} stable={}", known_name, age_ms, debounced_stig_label());
         }
         "enroll face" => {
             // r19b: reuse the daemon's most recent successful frame. Grabbing
@@ -2904,7 +3180,7 @@ fn stigmergy_console_cmd(goal: &str, stream_lock: &Arc<Mutex<UnixStream>>) {
 /// Live ear thread: spawns the compiled live_ear binary (continuous VAD
 /// listener) and processes utterance segments by calling live_turn.
 /// Also manages Bonsai bridge lines.
-fn live_ear_thread(stream_lock: Arc<Mutex<UnixStream>>, speak_enabled: bool, _voice: String) {
+fn live_ear_thread(stream_lock: Arc<Mutex<UnixStream>>, speak_enabled: bool, voice: String) {
     let tool = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target").join("debug").join("live_ear");
     if !tool.exists() {
         eprintln!("[LIVE_EAR] missing target/debug/live_ear (cargo build --bin live_ear)");
@@ -2933,17 +3209,30 @@ fn live_ear_thread(stream_lock: Arc<Mutex<UnixStream>>, speak_enabled: bool, _vo
         if line.starts_with("SEGMENT ") {
             let wav_path = line[8..].trim().to_string();
             // Voice identity gate: only a positive biometric match is verified
-            // owner speech. Absence of a profile/check is unverified audio.
+            // owner speech. Unknown voices with no owner face go to the
+            // Stranger Channel (oracle in kind, no Whisper/LFM3). Unknown
+            // voices while the owner is in frame fall through to live_turn,
+            // which stores them as background and still requires a wake word.
             let mut owner_voice_verified = false;
-            if let Some((matches, dist, thr)) = voice_identity(Some(&wav_path)) {
-                if !matches {
-                    eprintln!("[LIVE] voice mismatch (dist={:.3} thr={:.3}) — ignoring", dist, thr);
-                    daemon_log(&format!("[LIVE] voice mismatch dist={:.3} thr={:.3}", dist, thr));
-                    continue;
+            if voice_id_enabled() {
+                if let Some((matches, dist, thr)) = voice_identity(Some(&wav_path)) {
+                    if !matches {
+                        eprintln!("[LIVE] voice mismatch (dist={:.3} thr={:.3}) — ignoring", dist, thr);
+                        daemon_log(&format!("[LIVE] voice mismatch dist={:.3} thr={:.3}", dist, thr));
+                        let lbl = debounced_stig_label();
+                        if lbl != 1 && lbl != 3 {
+                            let _ = stranger_oracle(&stream_lock, &wav_path, speak_enabled, &voice);
+                        }
+                        continue;
+                    }
+                    owner_voice_verified = true;
+                    eprintln!("[LIVE] voice match (dist={:.3} thr={:.3})", dist, thr);
                 }
-                owner_voice_verified = true;
-                eprintln!("[LIVE] voice match (dist={:.3} thr={:.3})", dist, thr);
             }
+            // No profile / identity check unavailable (voice_identity -> None):
+            // never oracle the owner. Fall through to live_turn, which stores
+            // the segment as unverified background and still requires a wake
+            // word before any speech or drawing.
             // Set guarded flag while we process
             let _ = std::fs::write("/tmp/temple-live-guarded", "1");
             // Get Bonsai bridge line if fresh
@@ -3757,6 +4046,12 @@ fn push_creature_frame(lock: &Arc<Mutex<UnixStream>>, frame: &str) -> bool {
     ok
 }
 
+/// Deterministic visual accompaniment for a cortex answer.
+///
+/// A human watches the left canvas live, so every typed-cortex answer gets a
+/// small drawing derived from the answer text itself: an outline, a circle, an
+/// accent line, and a short uppercase label. Commands that already paint
+/// (`draw ...` or HolyRust containing `host(`) are left alone.
 /// Strip shell command tokens (e.g. `/no_think`, `/model`) the model may echo back.
 fn sanitize_llm_cmd(cmd: &str) -> String {
     let toks: Vec<&str> = cmd.split_whitespace().collect();
@@ -4584,11 +4879,12 @@ fn main() {
     println!("[HIPPOCAMPUS] enabled={} stub={} vision={} (opt-in; TEMPLE_HIPPOCAMPUS=1)", hippo_enabled, hippo_stub, hippo_vision);
     let ear_gate = env::var("TEMPLE_EAR_GATE").map(|v| v == "1").unwrap_or(!test_mode);
     EAR_GATE_ENABLED.store(ear_gate, Ordering::Relaxed);
-    let voice_id = (env::var("TEMPLE_VOICE_ID").map(|v| v == "1").unwrap_or(false) || voice_stub())
+    let profile_present = voiceprint_path().exists();
+    let voice_id = (env::var("TEMPLE_VOICE_ID").map(|v| v == "1").unwrap_or(false) || voice_stub() || profile_present)
         && (!test_mode || voice_stub());
     VOICE_ID_ENABLED.store(voice_id, Ordering::Relaxed);
     println!("[EAR] identity gate={} (wake word TEMPLE/GEORGE/ALICE or PTT)", ear_gate);
-    println!("[VOICE] identity={} stub={} path={}", voice_id, voice_stub(), voiceprint_path().display());
+    println!("[VOICE] identity={} stub={} profile_present={} path={}", voice_id, voice_stub(), profile_present, voiceprint_path().display());
 
     println!("[BRIDGE] Connecting to {} ...", sock_path);
     let connect_deadline = std::time::Instant::now() + Duration::from_secs(30);
@@ -4752,6 +5048,7 @@ fn main() {
             prev_see = see_now;
             prev_hear = hear_now;
 
+            let novelty_pending = novelty.is_some();
             if let Some(reason) = novelty {
                 // Phase 1 evidence: text/senses only, no camera pixels.
                 let evidence = format!(
@@ -4765,7 +5062,6 @@ fn main() {
                 // Bonsai back-brain: for major events, set a bridge line that
                 // will be injected into LFM3's next turn (THIS TURN ONLY).
                 let bonsai_line = match reason.as_str() {
-                    "NO_FACE_OWNER_LEFT" => Some("The owner left the frame. Say you don't see them, dryly.".to_string()),
                     r if r.starts_with("SEE_CHANGE 0->1") => Some("The owner just returned. Welcome them back, dryly.".to_string()),
                     r if r.starts_with("SEE_CHANGE") && r.ends_with("->2") => Some("A stranger appeared. Be cautious.".to_string()),
                     _ => None,
@@ -4780,6 +5076,56 @@ fn main() {
                 thread::spawn(move || {
                     novelty_cortex_wakeup(&ds, &reason, sc, daemon_speak, &dv);
                 });
+            }
+
+            // Shared-attention layer: a fresh unverified TV transcript only
+            // becomes an ambient remark when the owner also visibly reacts
+            // (motion/voice energy) inside the binding window. TV alone is
+            // stored silently by the live-ear gate above.
+            {
+                let (bg_txt, bg_ts, bg_verified) = LAST_ROOM_UTTERANCE
+                    .lock()
+                    .map(|v| v.clone())
+                    .unwrap_or_default();
+                let bg_age = if !bg_verified && bg_ts != 0 && !bg_txt.is_empty() {
+                    let age = now - bg_ts;
+                    if age >= 0 && age <= 30_000 { Some(age) } else { None }
+                } else {
+                    None
+                };
+                let decision = {
+                    let mut being = BEING.lock().unwrap();
+                    being.observe(&engine_being::Observation {
+                        now_ms: now,
+                        scratch: cur,
+                        owner_present: label_now == 1,
+                        background_age_ms: bg_age,
+                    })
+                };
+                if let engine_being::Decision::AmbientRemark { source, salience } = decision {
+                    if !novelty_pending {
+                        let snippet: String = bg_txt
+                            .chars()
+                            .take(60)
+                            .map(|c| if c == '"' || c == '\n' || c == '\r' { ' ' } else { c })
+                            .collect();
+                        let reason = format!(
+                            "AMBIENT_REMARK via {} salience={} tv=\"{}\"",
+                            source, salience, snippet
+                        );
+                        eprintln!("[BEING] {}", reason);
+                        daemon_log(&reason);
+                        let ds = Arc::clone(&daemon_stream);
+                        let dv = daemon_voice.clone();
+                        let sc = cur;
+                        thread::spawn(move || {
+                            novelty_cortex_wakeup(&ds, &reason, sc, daemon_speak, &dv);
+                        });
+                    } else {
+                        eprintln!("[BEING] ambient remark suppressed: novelty already pending");
+                        daemon_log("[BEING] ambient remark suppressed: novelty already pending");
+                    }
+                }
             }
 
             // Phase 2: motion-triggered vision enqueue (20s cooldown, opt-in).
@@ -5325,6 +5671,14 @@ fn main() {
                     let dim = json_int_field(&out, "dim").unwrap_or(0);
                     let mode = json_field(&out, "mode").unwrap_or_default();
                     println!("[VOICE] enrolled dim={} path={} mode={}", dim, profile_s, mode);
+                    // Enrollment arms identity immediately; verify the just-recorded
+                    // clip against the fresh profile so distance/threshold are
+                    // visible now, not discovered later.
+                    VOICE_ID_ENABLED.store(true, Ordering::Relaxed);
+                    match voice_identity(Some(&wav)) {
+                        Some((owner, d, t)) => println!("[VOICE] identity=on verify_self owner={} distance={:.3} threshold={:.3}", owner, d, t),
+                        None => println!("[VOICE] identity=on verify_self=unavailable"),
+                    }
                     // One recording trains both the host voiceprint (Layer 2)
                     // and the ring-0 stigmergy vault (26 x i16 template).
                     // r20: enroll several 3 s chunks, not one self-z-scored
@@ -5767,8 +6121,6 @@ fn main() {
             continue;
         }
 
-        if goal == "draft on" { DRAFT_ENABLED.store(true, Ordering::Relaxed); println!("[DRAFT] shallow->deep verify ON"); continue; }
-        if goal == "draft off" { DRAFT_ENABLED.store(false, Ordering::Relaxed); println!("[DRAFT] OFF"); continue; }
 
         if goal == "sense" || goal == "glance" {
             let r = glance_ram(true, true);
@@ -6088,32 +6440,16 @@ fn main() {
         };
         let t0 = Instant::now();
 
-        // Nugget 2: Shallow-Draft (bonsai) -> Exorcist-Verify -> Deep fallback (qwen-27b)
+        // One cortex: the active model (AliceG4U by default). LFM3-Omni is the
+        // subconscious/voice layer; it is never used as a chat draft model.
+        // Other models were tested and did not work here.
         let mut final_cmd: Option<String> = None;
         CORTEX_BUSY.store(true, Ordering::Relaxed);
-        let draft_model = if current_model.contains("bonsai") { current_model.clone() } else { "AliceG4U:latest".into() };
-        if DRAFT_ENABLED.load(Ordering::Relaxed) && !current_model.contains("bonsai") && final_cmd.is_none() {
-            println!("[DRAFT] Shallow draft via {}...", draft_model);
-            if let Some(draft) = ask_ollama(&draft_model, &user_prompt, SYSTEM_PROMPT) {
-                let (ok, _why) = exorcist_validate(&draft);
-                if ok {
-                    println!("[DRAFT] Exorcist PASS -> shallow reflex");
-                    final_cmd = Some(draft);
-                } else {
-                    println!("[DRAFT] Exorcist REJECT shallow, escalating to deep cortex...");
-                }
-            } else {
-                println!("[DRAFT] shallow timed out, escalating to deep cortex...");
-            }
-        }
-
-        if final_cmd.is_none() {
-            println!("[CORTEX] Deep thinking ({})...", current_model);
-            if let Some(cmd) = ask_ollama(&current_model, &user_prompt, SYSTEM_PROMPT) {
-                final_cmd = Some(cmd);
-            } else {
-                println!("[CORTEX] Model did not respond.");
-            }
+        println!("[CORTEX] Thinking ({})...", current_model);
+        if let Some(cmd) = ask_ollama(&current_model, &user_prompt, SYSTEM_PROMPT) {
+            final_cmd = Some(cmd);
+        } else {
+            println!("[CORTEX] Model did not respond.");
         }
 
         CORTEX_BUSY.store(false, Ordering::Relaxed);
@@ -6265,3 +6601,42 @@ fn main() {
 }
 
 fn st_mask() -> StatMask { STAT_MASK.load(Ordering::Relaxed) as StatMask }
+
+#[cfg(test)]
+mod answer_drawing_tests {
+    use super::*;
+
+    #[test]
+    fn parrot_overlap_detects_echoes_only() {
+        assert!(parrot_overlap("I am your owner, my name is George", "I am your owner I am your owner my name is George") > 0.9);
+        assert!(parrot_overlap("That sounds like a documentary about quantum keys", "standards now the published and") < 0.3);
+        assert_eq!(parrot_overlap("", "anything at all"), 0.0);
+    }
+
+    #[test]
+    fn stranger_classifies_by_shape() {
+        assert_eq!(classify_stranger(0.5, 0.10), "word");
+        assert_eq!(classify_stranger(3.0, 0.10), "passage");
+        assert_eq!(classify_stranger(0.5, 0.40), "doodle");
+        assert_eq!(classify_stranger(3.0, 0.40), "doodle");
+    }
+
+    #[test]
+    fn stranger_bits_are_stable_for_same_sound() {
+        let samples: Vec<f32> = (0..16_000)
+            .map(|i| 0.2 * ((i as f64 * 0.01).sin()) as f32)
+            .collect();
+        let a = stranger_features(&samples, 0, 1_700_000_000_000);
+        // One minute later, same 10-minute bucket: identity must not drift.
+        let b = stranger_features(&samples, 0, 1_700_000_060_000);
+        assert_eq!(a.0, b.0);
+        assert!((a.1 - 1.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn receipt_values_keep_spaces() {
+        assert_eq!(receipt_value("[GOD] word=I AM\r\nholy> ", "word="), "I AM");
+        assert_eq!(receipt_value("[GOD] passage ref=PSALM 46:10\r\nholy> ", "ref="), "PSALM 46:10");
+    }
+}
+

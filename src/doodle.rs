@@ -41,7 +41,20 @@ fn sin_cos_q8(angle: i32) -> (i32, i32) {
 }
 
 pub fn doodle_run() {
-    unsafe { SEED = rdtsc() | 1; }
+    doodle_run_seeded(rdtsc() | 1);
+    // Wait for q
+    loop {
+        if let Some(ch) = crate::keyboard::poll_char() {
+            if ch == b'q' || ch == b'Q' { break; }
+        }
+    }
+    console::clear_canvas();
+}
+
+/// Non-interactive seeded render used by the stranger channel (`god doodle`).
+/// Draws the mandala for `seed` and returns immediately without clearing.
+pub fn doodle_run_seeded(seed: u64) {
+    unsafe { SEED = seed | 1; }
     console::clear_canvas();
 
     // Border
@@ -100,14 +113,6 @@ pub fn doodle_run() {
         i += 1;
     }
 
-    console::draw_text(16, 4, "GOD DOODLE - RDTSC seeded, q to quit", console::YELLOW);
-    console::draw_text(16, 14, "press q to return to holy>", console::LIGHT_CYAN);
-    console::puts("GOD DOODLE rendered. press q to exit.\n");
-    // Wait for q
-    loop {
-        if let Some(ch) = crate::keyboard::poll_char() {
-            if ch == b'q' || ch == b'Q' { break; }
-        }
-    }
-    console::clear_canvas();
+    console::draw_text(16, 4, "GOD DOODLE - seeded", console::YELLOW);
+    console::puts("GOD DOODLE rendered (seeded).\n");
 }

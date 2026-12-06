@@ -106,8 +106,17 @@ fn tick_frame() {
     unsafe { TICK = TICK.wrapping_add(1); }
     crate::idt::kick_watchdog();
     // Draw mouse cursor (erase previous to avoid permanent trail)
-    let (mx, my, _) = crate::mouse::pos();
+    let (mx, my, buttons) = crate::mouse::pos();
     crate::console::draw_mouse_cursor(mx, my);
+    // Terminal drawer: click on the bottom dock or press F12 to toggle.
+    static mut LAST_BTN: u8 = 0;
+    let clicked = buttons & 1 != 0 && unsafe { LAST_BTN } & 1 == 0;
+    unsafe { LAST_BTN = buttons; }
+    if crate::keyboard::take_term_toggle()
+        || (clicked && my >= 0 && (my as usize) >= crate::console::dock_top_px())
+    {
+        crate::console::toggle_drawer();
+    }
     static mut FIRST: bool = false;
     static mut LAST_FRAME: u64 = 0;
     // Hardware 60Hz frame: catch up on every PIT tick we missed (capped).
@@ -513,6 +522,7 @@ fn exec(line: &str) {
         "pong" => { crate::pong::pong_loop(); }
         "pong fly" => { crate::pong::pong_loop_fly(); }
         "tictactoe" | "ttt" => { crate::tictactoe::tictactoe_loop(); }
+        cmd if cmd.starts_with("god ") => { crate::afteregypt::god_command(cmd); }
         "afteregypt" | "horeb" | "god" => { crate::afteregypt::afteregypt_loop(); }
         "sprite" | "sprite demo" => {
             crate::hooks::clear_frame();
@@ -1455,6 +1465,12 @@ fn exec(line: &str) {
             || cmd.starts_with("face ") || cmd.starts_with("voice ") => {
             crate::stigmergy::cmd(cmd);
         }
+        "term" => { crate::console::toggle_drawer(); }
+        cmd if cmd.starts_with("term ") => match cmd[5..].trim() {
+            "on" => crate::console::set_drawer(true),
+            "off" => crate::console::set_drawer(false),
+            _ => crate::console::toggle_drawer(),
+        },
         "clear" => { crate::fly::erase_footprint(); crate::stigmergy::set_reply_active(false); crate::stigmergy::clear_field(); console::clear(); }
         cmd if cmd.starts_with("draw ") => {
             let rest = cmd[5..].trim();
