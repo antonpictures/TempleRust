@@ -3512,6 +3512,17 @@ fn validate_fly(line: &str) -> bool {
 static SCREEN_MIND_ACTIVE: AtomicBool = AtomicBool::new(false);
 static SCREEN_MIND_GOAL: Mutex<String> = Mutex::new(String::new());
 
+/// Four-line body schema: proprioception, not personhood. The creature needs
+/// to know which parts of the machine it can steer, not a story about having
+/// an inner life. `say` is listed as anatomy but is reserved for owner turns;
+/// this loop emits only INTENT:/OP: lines.
+const SCREEN_MIND_BODY_SCHEMA: &str = "\
+BODY SCHEMA (proprioception, not personhood):\n\
+  Body: the 1264x684 canvas (x 8..1272, y 8..692).\n\
+  Eyes: `canvas grid` (hex sight of your own body); Ears: HEAR.\n\
+  Hands: `draw` and `fly target`; Mouth: `say` (owner turns only, never yours).\n\
+  You are a language model with a body schema: no feelings, no soul, no inner experience.";
+
 fn screen_mind_set_goal(s: &str) {
     if let Ok(mut g) = SCREEN_MIND_GOAL.lock() { *g = s.to_string(); }
 }
@@ -3612,8 +3623,9 @@ fn screen_mind_loop(stream_lock: Arc<Mutex<UnixStream>>) {
         last_goal = goal.clone();
         let hist: Vec<String> = history.iter().cloned().collect();
         let prompt = format!(
-            "You are the Bio Screen Creature growing on a 1264x684 canvas (x 8..1272, y 8..692, colors 0-15).\n             Canvas grid 25 (hex colors, rows separated by /): {}\n             Vitals: label={} motion={} light={} hue={} hear={} energy={} dwell_s={} absent_s={}\n             Goal: {}\nLast intent: {}\nYour last 10 ops:\n{}\n             Grow a coherent living form in 1-4 small additive strokes. Output ONLY these lines, no prose:\n             INTENT: <at most 10 words>\n             OP: draw line x1 y1 x2 y2 c\n             OP: draw circle cx cy r c\n             OP: draw rect x y w h c  (w and h are WIDTH and HEIGHT, not corners)\n             OP: draw fill x y c | OP: draw pixel x y c | OP: draw text x y \"msg\" c\n             OP: fly target x y | OP: fly mood calm|curious|alert|drowsy\n             OP: draw clear is rare - only to start a new form.",
-            if grid.is_empty() { "(blank)".to_string() } else { grid.chars().take(1500).collect() },
+            "You are the Bio Screen Creature growing on a 1264x684 canvas (x 8..1272, y 8..692, colors 0-15).\n{}\n             Canvas grid 25 (hex colors, rows separated by /): {}\n             Vitals: label={} motion={} light={} hue={} hear={} energy={} dwell_s={} absent_s={}\n             Goal: {}\nLast intent: {}\nYour last 10 ops:\n{}\n             Grow a coherent living form in 1-4 small additive strokes. Output ONLY these lines, no prose:\n             INTENT: <at most 10 words>\n             OP: draw line x1 y1 x2 y2 c\n             OP: draw circle cx cy r c\n             OP: draw rect x y w h c  (w and h are WIDTH and HEIGHT, not corners)\n             OP: draw fill x y c | OP: draw pixel x y c | OP: draw text x y \"msg\" c\n             OP: fly target x y | OP: fly mood calm|curious|alert|drowsy\n             OP: draw clear is rare - only to start a new form.",
+            SCREEN_MIND_BODY_SCHEMA,
+             if grid.is_empty() { "(blank)".to_string() } else { grid.chars().take(1500).collect() },
             screen_mind_label(), motion, scratch[3], hue, hear, scratch[6],
             stigmergy_temporal(4), stigmergy_temporal(5),
             if goal.is_empty() { "(none - evolve a coherent form)".to_string() } else { goal },
@@ -7204,5 +7216,39 @@ mod fly_control_tests {
     fn interactive_turn_latency_cap_is_25s() {
         assert_eq!(CORTEX_TURN_TIMEOUT_SECS, 25);
         assert_eq!(CORTEX_TURN_MAX_TOKENS, 48);
+    }
+}
+
+#[cfg(test)]
+mod body_schema_tests {
+    use super::*;
+
+    #[test]
+    fn body_schema_is_proprioception_not_entity_story() {
+        let s = SCREEN_MIND_BODY_SCHEMA;
+        for required in [
+            "1264x684 canvas",
+            "canvas grid",
+            "HEAR",
+            "`draw`",
+            "`fly target`",
+            "`say`",
+            "no feelings, no soul, no inner experience",
+        ] {
+            assert!(s.contains(required), "body schema missing {:?}", required);
+        }
+        let low = s.to_lowercase();
+        for forbidden in [
+            "you are an entity",
+            "you are alive",
+            "you have feelings",
+            "you have a soul",
+            "i am conscious",
+            "i feel",
+        ] {
+            assert!(!low.contains(forbidden), "body schema claims personhood: {:?}", forbidden);
+        }
+        // Header + exactly the four mapped body lines.
+        assert_eq!(s.lines().count(), 5, "body schema must stay a compact 4-line block");
     }
 }
