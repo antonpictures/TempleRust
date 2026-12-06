@@ -330,6 +330,13 @@ Commands:
   creature                  - patch the living creature frame (breathing body + sense-driven arms)
   wave                      - sense check + cortex talk-back on a detected hand wave (\"I SEE YOU WAVING\")
 
+FLY COMMANDS (the fly is your body; you must actually emit these to move it):
+  fly on | fly off | fly target x y | fly mood calm|curious|alert|drowsy | fly ink brush <n>
+  Canvas: x 8..1272, y 8..692. Center 640 350.
+  Spoken directions: \"right top\" = 1240 24 | \"right bottom\" = 1240 660 | \"left bottom\" = 24 660 | \"left top\" = 24 24.
+  TRUTH LAW: Never claim you did something unless the exact command you emitted does it.
+  A `say` line cannot move the fly or draw. If you cannot act, say I CANNOT DO THAT YET.
+
 CODE GRAMMAR — HolyRust, NOT TempleOS HolyC. No `frame 0x... {}`, no `return`.
 Only: assignments, while loops, host(...) calls, integers. `save` takes EXACTLY
 two arguments: save <name> <code>. Do NOT wrap args in quotes.
@@ -1717,8 +1724,26 @@ fn normalize_target(name: &str) -> String {
     s.trim().to_string()
 }
 
+/// Spoken-direction → canvas coordinate map. Deterministic, no LLM.
+/// Mirrors the FLY COMMANDS section of SYSTEM_PROMPT so a direction spoken by
+/// the owner resolves even when the scene map is empty.
+fn fly_direction_coords(name: &str) -> Option<(i32, i32)> {
+    let key = name.trim().to_lowercase().replace('-', " ").replace('_', " ");
+    match key.split_whitespace().collect::<Vec<_>>().as_slice() {
+        ["right", "top"] | ["top", "right"] | ["upper", "right"] => Some((1240, 24)),
+        ["right", "bottom"] | ["bottom", "right"] | ["lower", "right"] => Some((1240, 660)),
+        ["left", "bottom"] | ["bottom", "left"] | ["lower", "left"] => Some((24, 660)),
+        ["left", "top"] | ["top", "left"] | ["upper", "left"] => Some((24, 24)),
+        ["center"] | ["centre"] | ["middle"] | ["center", "of", "canvas"] => Some((640, 350)),
+        _ => None,
+    }
+}
+
 fn resolve_target(name: &str) -> Option<(i32, i32)> {
     let name = normalize_target(name);
+    if let Some(c) = fly_direction_coords(&name) {
+        return Some(c);
+    }
     // Pronoun resolution: "it", "there", "that" -> last resolved target
     if name == "it" || name == "there" || name == "that" || name == "this" {
         if let Ok(last) = LAST_TARGET.lock() {
@@ -4319,6 +4344,21 @@ fn exorcist_validate(cmd: &str) -> (bool, &'static str) {
     (true, "ok")
 }
 
+/// Truthfulness guard: a `say` line cannot move the fly or draw, so any `say`
+/// that claims a physical action while no action command was emitted is a
+/// bluff. Deterministic substring check — no LLM — so the machine answers
+/// honestly instead of claiming work it never did.
+fn is_false_action_claim(cmd: &str) -> bool {
+    let c = cmd.trim();
+    if !c.starts_with("say ") {
+        return false;
+    }
+    let body = c[4..].to_uppercase();
+    ["CONTROLLING", "DRAWING", "MOVING", "FLYING"]
+        .iter()
+        .any(|verb| body.contains(verb))
+}
+
 /// Wait for the Ring-0 COM1 shell prompt (`holy> `) before issuing commands.
 /// Prevents writes landing while the kernel is still booting (no `unknown:` replies).
 fn wait_for_prompt(stream: &mut UnixStream, timeout: Duration) -> bool {
@@ -4377,8 +4417,81 @@ fn boot_greeting_prompt() -> String {
 static CONVERSATION: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
 const HISTORY_CAP: usize = 8;
 
+/// Interactive cortex turns must answer fast: 25 s ceiling and a hard
+/// generation cap so a long prompt cannot turn one reply into a 30 s stall.
+const CORTEX_TURN_TIMEOUT_SECS: u64 = 25;
+const CORTEX_TURN_MAX_TOKENS: u32 = 48;
+
 fn ask_ollama(model: &str, prompt: &str, system: &str) -> Option<String> {
     ask_ollama_full(model, prompt, system, 120, None, false)
+}
+
+/// Interactive turn on the native `/api/chat` endpoint. AliceG4U is a reasoning
+/// model: `/v1/chat/completions` ignores `think:false` and spends its budget on
+/// hidden reasoning (the 30 s stalls), while `/api/chat` with `think:false`
+/// returns the command directly. Capped at 48 tokens and 25 s.
+fn ask_ollama_turn(model: &str, prompt: &str, system: &str) -> Option<String> {
+    let lock_wait_start = Instant::now();
+    let _guard = OLLAMA_IN_FLIGHT.lock().unwrap();
+    let wait_ms = lock_wait_start.elapsed().as_millis() as u64;
+    let gen_start = Instant::now();
+
+    let mut msgs = String::new();
+    msgs.push_str(&format!("{{\"role\": \"system\", \"content\": {}}}", serde_json_string(system)));
+    let hist = CONVERSATION.lock().unwrap().clone();
+    for (u, a) in &hist {
+        msgs.push_str(&format!(
+            ",{{\"role\": \"user\", \"content\": {}}},{{\"role\": \"assistant\", \"content\": {}}}",
+            serde_json_string(u), serde_json_string(a)
+        ));
+    }
+    msgs.push_str(&format!(",{{\"role\": \"user\", \"content\": {}}}", serde_json_string(prompt)));
+    let payload = format!(
+        "{{\"model\": \"{}\", \"messages\": [{}], \"stream\": false, \"think\": false, \"keep_alive\": \"30m\", \"options\": {{\"temperature\": 0.2, \"num_predict\": {}}}}}",
+        model, msgs, CORTEX_TURN_MAX_TOKENS
+    );
+
+    let mut stream = TcpStream::connect("127.0.0.1:11434").ok()?;
+    stream.set_read_timeout(Some(Duration::from_secs(CORTEX_TURN_TIMEOUT_SECS))).ok();
+    stream.set_write_timeout(Some(Duration::from_secs(10))).ok();
+    let req = format!(
+        "POST /api/chat HTTP/1.1\r\nHost: localhost:11434\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        payload.len(),
+        payload
+    );
+    stream.write_all(req.as_bytes()).ok()?;
+    let mut resp = String::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => resp.push_str(&String::from_utf8_lossy(&buf[..n])),
+            Err(_) => break,
+        }
+    }
+
+    let mut ans = resp.find("\"content\":")
+        .and_then(|pos| extract_json_string(&resp[pos + 10..]))
+        .map(|a| strip_think(&a).trim().to_string());
+    if let Some(a) = ans.as_mut() {
+        let cortex = CURRENT_CORTEX.lock().map(|c| c.clone()).unwrap_or_default();
+        if cortex.is_empty() || model == cortex {
+            let mut h = CONVERSATION.lock().unwrap();
+            h.push((prompt.to_string(), a.clone()));
+            let len = h.len();
+            if len > HISTORY_CAP { let drop = len - HISTORY_CAP; h.drain(0..drop); }
+        }
+        println!(
+            "[CORTEX] model={} prompt_chars={} wait_ms={} gen_ms={} out_chars={}",
+            model, prompt.len(), wait_ms, gen_start.elapsed().as_millis(), a.len()
+        );
+    } else {
+        println!(
+            "[CORTEX] model={} prompt_chars={} wait_ms={} gen_ms={} out_chars=0 (no response)",
+            model, prompt.len(), wait_ms, gen_start.elapsed().as_millis()
+        );
+    }
+    ans
 }
 
 fn ask_ollama_hippocampus(model: &str, prompt: &str, system: &str) -> Option<String> {
@@ -6799,7 +6912,7 @@ fn main() {
         let mut final_cmd: Option<String> = None;
         CORTEX_BUSY.store(true, Ordering::Relaxed);
         println!("[CORTEX] Thinking ({})...", current_model);
-        if let Some(cmd) = ask_ollama(&current_model, &user_prompt, SYSTEM_PROMPT) {
+        if let Some(cmd) = ask_ollama_turn(&current_model, &user_prompt, SYSTEM_PROMPT) {
             final_cmd = Some(cmd);
         } else {
             println!("[CORTEX] Model did not respond.");
@@ -6926,6 +7039,11 @@ fn main() {
                 println!("[EXORCIST] Pre-gate caught error: {}", reason);
                 continue;
             }
+            if is_false_action_claim(&clean_cmd) {
+                println!("[CLAIM] suppressed false action claim -> say I CANNOT DO THAT YET");
+                daemon_log(&format!("[CLAIM] suppressed: {}", clean_cmd.chars().take(120).collect::<String>()));
+                clean_cmd = "say I CANNOT DO THAT YET".to_string();
+            }
             if let Ok(mut s) = stream_lock.lock() {
                 let _ = writeln!(s, "{}", clean_cmd);
                 thread::sleep(Duration::from_millis(400));
@@ -7041,5 +7159,48 @@ mod screen_mind_tests {
         assert_eq!(screen_mind_pace_ms(20, 0, false), 1500);
         assert_eq!(screen_mind_pace_ms(0, 15, false), 1500);
         assert_eq!(screen_mind_pace_ms(0, 0, true), 1500);
+    }
+}
+
+#[cfg(test)]
+mod fly_control_tests {
+    use super::*;
+
+    #[test]
+    fn claim_without_action_is_suppressed() {
+        // The failure from the live log: cortex claimed control but emitted only a say.
+        assert!(is_false_action_claim("say YES, I AM CONTROLLING THE FLY."));
+        assert!(is_false_action_claim("say I AM DRAWING A REEF NOW"));
+        assert!(is_false_action_claim("say THE FLY IS MOVING TO THE RIGHT"));
+        assert!(is_false_action_claim("say I AM FLYING IT THERE"));
+        // A real action command is never a bare say, so it is kept.
+        assert!(!is_false_action_claim("fly target 1240 660"));
+        assert!(!is_false_action_claim("draw line 8 8 1200 8 14"));
+        // Honest non-claims pass through untouched.
+        assert!(!is_false_action_claim("say I DID NOT UNDERSTAND"));
+        assert!(!is_false_action_claim("say HELLO GEORGE"));
+    }
+
+    #[test]
+    fn direction_phrases_map_to_canvas_corners() {
+        assert_eq!(fly_direction_coords("right bottom"), Some((1240, 660)));
+        assert_eq!(fly_direction_coords("bottom right"), Some((1240, 660)));
+        assert_eq!(fly_direction_coords("left top"), Some((24, 24)));
+        assert_eq!(fly_direction_coords("right-top"), Some((1240, 24)));
+        assert_eq!(fly_direction_coords("center"), Some((640, 350)));
+        assert_eq!(fly_direction_coords("somewhere"), None);
+    }
+
+    #[test]
+    fn corner_target_passes_fly_validator() {
+        assert!(validate_fly("fly target 1240 660"));
+        assert!(validate_fly("fly target 24 24"));
+        assert!(!validate_fly("fly target right bottom"));
+    }
+
+    #[test]
+    fn interactive_turn_latency_cap_is_25s() {
+        assert_eq!(CORTEX_TURN_TIMEOUT_SECS, 25);
+        assert_eq!(CORTEX_TURN_MAX_TOKENS, 48);
     }
 }
