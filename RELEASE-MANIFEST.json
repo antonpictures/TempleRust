@@ -8,7 +8,7 @@
     "Cargo.lock": "adb6b6de69adccb5c82fcc38b1db1498360edaae8aebd9014d727c27f5477b86",
     "Cargo.toml": "a22cd1128cda39bd8cf50bba22302a8c3671c9d9f52d9af94b36628694e56e3a",
     "PLAN.md": "9955348825dfb01d293511f6633bc08d38584773d02f5d850832ba478f3dbe71",
-    "README.md": "deed8c6c618d0516806bae0b10d3ff3acc407ee674a8f5ce6ad8cc44424d16e5",
+    "README.md": "e56af5e1753bcb2b9ff464d69a12094d4685c60bc136ffb98f14e19a94b9fae3",
     "RELEASE-MANIFEST-M1.json": "240562fd9226cd5c387b58fc594f474d02c7e6adbacc81d319283e93d0fb21a2",
     "REPRODUCE.md": "12f7e263ec63c794b5c5eaacf2b0f9a734aba60c2a26f04306e8dcc57156829a",
     "RUST-MAP.md": "1f352206342357cac7bb5d2b7f1a950095aa856209e9976de4fe453178e4e068",
@@ -147,5 +147,5 @@
   "prior_tictactoe_image_sha256": "b28dd337db48ce1bf837ed82379dadc7075f4ad3fee65b1f9170561c34e10c50",
   "prior_varoom_image_sha256": "1ae75b7e4457a0bd13bcc3c76701b86c549c3bde0d9b5688f1bf50616ceda9df",
   "schema": "templerust.release/v8.8",
-  "snapshot_sha256": "2ce77d7bdecc8b5d7f07b0cee1544f487e5afdb1066952fb9c5a3216657c0c2a"
+  "snapshot_sha256": "ef15554be829b376b2df5303bd246ae8d3303396760ae58a1c9d92825d3a2327"
 }

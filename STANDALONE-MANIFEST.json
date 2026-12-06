@@ -11,7 +11,7 @@
     "LAYA-ROADMAP.md": "2d2f6ad814aff42ca1c6154cc4d1b0601100bf355caa4fd60ea43491873a5fbc",
     "LICENSE": "7affbee88b1dddb1a8e59c7638f2b2ae4d020b0aed95b826c509e0ff2d9c18f0",
     "PLAN.md": "9955348825dfb01d293511f6633bc08d38584773d02f5d850832ba478f3dbe71",
-    "README.md": "deed8c6c618d0516806bae0b10d3ff3acc407ee674a8f5ce6ad8cc44424d16e5",
+    "README.md": "e56af5e1753bcb2b9ff464d69a12094d4685c60bc136ffb98f14e19a94b9fae3",
     "REPRODUCE.md": "12f7e263ec63c794b5c5eaacf2b0f9a734aba60c2a26f04306e8dcc57156829a",
     "RUST-MAP.md": "1f352206342357cac7bb5d2b7f1a950095aa856209e9976de4fe453178e4e068",
     "SECURITY.md": "9ae2331a5fc359493be3496855ea785d10df76a69dbe4d98b1f08e1f0afc6d7b",
@@ -176,5 +176,5 @@
     "tools/vad_segment_gate.rs": "b642fa687e630fdb4d97ab6dad28da853dfc6535da438df35d89690916175999"
   },
   "image_sha256": "d8c0670a6f5f76bfc5e83414ee21dac2b3f1753e70911a708b1e039d6707db7b",
-  "snapshot_sha256": "d8bd3ecdced13f2647c7ca164200ebd6aeffabe59940ab9ae3b88566d5e2e7f3"
+  "snapshot_sha256": "6f626bf98e67bcfc7bb7772fc31679cd90e02af239da324993189b41b7c93442"
 }

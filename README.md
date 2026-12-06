@@ -1,8 +1,8 @@
 # TempleRust
 
-**A hobby/research Ring-0 operating system for x86-64, written in `no_std` Rust, inspired by Terry Davis's TempleOS and HolyC.**
+**A Ring-0 bare-metal operating system and body for small creatures, written in `no_std` Rust for x86-64 and inspired by Terry Davis's TempleOS and HolyC.**
 
-TempleRust boots in QEMU, runs entirely in ring 0 with no heap, no floating point in the kernel, no network stack and no user/kernel split. It draws with a small integer-only language ("HolyRust") that is JIT-compiled **inside the kernel** and run as a 60 FPS frame hook. A host-side bridge talks to it over a serial socket (COM1), and that host process is where language models live: they can emit HolyRust, which the kernel parses, validates, compiles to machine code and executes.
+TempleRust boots in QEMU and runs entirely in ring 0: no heap, no floating point in the kernel, no network stack, no user/kernel split. It draws to a 1280×720 framebuffer with a 16-color palette and an integer-only console, and it hosts a small integer-only language ("HolyRust") that is JIT-compiled **inside the kernel** and run as a frame hook. A host-side bridge talks to it over a serial socket (COM1); language models live on the host and can emit HolyRust or shell commands that the kernel parses, validates, compiles and executes.
 
 It is **not** TempleOS, is not compatible with it, and is not affiliated with Terry Davis or his estate. It borrows the spirit: one machine, one address space, a JIT, a shell that is also the programming language, and a computer that feels like an organism.
 
@@ -11,15 +11,16 @@ It is **not** TempleOS, is not compatible with it, and is not affiliated with Te
 ## What this actually is (and is not)
 
 **Is**
-- A real bare-metal kernel: IDT, PIT, PS/2 keyboard/mouse, VGA text + framebuffer, ATA/RedSea filesystem reader, a HolyRust parser/JIT, serial protocol, Fibonacci-style fly/connectome toy models.
-- A deterministic integer machine: no floats in the kernel, fixed-size slots, SHA-256 state fingerprints.
-- A playground for "LLM writes code that the OS executes" with a verifier and a human-authorized promotion boundary.
+- A real bare-metal kernel: IDT, PIT, PS/2 keyboard and mouse, VGA text plus a linear framebuffer, an ATA/RedSea filesystem reader, a HolyRust parser/JIT, a serial protocol, and a shell.
+- A deterministic integer machine: no floats in the kernel, fixed-size static buffers, no allocator, SHA-256 state fingerprints, and a sealed kernel image.
+- A small-embodied-creature playground: a 30-neuron LIF fly with ink, waypoint flight plans and hardware interoception; Paintbrush-style paint mode with exact undo; a stigmergy field and identity gallery; and a deterministic on-device reflex (`tinyllm`).
+- A playground for "an LLM writes code that the OS executes", with a verifier and a human-authorized promotion boundary.
 
 **Is not**
-- Secure. **LLM output becomes machine code.** The only barrier is a text validator. Run it in QEMU, never on bare metal, never with secrets on the host.
-- Complete. There is no networking, no process isolation, no package manager, no SMP scheduling beyond what the toy needs.
-- A finished product. The face/voice identity is heuristic (Apple Vision landmark descriptors + MFCC distance), not secure biometrics.
-- Consistent in quality. The "cortex" is a host-side model choice: on the author's machine, only one tested model produced a valid, pixel-equivalent optimization; smaller models often refuse to change code at all.
+- Secure. **Model output can become machine code.** The only barrier is a text validator. Run it in QEMU, never on bare metal, never with secrets on the host.
+- Complete. There is no networking, no process isolation, no package manager, and no SMP scheduling beyond what the toys need.
+- A finished product. The face/voice identity is heuristic (Apple Vision landmark descriptors plus MFCC distance), not secure biometrics.
+- A mind. `tinyllm` is a trained byte-level reflex (an order-3 backoff chain), not a transformer and not a reasoner. The on-screen creature is given a body schema, not an entity story.
 
 Known issues are tracked honestly: `pong` has been observed to crash after roughly a minute of play in the author's session (not yet root-caused), and the 27B/4B Gemma-class models stall on this machine during long prompts.
 
@@ -36,9 +37,10 @@ Known issues are tracked honestly: `pong` has been observed to crash after rough
         │  COM1: unix socket, text lines + @TH1 request frames
         ▼
   ┌───────────────────────────── Ring-0 kernel (QEMU) ─────────────────────────────┐
-  │ shell parser → Exorcist-style validator → HolyRust JIT → 60 FPS frame hook      │
+  │ shell parser → Exorcist-style validator → HolyRust JIT → 60 Hz frame hook       │
   │                                                                                │
   │ framebuffer · SCRATCH[0..7] senses · SKILL_PAGE (8 slots) · SLOT_FRAME          │
+  │ fly · paint · tinyllm reflex · stigmergy · identity gallery                     │
   │ state digests (SHA-256) · @TR1 state frames back over COM1                      │
   └────────────────────────────────────────────────────────────────────────────────┘
         ▲
@@ -50,38 +52,72 @@ Known issues are tracked honestly: `pong` has been observed to crash after rough
 - **The LLM never touches pixels.** It writes text; Ring-0 compiles and runs it.
 - **Guardrails**: candidates that mutate state or change pixels/return value are rejected by the verifier, and promotion is never automatic.
 
+### Subsystems
+
+| Area | What runs |
+|---|---|
+| `console.rs` | Integer 8×8 text, lines, fills, canvas CRC, dock and drawer on a 1280×720 16-color framebuffer |
+| `shell.rs` | Command routing, 60 Hz frame pacing (PIT, with a calibrated TSC fallback), paint key handling |
+| `jit.rs` / `codegen` | HolyRust parsing, validation, and in-kernel machine-code generation |
+| `fly.rs` | 30-neuron LIF fly: senses, motor, ink, moods, waypoint flight plans, interoception |
+| `paint.rs` | Paintbrush-style tools (brush, line, rect, circle, fill, erase), 16 colors, sizes 1–5, exact 16-slot undo |
+| `tinyllm.rs` | Deterministic byte-level reflex; `think` runs the trained n-gram chain with a swarm-graph fallback |
+| `stigmergy.rs` | Pheromone field, event trace, face/voice template gallery and identity gates |
+| `temple_bridge.rs` | Host cortex: conversation, voice, senses, daemons, games, scars, screen mind |
+
 ---
 
 ## Quickstart
 
-Prerequisites: a Rust toolchain (with nightly for the bootloader image step), `qemu-system-x86_64`, and macOS for the optional host extras (Whisper speech-to-text, Apple Vision face retina). Ollama or any OpenAI-compatible endpoint is optional, for natural-language commands.
+Prerequisites: a Rust toolchain (nightly for the bootloader image step), `qemu-system-x86_64`, and macOS for the optional host extras (Whisper speech-to-text, Apple Vision face retina). Ollama or any OpenAI-compatible endpoint is optional, for natural-language commands.
 
 ```bash
 # 1. Build the kernel and the bootable image
 cargo build --target x86_64-unknown-none --bin temple-rust
 cargo +nightly image
 
-# 2. Run the OS (opens a QEMU window; COM1 on /tmp/temple-com1.sock)
+# 2. Run the OS (QEMU window; COM1 on /tmp/temple-com1.sock)
+cargo build --bin temple_launch
 ./target/debug/temple_launch llm
 
-# 3. In another terminal: the cortex bridge (needs an LLM for natural language)
-./target/debug/llm_bridge --speak /tmp/temple-com1.sock
+# 3. In another terminal: the cortex bridge (an LLM is needed for natural language)
+cargo build --features bridge --bin temple_bridge
+./target/debug/temple_bridge --speak
 
-# 4. The release gate: image seal + manifest + Rust test harness + vault hermeticity
+# 4. The release gate: image seal + manifests + Rust test harness + vault hermeticity
+cargo build --features bridge --bin gate_runner
 ./target/debug/gate_runner
 
 # 5. Just the Rust test harness (no QEMU, no image needed)
 cd gate-tests && cargo test
 ```
 
+The gate expects a quiet machine: no live `temple_bridge` and no competing QEMU.
+
 At the kernel's `holy>` prompt you can type direct commands:
 
 ```
 help        cube        jit 1+2*3       patch frame <code>      save wave <code>
 ls          vlookup wave                pong                    q (in games)
+fly on      fly target 1240 24          fly path circle 640 350 80
+paint on    paint tool circle           paint color 10          paint undo
+think hello swarm                      mind on                 canvas grid
 ```
 
 `vlookup <name>` is the native lookup over the OS's named-skill database: it returns the slot, byte size, frame flag and stored code.
+
+---
+
+## Reproducibility and the gate
+
+The kernel image is treated as a sealed artifact:
+
+- Build twice with `CARGO_INCREMENTAL=0` and require byte-identical images.
+- The image SHA-256 is anchored in six places (`gate_runner.rs`, `engine_autonomous.rs`, `gate_integrity.rs`, `REPRODUCE.md`, both manifests).
+- `gate_runner` verifies the image hash, the standalone manifest and the Rust gate harness, and keeps the live identity vault unchanged.
+- A commit is made only after `gate_runner` prints `ALL_PASS`.
+
+`REPRODUCE.md` documents the exact steps.
 
 ---
 
@@ -89,13 +125,13 @@ ls          vlookup wave                pong                    q (in games)
 
 | Path | What |
 |---|---|
-| `src/` | Ring-0 kernel: shell, JIT (`jit.rs`), console/GR drawing, drivers, stigmergy, pong, fly/connectome, presence/absence gate |
-| `src/bin/` | Host-side Rust: `temple_bridge`, `llm_bridge`, `sense_bridge`, `gate_runner`, `temple_launch`, `package_dmg`, `retina_face` (Vision), `voiceprint_cli`, `voice_calibrate`, `tool_verify_receipt`, … |
+| `src/` | Ring-0 kernel: shell, JIT, console/GR drawing, drivers, fly, paint, tinyllm, stigmergy, identity, games |
+| `src/bin/` | Host-side Rust: `temple_bridge`, `llm_bridge`, `temple_launch`, `gate_runner`, `make_image`, `train_chain`, `retina_face`, `voiceprint_cli`, `fly_connectome`, … |
 | `gate-tests/` | Standalone Rust test harness (own workspace, no kernel build needed) |
-| `tools/` | Host Rust helpers (`unredsea`, `doldoc_*`, gate probes) |
+| `tools/` | Host Rust helpers (`unredsea`, gate probes) |
 | `examples/` | Golden sample run and tracked test fixtures |
 | `docs/` | Design notes. Some predate the all-Rust migration and are historical. |
-| `STANDALONE-MANIFEST.json` / `RELEASE-MANIFEST.json` | SHA-256 manifests + kernel image seal |
+| `STANDALONE-MANIFEST.json` / `RELEASE-MANIFEST.json` | SHA-256 manifests plus the kernel image seal |
 
 Everything executable in this repository is Rust. The only non-Rust files are docs (`.md`), manifests (`.json`), configuration (`.toml`/`.lock`), and data (`.jsonl`, `.bin`, an example `.HC`).
 
