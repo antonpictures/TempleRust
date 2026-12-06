@@ -181,8 +181,8 @@ fn tick_frame() {
     {
         crate::console::toggle_drawer();
     }
-    static mut FIRST: bool = false;
     static mut LAST_FRAME: u64 = 0;
+    static mut HOOK_FIRST: bool = false;
     // Dock status repaint at ~4 Hz (independent of the 60 Hz sim ticks).
     static mut LAST_DOCK: i64 = 0;
     let now_shell = crate::rtc::epoch() * 4 + (unsafe { TICK } / 15) as i64;
@@ -218,7 +218,6 @@ fn tick_frame() {
     if n > 0 {
         SIM_FRAMES.fetch_add(n as u64, Ordering::Relaxed);
     }
-    if n > 0 && unsafe { !FIRST } { unsafe { FIRST = true; } serial::puts("[HEARTBEAT] 60Hz frame loop alive\r\n"); }
     if n == 0 { return; }
     if let Some(f) = crate::hooks::frame() {
         // Flight recorder: mark that a JIT frame is executing.
@@ -233,10 +232,10 @@ fn tick_frame() {
         let _ = f(ht, unsafe { TICK });
         crate::recovery::mark_clean();
         unsafe {
-            if !FIRST { FIRST = true; serial::puts("[HOOK] frame_tick=1\r\n"); }
+            if !HOOK_FIRST { HOOK_FIRST = true; serial::puts("[HOOK] frame_tick=1\r\n"); }
         }
     } else {
-        unsafe { FIRST = false; }
+        unsafe { HOOK_FIRST = false; }
     }
 }
 

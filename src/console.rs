@@ -179,19 +179,48 @@ fn clear_bottom_strips() {
 
 /// One-row dock with a clickable `[TERM]` button and a live status line:
 /// local clock, owner label and a brief last-oracle line.
+///
+/// Repaints are field-diffed and span-local. The dock used to clear its whole
+/// width black at ~4 Hz even when nothing changed, which read as a tear. Now
+/// the static border is painted once, each field is cleared only when its own
+/// text changes, and an unchanged dock costs a handful of byte compares.
 pub fn draw_dock() {
-    with_console(|c| {
-        let top = c.height.saturating_sub(DOCK_ROWS * LINE_PITCH_PX);
-        for y in top..c.height {
-            for x in 0..c.width {
-                c.put_pixel(x, y, BLACK);
+    static mut DOCK_INIT: bool = false;
+    static mut LAST_DRAWER: bool = false;
+    static mut LAST_CLOCK: [u8; 18] = [0; 18];
+    static mut LAST_LABEL: [u8; 8] = [0; 8];
+    static mut LAST_ORACLE: [u8; 32] = [0; 32];
+    static mut LAST_ORACLE_N: usize = 0;
+    static mut LAST_TOGGLE: u8 = 0;
+
+    // The drawer toggle clears the whole bottom strip; force a full redraw
+    // when the drawer state differs from the one this dock last painted.
+    let drawer = drawer_is_open();
+    if unsafe { LAST_DRAWER } != drawer {
+        unsafe { LAST_DRAWER = drawer; DOCK_INIT = false; }
+    }
+
+    let border = dock_top_px();
+    let top = border + 2;
+    if unsafe { !DOCK_INIT } {
+        unsafe { DOCK_INIT = true; }
+        with_console(|c| {
+            for y in border..c.height {
+                for x in 0..c.width {
+                    c.put_pixel(x, y, BLACK);
+                }
             }
+            for x in 0..c.width {
+                c.put_pixel(x, border, DARK_GRAY);
+            }
+        });
+        unsafe {
+            LAST_CLOCK = [0; 18];
+            LAST_LABEL = [0; 8];
+            LAST_ORACLE_N = 0;
+            LAST_TOGGLE = 0;
         }
-        for x in 0..c.width {
-            c.put_pixel(x, top, DARK_GRAY);
-        }
-    });
-    let top = dock_top_px() + 2;
+    }
 
     let (y, mo, d, h, mi, s) = crate::rtc::now_parts();
     let months = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN",
@@ -208,8 +237,12 @@ pub fn draw_dock() {
     put2(&mut clock_buf, h, 10);
     put2(&mut clock_buf, mi, 13);
     put2(&mut clock_buf, s, 16);
-    let line = core::str::from_utf8(&clock_buf).unwrap_or("DATE TIME");
-    draw_text(8, top, line, LIGHT_GRAY);
+    // Fixed width: digits overwrite digits, so no clear is needed.
+    if unsafe { LAST_CLOCK } != clock_buf {
+        unsafe { LAST_CLOCK = clock_buf; }
+        let line = core::str::from_utf8(&clock_buf).unwrap_or("DATE TIME");
+        draw_text(8, top, line, LIGHT_GRAY);
+    }
 
     let label = match crate::stigmergy::label() {
         1 => if crate::stigmergy::owner_locked() { "OWNER*" } else { "OWNER" },
@@ -217,19 +250,54 @@ pub fn draw_dock() {
         3 => "FRIEND",
         _ => "UNKNOWN",
     };
-    draw_text(8 + 22 * CELL_W_PX, top, label, LIGHT_CYAN);
-
-    let (oracle, n, ts) = crate::afteregypt::oracle_status();
-    if ts > 0 && crate::rtc::epoch() - ts < 12 {
-        let mut obuf = [0u8; 32];
-        obuf[0] = b'O'; obuf[1] = b'R'; obuf[2] = b'A'; obuf[3] = b'C'; obuf[4] = b'L'; obuf[5] = b':'; obuf[6] = b' ';
-        obuf[7..7 + n].copy_from_slice(&oracle[..n]);
-        let oline = core::str::from_utf8(&obuf[..7 + n]).unwrap_or("ORACLE");
-        draw_text(8 + 34 * CELL_W_PX, top, oline, YELLOW);
+    let mut label_buf = [b' '; 8];
+    let lb = label.as_bytes();
+    let ln = lb.len().min(8);
+    label_buf[..ln].copy_from_slice(&lb[..ln]);
+    if unsafe { LAST_LABEL } != label_buf {
+        unsafe { LAST_LABEL = label_buf; }
+        clear_dock_span(8 + 22 * CELL_W_PX, 8, top);
+        if let Ok(s) = core::str::from_utf8(&label_buf) {
+            draw_text(8 + 22 * CELL_W_PX, top, s.trim_end(), LIGHT_CYAN);
+        }
     }
 
-    let toggle = if drawer_is_open() { "[TERM v]" } else { "[TERM ^]" };
-    draw_text(width().saturating_sub(9 * CELL_W_PX), top, toggle, LIGHT_CYAN);
+    let (oracle, n, ts) = crate::afteregypt::oracle_status();
+    let mut obuf = [0u8; 32];
+    let mut on = 0usize;
+    if ts > 0 && crate::rtc::epoch() - ts < 12 {
+        obuf[0] = b'O'; obuf[1] = b'R'; obuf[2] = b'A'; obuf[3] = b'C'; obuf[4] = b'L'; obuf[5] = b'E'; obuf[6] = b':'; obuf[7] = b' ';
+        let n = n.min(24);
+        obuf[8..8 + n].copy_from_slice(&oracle[..n]);
+        on = 8 + n;
+    }
+    if unsafe { LAST_ORACLE_N } != on || unsafe { LAST_ORACLE }[..on] != obuf[..on] {
+        unsafe { LAST_ORACLE = obuf; LAST_ORACLE_N = on; }
+        clear_dock_span(8 + 34 * CELL_W_PX, 24, top);
+        if on > 0 {
+            let oline = core::str::from_utf8(&obuf[..on]).unwrap_or("ORACLE");
+            draw_text(8 + 34 * CELL_W_PX, top, oline, YELLOW);
+        }
+    }
+
+    let toggle = if drawer { b'v' } else { b'^' };
+    if unsafe { LAST_TOGGLE } != toggle {
+        unsafe { LAST_TOGGLE = toggle; }
+        let text = if drawer { "[TERM v]" } else { "[TERM ^]" };
+        draw_text(width().saturating_sub(9 * CELL_W_PX), top, text, LIGHT_CYAN);
+    }
+}
+
+/// Erase one dock field before its text is rewritten. Span-local, so a field
+/// change never flashes the full-width dock.
+fn clear_dock_span(x: usize, cells: usize, y: usize) {
+    with_console(|c| {
+        for yy in y..y + font::HEIGHT * GLYPH_SCALE {
+            for xx in x..x + cells * CELL_W_PX {
+                c.put_pixel(xx, yy, BLACK);
+            }
+        }
+    });
 }
 
 pub fn drawer_is_open() -> bool { with_console(|c| c.drawer_open) }

@@ -102,3 +102,29 @@ fn fly_reaches_full_canvas_width() {
     assert!(src.contains("const X_MAX: i32 = 1272;"), "fly still clipped at the old 820 pane");
     assert!(!src.contains("const X_MAX: i32 = 820;"), "stale 820 fly bound");
 }
+
+#[test]
+fn dock_repaints_only_when_a_field_changes() {
+    let console = fs::read_to_string(repo_root().join("src/console.rs")).unwrap();
+    for required in [
+        "DOCK_INIT",
+        "LAST_CLOCK",
+        "LAST_LABEL",
+        "LAST_ORACLE",
+        "LAST_TOGGLE",
+        "clear_dock_span",
+        "if unsafe { !DOCK_INIT }",
+        "if unsafe { LAST_CLOCK } != clock_buf",
+        "if unsafe { LAST_LABEL } != label_buf",
+        "if unsafe { LAST_ORACLE_N } != on",
+        "if unsafe { LAST_TOGGLE } != toggle",
+    ] {
+        assert!(console.contains(required), "console.rs missing dock field-diff {:?}", required);
+    }
+}
+
+#[test]
+fn heartbeat_is_gone_from_the_frame_loop() {
+    let shell = fs::read_to_string(repo_root().join("src/shell.rs")).unwrap();
+    assert!(!shell.contains("[HEARTBEAT]"), "heartbeat spam is back in the frame loop");
+}

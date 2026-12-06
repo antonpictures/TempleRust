@@ -3496,6 +3496,17 @@ fn validate_draw(line: &str) -> bool {
     }
 }
 
+/// "Show me the LLM inside of you" is answered by the deterministic reflex
+/// that actually lives in the kernel (`think`), not by a cortex persona line.
+fn wants_reflex_demo(goal: &str) -> bool {
+    let g = goal.to_lowercase();
+    g.contains("llm inside")
+        || g.contains("show me the llm")
+        || g.contains("your llm")
+        || g.contains("model inside")
+        || g.contains("brain inside")
+}
+
 fn validate_fly(line: &str) -> bool {
     let line = line.trim();
     let parts: Vec<&str> = line.split_whitespace().collect();
@@ -4437,6 +4448,23 @@ const HISTORY_CAP: usize = 8;
 /// generation cap so a long prompt cannot turn one reply into a 30 s stall.
 const CORTEX_TURN_TIMEOUT_SECS: u64 = 25;
 const CORTEX_TURN_MAX_TOKENS: u32 = 48;
+/// Code-shaped turns (JIT programs, patches, frames, paint/draw code) need a
+/// real budget: 48 tokens truncates mid-expression and the Exorcist rightly
+/// rejects the result. Chat stays tight; code gets room and a longer ceiling.
+const CORTEX_CODE_TIMEOUT_SECS: u64 = 60;
+const CORTEX_CODE_MAX_TOKENS: u32 = 300;
+
+/// Pick the generation budget and timeout for one turn from the goal text.
+/// Pure and deterministic so it can be unit-tested without a model.
+fn turn_limits(goal: &str) -> (u32, u64) {
+    let g = goal.to_lowercase();
+    for kw in ["save", "jit", "patch", "frame", "draw", "paint", "code", "impress"] {
+        if g.contains(kw) {
+            return (CORTEX_CODE_MAX_TOKENS, CORTEX_CODE_TIMEOUT_SECS);
+        }
+    }
+    (CORTEX_TURN_MAX_TOKENS, CORTEX_TURN_TIMEOUT_SECS)
+}
 
 fn ask_ollama(model: &str, prompt: &str, system: &str) -> Option<String> {
     ask_ollama_full(model, prompt, system, 120, None, false)
@@ -4445,8 +4473,8 @@ fn ask_ollama(model: &str, prompt: &str, system: &str) -> Option<String> {
 /// Interactive turn on the native `/api/chat` endpoint. AliceG4U is a reasoning
 /// model: `/v1/chat/completions` ignores `think:false` and spends its budget on
 /// hidden reasoning (the 30 s stalls), while `/api/chat` with `think:false`
-/// returns the command directly. Capped at 48 tokens and 25 s.
-fn ask_ollama_turn(model: &str, prompt: &str, system: &str) -> Option<String> {
+/// returns the command directly. Budget and timeout come from `turn_limits`.
+fn ask_ollama_turn(model: &str, prompt: &str, system: &str, max_tokens: u32, timeout_secs: u64) -> Option<String> {
     let lock_wait_start = Instant::now();
     let _guard = OLLAMA_IN_FLIGHT.lock().unwrap();
     let wait_ms = lock_wait_start.elapsed().as_millis() as u64;
@@ -4464,11 +4492,11 @@ fn ask_ollama_turn(model: &str, prompt: &str, system: &str) -> Option<String> {
     msgs.push_str(&format!(",{{\"role\": \"user\", \"content\": {}}}", serde_json_string(prompt)));
     let payload = format!(
         "{{\"model\": \"{}\", \"messages\": [{}], \"stream\": false, \"think\": false, \"keep_alive\": \"30m\", \"options\": {{\"temperature\": 0.2, \"num_predict\": {}}}}}",
-        model, msgs, CORTEX_TURN_MAX_TOKENS
+        model, msgs, max_tokens
     );
 
     let mut stream = TcpStream::connect("127.0.0.1:11434").ok()?;
-    stream.set_read_timeout(Some(Duration::from_secs(CORTEX_TURN_TIMEOUT_SECS))).ok();
+    stream.set_read_timeout(Some(Duration::from_secs(timeout_secs))).ok();
     stream.set_write_timeout(Some(Duration::from_secs(10))).ok();
     let req = format!(
         "POST /api/chat HTTP/1.1\r\nHost: localhost:11434\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -4498,13 +4526,13 @@ fn ask_ollama_turn(model: &str, prompt: &str, system: &str) -> Option<String> {
             if len > HISTORY_CAP { let drop = len - HISTORY_CAP; h.drain(0..drop); }
         }
         println!(
-            "[CORTEX] model={} prompt_chars={} wait_ms={} gen_ms={} out_chars={}",
-            model, prompt.len(), wait_ms, gen_start.elapsed().as_millis(), a.len()
+            "[CORTEX] model={} budget={} prompt_chars={} wait_ms={} gen_ms={} out_chars={}",
+            model, max_tokens, prompt.len(), wait_ms, gen_start.elapsed().as_millis(), a.len()
         );
     } else {
         println!(
-            "[CORTEX] model={} prompt_chars={} wait_ms={} gen_ms={} out_chars=0 (no response)",
-            model, prompt.len(), wait_ms, gen_start.elapsed().as_millis()
+            "[CORTEX] model={} budget={} prompt_chars={} wait_ms={} gen_ms={} out_chars=0 (no response)",
+            model, max_tokens, prompt.len(), wait_ms, gen_start.elapsed().as_millis()
         );
     }
     ans
@@ -5842,6 +5870,15 @@ fn main() {
                     draw_cmd = format!("draw circle {} {} {} 10", cx, cy, r);
                 }
             }
+            // A bare "draw a circle" has no coordinates: never send it to
+            // Ring-0 just to be rejected there. Validate before the write.
+            let (exor_ok, why) = exorcist_validate(&draw_cmd);
+            if !validate_draw(&draw_cmd) || !exor_ok {
+                println!("[DRAW] rejected '{}': {}", draw_cmd, why);
+                daemon_log(&format!("[DRAW] rejected '{}': {}", draw_cmd, why));
+                speak("GIVE ME A CENTER AND SIZE", &voice);
+                continue;
+            }
             if let Ok(mut s) = stream_lock.lock() {
                 let _ = writeln!(s, "{}", draw_cmd);
                 let _ = s.flush();
@@ -5850,6 +5887,19 @@ fn main() {
             record_draw_shape(&draw_cmd);
             println!("[DRAW] sent: {}", draw_cmd);
             daemon_log(&format!("[DRAW] sent: {}", draw_cmd));
+            continue;
+        }
+
+        // "show me the llm inside of you" -> run the real in-kernel reflex
+        // (tinyllm) and let its receipt answer, instead of a persona line.
+        if wants_reflex_demo(&goal) {
+            if let Ok(mut s) = stream_lock.lock() {
+                let _ = writeln!(s, "think {}", goal.replace('\n', " "));
+                let _ = s.flush();
+            }
+            speak("THE REFLEX INSIDE ME IS TINYLLM. IT RUNS IN RING ZERO ON THIS MACHINE.", &voice);
+            println!("[REFLEX] think {}", goal);
+            daemon_log(&format!("[REFLEX] think {}", goal));
             continue;
         }
 
@@ -6929,8 +6979,9 @@ fn main() {
         // Other models were tested and did not work here.
         let mut final_cmd: Option<String> = None;
         CORTEX_BUSY.store(true, Ordering::Relaxed);
-        println!("[CORTEX] Thinking ({})...", current_model);
-        if let Some(cmd) = ask_ollama_turn(&current_model, &user_prompt, SYSTEM_PROMPT) {
+        let (turn_tokens, turn_timeout) = turn_limits(&goal);
+        println!("[CORTEX] Thinking ({}, budget={})...", current_model, turn_tokens);
+        if let Some(cmd) = ask_ollama_turn(&current_model, &user_prompt, SYSTEM_PROMPT, turn_tokens, turn_timeout) {
             final_cmd = Some(cmd);
         } else {
             println!("[CORTEX] Model did not respond.");
@@ -7220,6 +7271,49 @@ mod fly_control_tests {
     fn interactive_turn_latency_cap_is_25s() {
         assert_eq!(CORTEX_TURN_TIMEOUT_SECS, 25);
         assert_eq!(CORTEX_TURN_MAX_TOKENS, 48);
+    }
+
+    #[test]
+    fn code_goals_get_the_code_budget_and_chat_stays_tight() {
+        for goal in ["impress me", "save frame wave jit ...", "patch frame ...", "draw a circle", "paint something", "write code"] {
+            assert_eq!(turn_limits(goal), (CORTEX_CODE_MAX_TOKENS, CORTEX_CODE_TIMEOUT_SECS), "goal {:?} should use the code budget", goal);
+        }
+        for goal in ["hello", "how are you", "what time is it", "who are you"] {
+            assert_eq!(turn_limits(goal), (CORTEX_TURN_MAX_TOKENS, CORTEX_TURN_TIMEOUT_SECS), "goal {:?} should use the chat budget", goal);
+        }
+        assert!(CORTEX_CODE_MAX_TOKENS > CORTEX_TURN_MAX_TOKENS);
+        assert!(CORTEX_CODE_TIMEOUT_SECS > CORTEX_TURN_TIMEOUT_SECS);
+    }
+
+    #[test]
+    fn a_200_char_jit_program_fits_the_code_budget() {
+        // Worst case for a byte-level tokenizer is one token per byte, so a
+        // 200-char program can never exceed 200 tokens. The code budget must
+        // leave headroom for the command prefix and the closing expression.
+        let program = "jit i=0;while(i<256){host(0,320+(host(6,i,0,0)*80)/128,240+(host(6,i,1,0)*80)/128,host(2,i,3,0)%16);i=i+1;}0";
+        assert!(program.len() >= 100, "program is too short to be a real case");
+        assert!(program.len() <= CORTEX_CODE_MAX_TOKENS as usize, "a {}-byte program cannot fit a {}-token budget", program.len(), CORTEX_CODE_MAX_TOKENS);
+        assert_eq!(turn_limits(program), (CORTEX_CODE_MAX_TOKENS, CORTEX_CODE_TIMEOUT_SECS));
+    }
+
+    #[test]
+    fn bare_draw_requests_are_rejected_before_com1() {
+        assert!(!validate_draw("draw a circle"));
+        assert!(validate_draw("draw circle 640 350 100 9"));
+        let (ok, why) = exorcist_validate("draw circle 640 350 100 9");
+        assert!(ok, "valid draw rejected: {}", why);
+        let (ok, _) = exorcist_validate("draw a circle");
+        // No coordinates: validate_draw is the gate that rejects it.
+        assert!(validate_draw("draw a circle") == false || !ok);
+    }
+
+    #[test]
+    fn reflex_demo_phrase_routes_to_think() {
+        assert!(wants_reflex_demo("show me the llm inside of you"));
+        assert!(wants_reflex_demo("what model inside are you"));
+        assert!(wants_reflex_demo("show me your llm"));
+        assert!(!wants_reflex_demo("paint a circle"));
+        assert!(!wants_reflex_demo("fly to the corner"));
     }
 }
 
