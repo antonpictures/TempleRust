@@ -173,15 +173,22 @@ fn god_word() -> usize {
 /// same word/passage/doodle seed.
 pub fn god_hex_ins(hex: &str) {
     let bytes = hex.as_bytes();
+    // The bridge always sends a full 8-digit hash. Short inputs are padded
+    // with zeros for determinism — never rdtsc, since god ins is replayed
+    // verbatim and the result must be bit-stable.
     let mut v: u64 = 0;
     let mut n = 0usize;
-    while n < 8 && n < bytes.len() {
-        let c = bytes[n] as char;
-        let d = match c {
-            '0'..='9' => c as u64 - '0' as u64,
-            'a'..='f' => c as u64 - 'a' as u64 + 10,
-            'A'..='F' => c as u64 - 'A' as u64 + 10,
-            _ => break,
+    while n < 8 {
+        let d = if n < bytes.len() {
+            let c = bytes[n] as char;
+            match c {
+                '0'..='9' => c as u64 - '0' as u64,
+                'a'..='f' => c as u64 - 'a' as u64 + 10,
+                'A'..='F' => c as u64 - 'A' as u64 + 10,
+                _ => break,
+            }
+        } else {
+            0
         };
         v = (v << 4) | d;
         n += 1;
@@ -190,9 +197,6 @@ pub fn god_hex_ins(hex: &str) {
         god_tick();
         return;
     }
-    // Shift so the supplied digits occupy the high bits; short inputs still
-    // spread across all eight 4-bit slots.
-    v <<= 4 * (8 - n as u64);
     let mut chunk = 0usize;
     while chunk < 8 {
         god_bits_ins(4, (v >> (28 - 4 * chunk)) & 0xF);
@@ -232,7 +236,9 @@ pub fn oracle_status() -> ([u8; 24], usize, i64) {
 pub fn god_command(cmd: &str) {
     let rest = cmd[3..].trim();
     if let Some(hex) = rest.strip_prefix("ins ") {
-        god_hex_ins(hex.trim());
+        let h = hex.trim();
+        if h.len() != 8 { serial::puts("[GOD] ins expects 8 hex digits\r\n"); }
+        god_hex_ins(h);
         serial::puts("[GOD] ins ok\n");
     } else if rest == "word" {
         let word = god_word_text();
