@@ -37,7 +37,7 @@ impl Default for VadConfig {
             trail_frames: 6, // keep 192 ms of quiet tail
             preroll_frames: 12, // 384 ms before trigger
             min_speech_frames: 8, // 256 ms of actual speech
-            max_frames: 938, // 30 s
+            max_frames: 250, // 8 s: long enough for a sentence, short enough for the oracle
         }
     }
 }
@@ -118,13 +118,30 @@ impl VadSegmenter {
         } else {
             self.quiet += 1;
         }
-        if self.quiet >= cfg.end_frames || self.speech.len() >= cfg.max_frames {
-            let drop_tail = self.quiet.saturating_sub(cfg.trail_frames);
+        let timed_out = self.speech.len() >= cfg.max_frames;
+        if self.quiet >= cfg.end_frames || timed_out {
+            let drop_tail = if timed_out { 0 } else { self.quiet.saturating_sub(cfg.trail_frames) };
             let kept_len = self.speech.len().saturating_sub(drop_tail);
             let voiced = self.voiced;
             let mut samples = Vec::with_capacity(kept_len * FRAME_SAMPLES);
             for f in self.speech.iter().take(kept_len) {
                 samples.extend_from_slice(f);
+            }
+            if timed_out {
+                // Emit a partial utterance, then keep listening immediately.
+                // TV/music rarely goes silent; without this the oracle answers
+                // 30 seconds late by construction.
+                let tail = std::mem::take(&mut self.speech);
+                self.speech = tail.get(kept_len..).map(|s| s.to_vec()).unwrap_or_default();
+                self.in_speech = !self.speech.is_empty();
+                self.voiced = 0;
+                self.quiet = 0;
+                self.run = 0;
+                return if voiced < cfg.min_speech_frames {
+                    Some(VadEvent::Misfire)
+                } else {
+                    Some(VadEvent::End { samples })
+                };
             }
             self.reset();
             if voiced < cfg.min_speech_frames {
