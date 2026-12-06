@@ -214,6 +214,20 @@ pub fn god_passage_index() -> usize {
 /// Renderers draw on the left canvas and emit a serial receipt the host can
 /// parse for the spoken line. No entropy is added here except `ins`, so a
 /// repeated command without new `ins` repeats the same oracle answer.
+/// Last oracle line shown on the dock, with the RTC second it appeared.
+static mut LAST_ORACLE: ([u8; 24], usize, i64) = ([0; 24], 0, 0);
+
+fn set_oracle(s: &str) {
+    let mut buf = [0u8; 24];
+    for (i, b) in s.bytes().take(24).enumerate() { buf[i] = b; }
+    unsafe { LAST_ORACLE = (buf, s.len().min(24), crate::rtc::epoch()); }
+}
+
+/// (text, length, epoch-second) for the always-visible dock status.
+pub fn oracle_status() -> (&'static [u8; 24], usize, i64) {
+    unsafe { (&LAST_ORACLE.0, LAST_ORACLE.1, LAST_ORACLE.2) }
+}
+
 pub fn god_command(cmd: &str) {
     let rest = cmd[3..].trim();
     if let Some(hex) = rest.strip_prefix("ins ") {
@@ -221,6 +235,7 @@ pub fn god_command(cmd: &str) {
         serial::puts("[GOD] ins ok\n");
     } else if rest == "word" {
         let word = god_word_text();
+        set_oracle(word);
         console::clear_canvas();
         console::draw_text(24, 24, "THE STRANGER CHANNEL:", console::LIGHT_CYAN);
         let x = 320usize.saturating_sub(word.len() * 8);
@@ -230,6 +245,7 @@ pub fn god_command(cmd: &str) {
         serial::puts("\r\n");
     } else if rest == "passage" {
         let (r, l1, l2) = PASSAGES[god_passage_index()];
+        set_oracle(r);
         console::clear_canvas();
         console::draw_text(24, 24, r, console::YELLOW);
         console::draw_text(24, 80, l1, console::LIGHT_GRAY);
@@ -238,6 +254,7 @@ pub fn god_command(cmd: &str) {
         serial::puts(r);
         serial::puts("\r\n");
     } else if rest == "doodle" {
+        set_oracle("DOODLE");
         let seed = god_fold() ^ 0x9E37_79B9_7F4A_7C15;
         crate::doodle::doodle_run_seeded(seed);
         serial::puts("[GOD] doodle seed=");

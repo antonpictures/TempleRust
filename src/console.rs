@@ -177,7 +177,8 @@ fn clear_bottom_strips() {
     });
 }
 
-/// One-row dock with a clickable `[TERM]` button.
+/// One-row dock with a clickable `[TERM]` button and a live status line:
+/// local clock, owner label and a brief last-oracle line.
 pub fn draw_dock() {
     with_console(|c| {
         let top = c.height.saturating_sub(DOCK_ROWS * LINE_PITCH_PX);
@@ -190,10 +191,45 @@ pub fn draw_dock() {
             c.put_pixel(x, top, DARK_GRAY);
         }
     });
-    let top = dock_top_px();
-    draw_text(8, top + 2, "TempleRust terminal", LIGHT_GRAY);
-    let label = if drawer_is_open() { "[TERM v]" } else { "[TERM ^]" };
-    draw_text(width().saturating_sub(8 * CELL_W_PX), top + 2, label, LIGHT_CYAN);
+    let top = dock_top_px() + 2;
+
+    let (y, mo, d, h, mi, s) = crate::rtc::now_parts();
+    let months = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN",
+                  "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"];
+    let mon = months.get((mo.clamp(1, 12) - 1) as usize).copied().unwrap_or("JAN");
+    let mut clock_buf = *b"DD MMM YY HH:MM:SS";
+    fn put2(clock: &mut [u8; 18], v: i64, at: usize) {
+        clock[at] = b'0' + (v / 10) as u8;
+        clock[at + 1] = b'0' + (v % 10) as u8;
+    }
+    put2(&mut clock_buf, d, 0);
+    clock_buf[3..6].copy_from_slice(mon.as_bytes());
+    put2(&mut clock_buf, y % 100, 7);
+    put2(&mut clock_buf, h, 10);
+    put2(&mut clock_buf, mi, 13);
+    put2(&mut clock_buf, s, 16);
+    let line = core::str::from_utf8(&clock_buf).unwrap_or("DATE TIME");
+    draw_text(8, top, line, LIGHT_GRAY);
+
+    let label = match crate::stigmergy::label() {
+        1 => if crate::stigmergy::owner_locked() { "OWNER*" } else { "OWNER" },
+        2 => "STRANGER",
+        3 => "FRIEND",
+        _ => "UNKNOWN",
+    };
+    draw_text(8 + 22 * CELL_W_PX, top, label, LIGHT_CYAN);
+
+    let (oracle, n, ts) = crate::afteregypt::oracle_status();
+    if ts > 0 && crate::rtc::epoch() - ts < 12 {
+        let mut obuf = [0u8; 32];
+        obuf[0] = b'O'; obuf[1] = b'R'; obuf[2] = b'A'; obuf[3] = b'C'; obuf[4] = b'L'; obuf[5] = b':'; obuf[6] = b' ';
+        obuf[7..7 + n].copy_from_slice(&oracle[..n]);
+        let oline = core::str::from_utf8(&obuf[..7 + n]).unwrap_or("ORACLE");
+        draw_text(8 + 34 * CELL_W_PX, top, oline, YELLOW);
+    }
+
+    let toggle = if drawer_is_open() { "[TERM v]" } else { "[TERM ^]" };
+    draw_text(width().saturating_sub(9 * CELL_W_PX), top, toggle, LIGHT_CYAN);
 }
 
 pub fn drawer_is_open() -> bool { with_console(|c| c.drawer_open) }

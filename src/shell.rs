@@ -119,6 +119,13 @@ fn tick_frame() {
     }
     static mut FIRST: bool = false;
     static mut LAST_FRAME: u64 = 0;
+    // Dock status repaint at ~4 Hz (independent of the 60 Hz sim ticks).
+    static mut LAST_DOCK: i64 = 0;
+    let now_shell = crate::rtc::epoch() * 4 + (unsafe { TICK } / 15) as i64;
+    if now_shell.wrapping_sub(unsafe { LAST_DOCK }) >= 1 {
+        unsafe { LAST_DOCK = now_shell; }
+        crate::console::draw_dock();
+    }
     // Hardware 60Hz frame: catch up on every PIT tick we missed (capped).
     let frame_tick = crate::idt::FRAME_TICK.load(core::sync::atomic::Ordering::Relaxed);
     let last = unsafe { LAST_FRAME };
