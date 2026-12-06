@@ -75,6 +75,11 @@ name = "gen_boot_greeting"
 path = "src/bin/gen_boot_greeting.rs"
 
 [[bin]]
+name = "train_chain"
+path = "src/bin/train_chain.rs"
+required-features = ["host-tools"]
+
+[[bin]]
 name = "presence_metrics"
 path = "src/bin/presence_metrics.rs"
 

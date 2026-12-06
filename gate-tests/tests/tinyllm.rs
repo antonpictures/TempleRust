@@ -21,7 +21,10 @@ pub mod serial {
 #[path = "../../src/tinyllm.rs"]
 mod tinyllm;
 
-const GOLDEN: &[u8] = b"mft7dCGNbq VHSMzJYP6p-sD";
+// Phase 2 chain output (replaces the Phase 1 random-graph golden). Order-3
+// backoff splices corpus fragments at 3-byte overlaps; pinning the exact
+// bytes keeps any drift loud.
+const GOLDEN: &[u8] = b".ytes as and the dwello.";
 
 fn gen(prompt: &str, max: usize) -> Vec<u8> {
     let mut ids = [0u8; tinyllm::MAX_PROMPT];
