@@ -23,6 +23,11 @@ const X_MAX: i32 = 1272;
 const Y_MIN: i32 = 12;
 const Y_MAX: i32 = 700;
 
+// Waypoint flight plan: a fixed ring of points the fly visits in order.
+// No heap, no floats; arrival is squared-distance so no square root runs.
+const MAX_WAYPOINTS: usize = 32;
+const WP_ARRIVE: i32 = 14;
+
 struct Fly {
     on: bool,
     x: i32,
@@ -57,6 +62,12 @@ struct Fly {
     sense_on: bool,       // whether hardware sense is active
     last_serial_tx: u32,   // previous serial TX count
     serial_traffic: u8,    // 0..255 serial I/O activity
+    // Waypoint flight plan (autopilot over the same motor, no teleporting)
+    wp: [[i32; 2]; MAX_WAYPOINTS],
+    wp_len: u8,
+    wp_idx: u8,
+    wp_on: bool,
+    wp_loop: bool,
 }
 
 static mut F: Fly = Fly {
@@ -92,6 +103,11 @@ static mut F: Fly = Fly {
     sense_on: true,
     last_serial_tx: 0,
     serial_traffic: 0,
+    wp: [[0; 2]; MAX_WAYPOINTS],
+    wp_len: 0,
+    wp_idx: 0,
+    wp_on: false,
+    wp_loop: false,
 };
 
 // A spoken reply hides the fly's ink, but never freezes its body again.
@@ -150,9 +166,18 @@ fn clamp_i16(v: i16, lo: i16, hi: i16) -> i16 { if v < lo { lo } else if v > hi 
 
 #[inline(always)]
 fn rdtsc() -> u64 {
-    let lo: u32; let hi: u32;
-    unsafe { core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi, options(nostack)); }
-    ((hi as u64) << 32) | (lo as u64)
+    #[cfg(target_arch = "x86_64")]
+    {
+        let lo: u32; let hi: u32;
+        unsafe { core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi, options(nostack)); }
+        ((hi as u64) << 32) | (lo as u64)
+    }
+    // Host tests on non-x86 build this module too; there the TSC is simply
+    // absent and the sense path reads zero jitter.
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        0
+    }
 }
 
 /// Sample hardware interoception signals into fly state.
@@ -329,6 +354,72 @@ fn reset_state(seed: u32) {
         F.canvas_luma = 0;
         F.last_serial_tx = 0;
         F.serial_traffic = 0;
+        F.wp = [[0; 2]; MAX_WAYPOINTS];
+        F.wp_len = 0;
+        F.wp_idx = 0;
+        F.wp_on = false;
+        F.wp_loop = false;
+    }
+}
+
+/// Point the heading at a coordinate. Heading is a 0..255 byte with 16
+/// directions; the motor's forward/dart steps travel along it.
+fn aim_heading(x: i32, y: i32) {
+    unsafe {
+        let dx = x - F.x;
+        let dy = y - F.y;
+        F.heading = if dx.abs() > dy.abs() {
+            if dx > 0 { 0 } else { 128 }
+        } else if dy >= 0 { 64 } else { 192 };
+    }
+}
+
+/// Aim at the current waypoint and keep a forward drive in the motor window.
+/// This uses the same motor path as `fly target` (which nudges acc[0]); the
+/// fly still moves stepwise under its own LIF dynamics, so a path is flown,
+/// not teleported.
+fn wp_aim_current() {
+    unsafe {
+        if F.wp_idx as usize >= F.wp_len as usize { return; }
+        let x = F.wp[F.wp_idx as usize][0];
+        let y = F.wp[F.wp_idx as usize][1];
+        F.tx = x;
+        F.ty = y;
+        aim_heading(x, y);
+        F.last_target_tick = F.tick;
+        if F.acc[0] < 4 { F.acc[0] = 4; }
+    }
+}
+
+/// Advance the flight plan when the fly reaches the current waypoint and
+/// re-aim every tick. Arrival is squared distance (no sqrt) inside WP_ARRIVE.
+fn wp_advance() {
+    unsafe {
+        if !F.wp_on { return; }
+        let dx = F.tx - F.x;
+        let dy = F.ty - F.y;
+        if dx * dx + dy * dy <= WP_ARRIVE * WP_ARRIVE {
+            F.wp_idx += 1;
+            if F.wp_idx as usize >= F.wp_len as usize {
+                if F.wp_loop && F.wp_len > 0 {
+                    F.wp_idx = 0;
+                } else {
+                    F.wp_on = false;
+                    serial::puts("[FLY] path done\r\n");
+                    return;
+                }
+            }
+        }
+        wp_aim_current();
+    }
+}
+
+fn wp_push(x: i32, y: i32) -> bool {
+    unsafe {
+        if F.wp_len as usize >= MAX_WAYPOINTS { return false; }
+        F.wp[F.wp_len as usize] = [clamp_i32(x, X_MIN, X_MAX), clamp_i32(y, Y_MIN, Y_MAX)];
+        F.wp_len += 1;
+        true
     }
 }
 
@@ -473,6 +564,9 @@ fn tick_once() {
         if WAS_REPLY && !reply { erase_footprint(); }
         WAS_REPLY = reply;
 
+        // Flight plan runs before sensing so the target pull sees the waypoint.
+        wp_advance();
+
         // Sample hardware interoception before sensory processing
         sample_hardware(true);
 
@@ -516,7 +610,7 @@ fn tick_once() {
         if !F.ink_on && !reply { erase_footprint(); }
         if (F.tick % 4) == 0 { flush_motor_window(); }
         // Pixel seek: snap target to nearest bright pixels and orbit
-        if F.seek_on {
+        if F.seek_on && !F.wp_on {
             let dx = (F.tx - F.x).abs();
             let dy = (F.ty - F.y).abs();
             if dx < 80 && dy < 80 {
@@ -573,6 +667,7 @@ pub fn tick_forced() {
     // Tick ignoring reply_active (for games)
     unsafe {
         if !F.on { return; }
+        wp_advance();
         sample_hardware(true);
         // Hardware-driven mood
         if F.sense_on {
@@ -607,7 +702,7 @@ pub fn tick_forced() {
         erase_footprint();
         if (F.tick % 4) == 0 { flush_motor_window(); }
         // Pixel seek
-        if F.seek_on {
+        if F.seek_on && !F.wp_on {
             let dx = (F.tx - F.x).abs();
             let dy = (F.ty - F.y).abs();
             if dx < 80 && dy < 80 {
@@ -656,14 +751,23 @@ pub fn ticks() -> u32 { unsafe { F.tick } }
 
 pub fn set_target(x: i32, y: i32) {
     unsafe {
+        F.wp_on = false;
         F.tx = x.clamp(X_MIN, X_MAX);
         F.ty = y.clamp(Y_MIN, Y_MAX);
-        let dx = F.tx - F.x;
-        let dy = F.ty - F.y;
-        F.heading = if dx.abs() > dy.abs() {
-            if dx > 0 { 0 } else { 128 }
-        } else if dy >= 0 { 64 } else { 192 };
+        aim_heading(F.tx, F.ty);
         F.last_target_tick = F.tick;
+    }
+}
+
+/// Test/bridge view of the flight plan: (on, len, idx, loop).
+pub fn path_state() -> (bool, u8, u8, bool) {
+    unsafe { (F.wp_on, F.wp_len, F.wp_idx, F.wp_loop) }
+}
+
+/// One waypoint, if `i` is inside the plan. Used by tests and the bridge.
+pub fn path_point(i: usize) -> Option<(i32, i32)> {
+    unsafe {
+        if i < F.wp_len as usize { Some((F.wp[i][0], F.wp[i][1])) } else { None }
     }
 }
 
@@ -745,6 +849,101 @@ fn parse_i32(s: &str) -> Option<i32> {
     Some(v.saturating_mul(sign))
 }
 
+fn path_status() {
+    unsafe {
+        serial::puts("[FLY] path on="); serial::puts(if F.wp_on { "1" } else { "0" });
+        serial::puts(" len="); serial::put_hex(F.wp_len as u64);
+        serial::puts(" idx="); serial::put_hex(F.wp_idx as u64);
+        serial::puts(" loop="); serial::puts(if F.wp_loop { "1" } else { "0" });
+        if (F.wp_idx as usize) < F.wp_len as usize {
+            serial::puts(" next="); serial::put_hex(F.wp[F.wp_idx as usize][0] as u64);
+            serial::puts(","); serial::put_hex(F.wp[F.wp_idx as usize][1] as u64);
+        }
+        serial::puts("\r\n");
+    }
+}
+
+/// `fly path ...`: build and fly a waypoint plan. Shapes append to the plan
+/// so `circle` + `rect` can be composed, and `start` flies it in order.
+fn path_cmd(rest: &str) {
+    unsafe {
+        if rest == "status" { path_status(); return; }
+        if rest == "clear" {
+            F.wp_len = 0; F.wp_idx = 0; F.wp_on = false;
+            serial::puts("[FLY] path cleared\r\n"); return;
+        }
+        if rest == "start" {
+            if F.wp_len == 0 { serial::puts("[FLY] path empty\r\n"); return; }
+            F.wp_on = true; F.wp_idx = 0; wp_aim_current();
+            serial::puts("[FLY] path start\r\n"); return;
+        }
+        if rest == "stop" { F.wp_on = false; serial::puts("[FLY] path stop\r\n"); return; }
+        if rest == "loop on" { F.wp_loop = true; serial::puts("[FLY] path loop on\r\n"); return; }
+        if rest == "loop off" { F.wp_loop = false; serial::puts("[FLY] path loop off\r\n"); return; }
+        if let Some(args) = rest.strip_prefix("add ") {
+            let mut p = args.split_whitespace();
+            let x = p.next().and_then(parse_i32);
+            let y = p.next().and_then(parse_i32);
+            if let (Some(x), Some(y)) = (x, y) {
+                if wp_push(x, y) { serial::puts("[FLY] path add\r\n"); }
+                else { serial::puts("[FLY] path full\r\n"); }
+            } else {
+                serial::puts("[FLY] path add x y\r\n");
+            }
+            return;
+        }
+        if let Some(args) = rest.strip_prefix("circle ") {
+            let mut p = args.split_whitespace();
+            let cx = p.next().and_then(parse_i32).unwrap_or(640);
+            let cy = p.next().and_then(parse_i32).unwrap_or(350);
+            let r = p.next().and_then(parse_i32).unwrap_or(80).clamp(1, 600);
+            // 16-gon from the same direction table the motor uses.
+            let mut i = 0usize;
+            while i < 16 {
+                let px = cx + (DIR_X[i] * r) / 64;
+                let py = cy + (DIR_Y[i] * r) / 64;
+                if !wp_push(px, py) { break; }
+                i += 1;
+            }
+            serial::puts("[FLY] path circle\r\n"); return;
+        }
+        if let Some(args) = rest.strip_prefix("rect ") {
+            let mut p = args.split_whitespace();
+            let x = p.next().and_then(parse_i32).unwrap_or(0);
+            let y = p.next().and_then(parse_i32).unwrap_or(0);
+            let w = p.next().and_then(parse_i32).unwrap_or(0);
+            let h = p.next().and_then(parse_i32).unwrap_or(0);
+            let pts = [[x, y], [x + w, y], [x + w, y + h], [x, y + h], [x, y]];
+            let mut i = 0usize;
+            while i < 5 {
+                if !wp_push(pts[i][0], pts[i][1]) { break; }
+                i += 1;
+            }
+            serial::puts("[FLY] path rect\r\n"); return;
+        }
+        if let Some(args) = rest.strip_prefix("line ") {
+            let mut p = args.split_whitespace();
+            let x1 = p.next().and_then(parse_i32).unwrap_or(0);
+            let y1 = p.next().and_then(parse_i32).unwrap_or(0);
+            let x2 = p.next().and_then(parse_i32).unwrap_or(0);
+            let y2 = p.next().and_then(parse_i32).unwrap_or(0);
+            let dx = x2 - x1;
+            let dy = y2 - y1;
+            let span = if dx.abs() > dy.abs() { dx.abs() } else { dy.abs() }.max(1);
+            let n = (span / 32) + 1;
+            let mut k = 0i32;
+            while k <= n {
+                let px = x1 + dx * k / n;
+                let py = y1 + dy * k / n;
+                if !wp_push(px, py) { break; }
+                k += 1;
+            }
+            serial::puts("[FLY] path line\r\n"); return;
+        }
+        serial::puts("[FLY] path status|add x y|circle cx cy r|rect x y w h|line x1 y1 x2 y2|start|stop|loop on|off|clear\r\n");
+    }
+}
+
 pub fn cmd(line: &str) {
     // Strip trailing comments
     let line = line.split('#').next().unwrap_or(line).trim();
@@ -803,17 +1002,23 @@ pub fn cmd(line: &str) {
         let x = parts.next().and_then(parse_i32).unwrap_or(400);
         let y = parts.next().and_then(parse_i32).unwrap_or(300);
         unsafe {
+            // A manual target takes the stick back from the flight plan.
+            F.wp_on = false;
             F.tx = clamp_i32(x, X_MIN, X_MAX);
             F.ty = clamp_i32(y, Y_MIN, Y_MAX);
-            let dx = F.tx - F.x;
-            let dy = F.ty - F.y;
-            F.heading = if dx.abs() > dy.abs() {
-                if dx > 0 { 0 } else { 128 }
-            } else if dy >= 0 { 64 } else { 192 };
+            aim_heading(F.tx, F.ty);
             F.acc[0] = (F.acc[0] + 2).min(8);
             F.last_target_tick = F.tick;
         }
         serial::puts("[FLY] target set\r\n");
+        return;
+    }
+    if line == "fly path" || line == "fly path status" {
+        path_cmd("status");
+        return;
+    }
+    if let Some(rest) = line.strip_prefix("fly path ") {
+        path_cmd(rest.trim());
         return;
     }
     if let Some(rest) = line.strip_prefix("fly seed ") {
@@ -849,5 +1054,5 @@ pub fn cmd(line: &str) {
         }
         return;
     }
-    serial::puts("[FLY] usage: fly on|off|status|time|mood calm|curious|alert|drowsy|target x y|seed N|tick N|retina|dump|sense|sense on|sense off|seek on|seek off|ink on|ink off|ink color N|ink brush N\r\n");
+    serial::puts("[FLY] usage: fly on|off|status|time|mood calm|curious|alert|drowsy|target x y|path add x y|path circle cx cy r|path rect x y w h|path line x1 y1 x2 y2|path start|path stop|path loop on|off|path clear|path status|seed N|tick N|retina|dump|sense|sense on|sense off|seek on|seek off|ink on|ink off|ink color N|ink brush N\r\n");
 }

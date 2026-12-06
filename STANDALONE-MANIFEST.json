@@ -12,7 +12,7 @@
     "LICENSE": "7affbee88b1dddb1a8e59c7638f2b2ae4d020b0aed95b826c509e0ff2d9c18f0",
     "PLAN.md": "9955348825dfb01d293511f6633bc08d38584773d02f5d850832ba478f3dbe71",
     "README.md": "deed8c6c618d0516806bae0b10d3ff3acc407ee674a8f5ce6ad8cc44424d16e5",
-    "REPRODUCE.md": "7c97e1f115db733cb8a51d4a3f7092faeaff2d290c1020de046752baf18796a2",
+    "REPRODUCE.md": "12f7e263ec63c794b5c5eaacf2b0f9a734aba60c2a26f04306e8dcc57156829a",
     "RUST-MAP.md": "1f352206342357cac7bb5d2b7f1a950095aa856209e9976de4fe453178e4e068",
     "SECURITY.md": "9ae2331a5fc359493be3496855ea785d10df76a69dbe4d98b1f08e1f0afc6d7b",
     "docs/ARCHITECTURE.md": "0a0b6485454a6e5fe2e1e716ad40ab9169598ecf8c620ef89df45388ae047b98",
@@ -50,7 +50,7 @@
     "gate-tests/src/lib.rs": "c539f0380dc8d12ebce7e7897c222ad45015b4ce5bc7303dd7dc341b2f76f14c",
     "gate-tests/tests/cycles_determinism.rs": "41a5e16658cb82ce661d7bf2f9148788fe7054dbfd4d6bfd644f12d6be698ffb",
     "gate-tests/tests/fullscreen.rs": "d261e6ea99b4826e6c32ccdbee6e8827f9c5a98c1f19f15bc30a774ee8f27f4b",
-    "gate-tests/tests/gate_integrity.rs": "2392fc8185fd7570988ca15e898b11596ee4def6bed2e0736a57638571a22a54",
+    "gate-tests/tests/gate_integrity.rs": "7bd2ceb313e852fd1738950922f202fa31480830a670ff74a65982ee94b6228d",
     "gate-tests/tests/handoff.rs": "b2ea9b386bdfe7d13cf8c685c8e39e54206c2e9581fcc0ebe502d90a3a86e11a",
     "gate-tests/tests/heldout_leak.rs": "7ad4f08b1e5e1d48a17d317f55ab1ad8926163bd88a2dce2becc68bbcaeaaa07",
     "gate-tests/tests/oracle_bank.rs": "bb9777119945eb830edd98529d20325e37c066628ccb2c31c2f5c82e5e407e10",
@@ -70,7 +70,7 @@
     "src/bin/cortex_hud.rs": "0300f79ea452eb7c773df40e4f00b37e23a4004ccc22c9e7a408b01e4e656855",
     "src/bin/engine_authorize.rs": "150e16deec4e44f163a3630250983e3656c5add6024762fe2d4e87cb5f138621",
     "src/bin/engine_auto_loop.rs": "a3670ba5874b1a684a4beff9f516aa81d89701089b7fff0bdd7124defbdc2138",
-    "src/bin/engine_autonomous.rs": "44f6f113029202550a3e0e7d22a89130421432fd2db09cb1a8a5865e13fb3b7c",
+    "src/bin/engine_autonomous.rs": "752f4e46d5efcc049c32022cf279184e05b70dc6351208df1a6f153e76646327",
     "src/bin/engine_being.rs": "2a4bcc9369bfcd01e974e015394b6bfbf6e66b3c73a9f5ab6d778a6b192325f2",
     "src/bin/engine_experiment.rs": "125cd51f0af3351406a4806368139cde665c3cc9badd1140823b25a4e57f0e46",
     "src/bin/engine_heldout.rs": "6e6b1b8ffbbba218ad7699965f82b46205ccd24c6b26380e90fcae2baa111e22",
@@ -114,7 +114,7 @@
     "src/drivers/ata.rs": "f394a0c82f68371c68fd2907eb708cda4e05da624e159e4ff0242ca379d49a03",
     "src/drivers/mod.rs": "3d1e026ef5ff9712759dd6e03dc456f420f11d3924ce146ea5cbfa7c0d539bb3",
     "src/flapbat.rs": "275c3ee39d7a602ff18b045d2e2e45d08d43750da0f4fbfb62d74880d01f5fa6",
-    "src/fly.rs": "0d87bd3dfb3a8a1c1fbe0837a4045ef74b3b67a443f7ef242b7f62c532bfa6f1",
+    "src/fly.rs": "fe98110cd60b622b43e26800b459a3585ca959abed887d8676157d5f64a6089f",
     "src/fly_connectome.rs": "db23d94b96ca59ee5ec3f2f257a0c7ea611098439117ad3ec8d0e1baee160fa0",
     "src/font.rs": "84b445b60d36d87a25d7cc17021bb441d082506a83cb8bcdd6f33d15ac008f11",
     "src/fs/arc_lzw.rs": "125f3426712df968c5f3f27b2139d3667a801a61d2ffb5109f211fa369fff725",
@@ -175,6 +175,6 @@
     "tools/unredsea.rs": "0e8754891b723b3ae42552c499b41c3f5db04e8cb883bae24a423c84ae507a1d",
     "tools/vad_segment_gate.rs": "b642fa687e630fdb4d97ab6dad28da853dfc6535da438df35d89690916175999"
   },
-  "image_sha256": "b12e5602d55760dad4a76f1826d256f616ebf2edec5b2e70b69ad93656fb89ad",
-  "snapshot_sha256": "c9ed39ffa234fe9ec07c4aceef0499045a9741d2f28a6ba730abf493f1cf8e24"
+  "image_sha256": "d8c0670a6f5f76bfc5e83414ee21dac2b3f1753e70911a708b1e039d6707db7b",
+  "snapshot_sha256": "d8bd3ecdced13f2647c7ca164200ebd6aeffabe59940ab9ae3b88566d5e2e7f3"
 }
