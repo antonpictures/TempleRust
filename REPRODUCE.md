@@ -177,7 +177,7 @@ shasum -a 256 target/temple-rust.img
 Expected Milestone 5 release image SHA-256 (JIT-rendered `varoom` + 2 KiB JIT slots + telemetry + games):
 
 ```
-ace172065904996962e3ee59e784d95946497c7ac03d2475b2243ff993711941  target/temple-rust.img  (r19c: OWNER lock hysteresis)
+cb8b2d0264875d7a6308e2487f689bd23abc2534ad0ebeefbd3246cea0ea1fbf  target/temple-rust.img  (r19c: OWNER lock hysteresis)
 
 Historical anchors: r18 = 8809678b0416576619b15d50f193c2645dddf0ac49453f2c85359aaace2b4b92,
 r17 = 0b6ed6a735e6d7e2ee9a3b7bbd926ffa63a3be485c8434cd2bfed6fc42f8c75d,

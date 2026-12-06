@@ -532,8 +532,8 @@ fn draw_heatmap() {
     // Solid clear: sparse clearing left 15/16ths of old `say` text behind,
     // which is why "I SEE YOU WAVING" stayed frozen on the canvas.
     crate::console::clear_canvas();
-    let cw = 816usize / GRID_W; // 51
-    let ch = 704usize / GRID_H; // 58
+    let cw = crate::console::canvas_width() / GRID_W;
+    let ch = crate::console::canvas_bottom_px().saturating_sub(8) / GRID_H;
     unsafe {
         for cy in 0..GRID_H {
             for cx in 0..GRID_W {

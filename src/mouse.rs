@@ -81,8 +81,12 @@ pub fn push_byte(b: u8) {
         Y -= dy;
         if X < 0 { X = 0; }
         if Y < 0 { Y = 0; }
-        if X > 1023 { X = 1023; }
-        if Y > 767 { Y = 767; }
+        let (mx, my) = match crate::console::fb_size() {
+            Some((w, h)) => (w.saturating_sub(1), h.saturating_sub(1)),
+            None => (1023, 767), // framebuffer not initialised yet
+        } as (usize, usize);
+        if X > mx as i32 { X = mx as i32; }
+        if Y > my as i32 { Y = my as i32; }
         BUTTONS = flags & 0x07;
         crate::msg::push(crate::msg::MSG_MS_MOVE, X as i64, Y as i64);
         let left_now = BUTTONS & 1;
@@ -111,3 +115,15 @@ pub fn poll() {
 }
 
 pub fn pos() -> (i32, i32, u8) { unsafe { (X, Y, BUTTONS) } }
+
+#[cfg(test)]
+mod clamp_tests {
+    // Source-level regression: the framebuffer size is consulted on every
+    // clamp, with a fallback only before the console exists.
+    #[test]
+    fn clamp_uses_console_fb_size() {
+        let src = include_str!("mouse.rs");
+        assert!(src.contains("crate::console::fb_size()"));
+        assert!(src.contains("None => (1023, 767)"));
+    }
+}

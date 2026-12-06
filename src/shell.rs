@@ -879,7 +879,7 @@ fn exec(line: &str) {
             crate::console::draw_text(24, 24, "RING-0 REPLY:", crate::console::LIGHT_CYAN);
             // Wrap to the measured left-canvas width (SPLIT_X). No allocation.
             // CELL_W_PX = 8 * GLYPH_SCALE = 16 px per char; reserve 24 px margin.
-            let max_chars = (crate::console::SPLIT_X.saturating_sub(24 + 8)) / crate::console::CELL_W_PX;
+            let max_chars = (crate::console::canvas_width().saturating_sub(24 + 8)) / crate::console::CELL_W_PX;
             let max_chars = if max_chars < 8 { 8 } else { max_chars };
             let mut row_y = 56usize;
             let mut start = 0usize;
@@ -1488,9 +1488,9 @@ fn exec(line: &str) {
             } else if rest.starts_with("line ") {
                 let mut it = rest[5..].split_whitespace().filter_map(|t| t.parse::<isize>().ok());
                 let x1 = it.next().unwrap_or(0).clamp(8, 824);
-                let y1 = it.next().unwrap_or(0).clamp(8, 704);
+                let y1 = it.next().unwrap_or(0).clamp(8, crate::console::canvas_bottom_px() as isize);
                 let x2 = it.next().unwrap_or(0).clamp(8, 824);
-                let y2 = it.next().unwrap_or(0).clamp(8, 704);
+                let y2 = it.next().unwrap_or(0).clamp(8, crate::console::canvas_bottom_px() as isize);
                 let c = it.next().map(|v| (v as u8).min(15)).unwrap_or(15);
                 if x1 != 0 || y1 != 0 || x2 != 0 || y2 != 0 {
                     let dc = crate::gr::CDC::default();
@@ -1502,7 +1502,7 @@ fn exec(line: &str) {
             } else if rest.starts_with("circle ") {
                 let mut it = rest[7..].split_whitespace().filter_map(|t| t.parse::<isize>().ok());
                 let cx = it.next().unwrap_or(0).clamp(8, 824);
-                let cy = it.next().unwrap_or(0).clamp(8, 704);
+                let cy = it.next().unwrap_or(0).clamp(8, crate::console::canvas_bottom_px() as isize);
                 let r = it.next().unwrap_or(10).clamp(1, 200);
                 let c = it.next().map(|v| (v as u8).min(15)).unwrap_or(15);
                 let dc = crate::gr::CDC::default();
@@ -1511,7 +1511,7 @@ fn exec(line: &str) {
             } else if rest.starts_with("rect ") {
                 let mut it = rest[5..].split_whitespace().filter_map(|t| t.parse::<isize>().ok());
                 let x = it.next().unwrap_or(0).clamp(8, 824);
-                let y = it.next().unwrap_or(0).clamp(8, 704);
+                let y = it.next().unwrap_or(0).clamp(8, crate::console::canvas_bottom_px() as isize);
                 let w = it.next().unwrap_or(10).clamp(1, 400);
                 let h = it.next().unwrap_or(10).clamp(1, 400);
                 let c = it.next().map(|v| (v as u8).min(15)).unwrap_or(15);
@@ -1524,7 +1524,7 @@ fn exec(line: &str) {
             } else if rest.starts_with("fill ") {
                 let mut it = rest[5..].split_whitespace().filter_map(|t| t.parse::<isize>().ok());
                 let x = it.next().unwrap_or(0).clamp(8, 824);
-                let y = it.next().unwrap_or(0).clamp(8, 704);
+                let y = it.next().unwrap_or(0).clamp(8, crate::console::canvas_bottom_px() as isize);
                 let c = it.next().map(|v| (v as u8).min(15)).unwrap_or(15);
                 let dc = crate::gr::CDC::default();
                 crate::gr::gr_flood_fill(&dc, x as i32, y as i32, c, 14);
@@ -1532,7 +1532,7 @@ fn exec(line: &str) {
             } else if rest.starts_with("pixel ") {
                 let mut it = rest[6..].split_whitespace().filter_map(|t| t.parse::<isize>().ok());
                 let x = it.next().unwrap_or(0).clamp(8, 824);
-                let y = it.next().unwrap_or(0).clamp(8, 704);
+                let y = it.next().unwrap_or(0).clamp(8, crate::console::canvas_bottom_px() as isize);
                 let c = it.next().map(|v| (v as u8).min(15)).unwrap_or(15);
                 console::plot(x, y, c);
                 console::puts("draw: pixel ok\n");
@@ -1612,8 +1612,8 @@ fn exec(line: &str) {
             } else if rest.starts_with("grid") {
                 let cols = rest[4..].trim().parse::<usize>().unwrap_or(49).clamp(4, 80);
                 let rows = 24usize;
-                let cw = 816usize / cols;
-                let ch = 704usize / rows;
+                let cw = crate::console::canvas_width() / cols;
+                let ch = crate::console::canvas_bottom_px().saturating_sub(8) / rows;
                 serial::puts("[CANVAS] grid ");
                 serial::put_hex(cols as u64);
                 serial::puts("x");

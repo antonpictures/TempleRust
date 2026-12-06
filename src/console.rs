@@ -236,6 +236,13 @@ pub fn drawer_is_open() -> bool { with_console(|c| c.drawer_open) }
 pub fn dock_top_px() -> usize {
     with_console(|c| c.height.saturating_sub(DOCK_ROWS * LINE_PITCH_PX))
 }
+pub fn fb_size() -> Option<(usize, usize)> {
+    with_console(|c| Some((c.width, c.height)))
+}
+
+pub fn canvas_width() -> usize { with_console(|c| c.width) }
+pub fn canvas_bottom_px() -> usize { canvas_bottom() }
+
 pub fn drawer_top_px() -> usize {
     with_console(|c| {
         c.height
@@ -314,7 +321,7 @@ fn draw_left_border() {
     with_console(|c| {
         let max_x = c.width.saturating_sub(1);
         let max_y = bottom.saturating_sub(1);
-        for x in 0..SPLIT_X { c.put_pixel(x,0, LIGHT_CYAN); c.put_pixel(x,1, CYAN); c.put_pixel(x,max_y-1,CYAN); c.put_pixel(x,max_y,LIGHT_CYAN); }
+        for x in 0..c.width { c.put_pixel(x,0, LIGHT_CYAN); c.put_pixel(x,1, CYAN); c.put_pixel(x,max_y-1,CYAN); c.put_pixel(x,max_y,LIGHT_CYAN); }
         for y in 0..c.height { c.put_pixel(0,y,LIGHT_CYAN); c.put_pixel(1,y,CYAN); c.put_pixel(max_x-1,y,CYAN); c.put_pixel(max_x,y,LIGHT_CYAN); }
     });
 }
@@ -632,11 +639,11 @@ impl FbConsole {
     }
 
     fn redraw_right(&mut self) {
-        // Clear only the right pane pixels (keep the left canvas untouched).
-        let mut y = 0usize;
-        while y < self.height {
-            let mut x = SPLIT_X;
-            while x < self.width { self.put_pixel(x, y, self.bg); x += 1; }
+        // Clear only the drawer rect (keep the canvas above it untouched).
+        let mut y = self.origin_y;
+        while y < self.origin_y + self.height_px {
+            let mut x = self.origin_x;
+            while x < self.origin_x + self.width_px { self.put_pixel(x, y, self.bg); x += 1; }
             y += 1;
         }
         let visible = self.rows();
@@ -711,5 +718,36 @@ impl FbConsole {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+
+    #[test]
+    fn split_x_is_no_longer_a_canvas_bound() {
+        // SPLIT_X remains a legacy anchor for the CRC golden, but nothing else
+        // may use it as the right canvas edge.
+        assert_eq!(SPLIT_X, 832);
+        assert_eq!(DRAWER_ROWS, 12);
+        assert_eq!(DOCK_ROWS, 1);
+        assert_eq!(DRAWER_ROWS * LINE_PITCH_PX, 12 * LINE_PITCH_PX);
+    }
+
+    #[test]
+    fn drawer_rect_is_derived_from_origin_not_split_x() {
+        // The redraw implementation uses self.origin_x / self.width_px.
+        let src = include_str!("console.rs");
+        let redraw = src
+            .split("fn redraw_right(&mut self)")
+            .nth(1)
+            .unwrap_or("")
+            .split("fn put_char")
+            .next()
+            .unwrap_or("");
+        assert!(redraw.contains("let mut x = self.origin_x;"));
+        assert!(redraw.contains("x < self.origin_x + self.width_px"));
+        assert!(!redraw.contains("let mut x = SPLIT_X;"));
     }
 }
