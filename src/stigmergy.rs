@@ -246,14 +246,17 @@ pub fn append_template(slot: &mut BioSlot, v: &[i16], face: bool) -> bool {
         return true;
     }
     if n < 2 { return false; }
+    // Evict the most redundant learned template: the one with the SMALLEST
+    // total distance to its peers. (Largest would evict a rare pose such as
+    // the only side profile.) Index 0 is excluded.
     let mut worst = 1usize;
-    let mut worst_sum = -1i64;
+    let mut best_sum = i64::MAX;
     for j in 1..n {
         let mut sum = 0i64;
         for k in 0..n {
             if k != j { sum += l1(tmpl(slot, j, face), tmpl(slot, k, face)) as i64; }
         }
-        if sum > worst_sum { worst_sum = sum; worst = j; }
+        if sum < best_sum { best_sum = sum; worst = j; }
     }
     if face {
         for i in 0..FACE_DIM { slot.face[worst][i] = v[i]; }
@@ -291,7 +294,11 @@ pub fn learn_into(slot: &mut BioSlot, probe: &[i16], face: bool, now_tick: u64) 
         let d = l1(probe, tmpl(slot, i, face));
         if d < best { best = d; k = i; }
     }
-    if best <= 400 {
+    // EMA only for near-duplicates. The band must stay below the learning
+    // distance: voice learns up to 250, so a 400 band would swallow every
+    // accepted voice frame and never append a novel voice template.
+    let ema_band = if face { 400 } else { 90 };
+    if best <= ema_band {
         if k == 0 { return false; } // index 0 is the immutable original
         let shift = if face { EMA_SHIFT_FACE } else { EMA_SHIFT_VOICE };
         let div = 1i32 << shift;

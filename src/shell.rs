@@ -529,6 +529,17 @@ fn exec(line: &str) {
         "pong" => { crate::pong::pong_loop(); }
         "pong fly" => { crate::pong::pong_loop_fly(); }
         "tictactoe" | "ttt" => { crate::tictactoe::tictactoe_loop(); }
+        "cycles" => { crate::cycles::cycles_loop(2); }
+        "cycles crc" => { crate::cycles::cycles_crc(); }
+        cmd if cmd.starts_with("cycles bots ") => {
+            let n = cmd["cycles bots ".len()..].trim().parse::<usize>().unwrap_or(2).min(3);
+            crate::cycles::cycles_loop(n);
+        }
+        cmd if cmd.starts_with("rewind ") => {
+            let n = cmd["rewind ".len()..].trim().parse::<usize>().unwrap_or(0);
+            if !crate::cycles::rewind(n) { console::puts("rewind: no such snapshot\n"); }
+        }
+        cmd if cmd.starts_with("replay ") => { crate::replay::cmd(cmd); }
         cmd if cmd.starts_with("god ") => { crate::afteregypt::god_command(cmd); }
         "afteregypt" | "horeb" | "god" => { crate::afteregypt::afteregypt_loop(); }
         "sprite" | "sprite demo" => {

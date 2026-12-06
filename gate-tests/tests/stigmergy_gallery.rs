@@ -90,15 +90,35 @@ fn enroll_appends_and_never_overwrites_index_zero() {
 fn full_gallery_replaces_most_redundant_not_index_zero() {
     let mut s = EMPTY_SLOT;
     append_template(&mut s, &vec32(0), true);
-    // Seven identical learned templates: all maximally redundant.
-    for _ in 1..FACE_TEMPLATES {
+    // Six near-duplicates plus one rare pose (a side profile).
+    for _ in 0..6 {
         append_template(&mut s, &vec32(100), true);
     }
+    let outlier = vec32(300);
+    append_template(&mut s, &outlier, true);
     let original = s.face[0];
-    append_template(&mut s, &vec32(300), true);
+
+    append_template(&mut s, &vec32(500), true);
     assert_eq!(s.face[0], original);
-    let replaced = (1..FACE_TEMPLATES).any(|i| s.face[i] == vec32(300));
-    assert!(replaced);
+    // A duplicate was evicted; the rare pose survived.
+    assert!((1..FACE_TEMPLATES).any(|i| s.face[i] == outlier));
+    assert!((1..FACE_TEMPLATES).any(|i| s.face[i] == vec32(500)));
+    let dup_count = (1..FACE_TEMPLATES).filter(|&i| s.face[i] == vec32(100)).count();
+    assert_eq!(dup_count, 5);
+}
+
+#[test]
+fn voice_can_append_novel_template() {
+    let mut s = EMPTY_SLOT;
+    let mut v0 = [0i16; VOICE_DIM];
+    for i in 0..VOICE_DIM { v0[i] = i as i16; }
+    append_template(&mut s, &v0, false);
+    // 150 is inside LEARN_DIST_VOICE (250) but outside the 90 EMA band:
+    // this must append, not EMA, and must not hit the index-0 reject.
+    let mut probe = v0;
+    probe[0] += 150;
+    assert!(learn_into(&mut s, &probe, false, 1));
+    assert_eq!(s.voice_n, 2);
 }
 
 #[test]

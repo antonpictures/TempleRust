@@ -37,6 +37,9 @@ mod drivers;
 mod fs;
 mod rtc;
 mod stigmergy;
+mod trig;
+mod cycles;
+mod replay;
 mod fly;
 mod time_diag;
 
