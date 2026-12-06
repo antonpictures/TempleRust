@@ -540,6 +540,11 @@ fn exec(line: &str) {
             if !crate::cycles::rewind(n) { console::puts("rewind: no such snapshot\n"); }
         }
         cmd if cmd.starts_with("replay ") => { crate::replay::cmd(cmd); }
+        "tinyllm" => { crate::tinyllm::info(); }
+        cmd if cmd == "think" || cmd.starts_with("think ") => {
+            let p = if cmd.len() > 5 { cmd[6..].trim() } else { "" };
+            crate::tinyllm::think(p);
+        }
         cmd if cmd.starts_with("god ") => { crate::afteregypt::god_command(cmd); }
         "afteregypt" | "horeb" | "god" => { crate::afteregypt::afteregypt_loop(); }
         "sprite" | "sprite demo" => {

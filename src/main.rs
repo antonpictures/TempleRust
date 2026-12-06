@@ -40,6 +40,7 @@ mod stigmergy;
 mod trig;
 mod cycles;
 mod replay;
+mod tinyllm;
 mod fly;
 mod time_diag;
 
