@@ -877,7 +877,7 @@ fn exec(line: &str) {
             crate::hooks::clear_frame();
             crate::console::clear_banner();
             crate::console::draw_text(24, 24, "RING-0 REPLY:", crate::console::LIGHT_CYAN);
-            // Wrap to the measured left-canvas width (SPLIT_X). No allocation.
+            // Wrap to the full canvas width. No allocation.
             // CELL_W_PX = 8 * GLYPH_SCALE = 16 px per char; reserve 24 px margin.
             let max_chars = (crate::console::canvas_width().saturating_sub(24 + 8)) / crate::console::CELL_W_PX;
             let max_chars = if max_chars < 8 { 8 } else { max_chars };

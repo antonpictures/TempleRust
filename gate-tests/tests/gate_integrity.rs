@@ -24,7 +24,7 @@ use std::time::Duration;
 
 /// Hard-coded kernel image anchor (`IMG_SHA` in verify.sh).
 pub const RELEASE_IMAGE_SHA256: &str =
-    "cb8b2d0264875d7a6308e2487f689bd23abc2534ad0ebeefbd3246cea0ea1fbf";
+    "4f58b59cf185ccb699307ad39666b82054c1b1be707a0b520d14b5df150679c4";
 pub const LOCK_DIR: &str = "/tmp/temple-verify.lock";
 /// The live desktop bridge socket — never removed by socket cleanup.
 pub const PROTECTED_SOCKET: &str = "/tmp/temple-com1.sock";

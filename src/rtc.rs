@@ -18,16 +18,27 @@ unsafe fn read_cmos(off: u8) -> u8 {
 #[inline(always)]
 fn bcd(v: u8) -> i64 { ((v >> 4) as i64) * 10 + ((v & 0x0f) as i64) }
 
+/// Decode MC146818 BCD registers into (year, month, day-of-month, hour, minute, second).
+/// Register 0x06 is DAY OF WEEK (1..7), not day of month; 0x07 is day of month.
+fn parts_from_cmos(r: &[u8; 10]) -> (i64, i64, i64, i64, i64, i64) {
+    (
+        2000 + bcd(r[0x09]),
+        bcd(r[0x08]),
+        bcd(r[0x07]), // day of month (NOT 0x06, which is weekday)
+        bcd(r[0x04]),
+        bcd(r[0x02]),
+        bcd(r[0x00]),
+    )
+}
+
 /// (year, month, day, hour, minute, second) in local guest time.
 pub fn now_parts() -> (i64, i64, i64, i64, i64, i64) {
     unsafe {
-        let sec = bcd(read_cmos(0x00));
-        let min = bcd(read_cmos(0x02));
-        let hour = bcd(read_cmos(0x04));
-        let day = bcd(read_cmos(0x06));
-        let month = bcd(read_cmos(0x08));
-        let year = 2000 + bcd(read_cmos(0x09));
-        (year, month, day, hour, min, sec)
+        let mut r = [0u8; 10];
+        for (i, v) in r.iter_mut().enumerate() {
+            *v = read_cmos(i as u8);
+        }
+        parts_from_cmos(&r)
     }
 }
 
@@ -61,3 +72,29 @@ pub fn report() {
     crate::serial::puts("\r\n");
 }
 
+
+#[cfg(test)]
+mod rtc_tests {
+    use super::*;
+
+    #[test]
+    fn day_of_month_comes_from_0x07_not_0x06() {
+        // Sun 06 Dec 2026 12:18:26: weekday=1 at 0x06, day=6 at 0x07.
+        let r = [
+            0x26, 0x00, 0x18, 0x00, 0x12, 0x00, 0x01, 0x06, 0x12, 0x26,
+        ];
+        assert_eq!(parts_from_cmos(&r), (2026, 12, 6, 12, 18, 26));
+        // The old bug produced day 1 and a backwards jump at Saturday->Sunday.
+        assert_eq!(bcd(r[0x06]), 1);
+        assert_eq!(bcd(r[0x07]), 6);
+    }
+
+    #[test]
+    fn epoch_uses_day_of_month() {
+        let r = [0x00, 0, 0x00, 0, 0x00, 0, 0x07, 0x01, 0x01, 0x26];
+        let (y, mo, d, h, mi, s) = parts_from_cmos(&r);
+        assert_eq!((y, mo, d, h, mi, s), (2026, 1, 1, 0, 0, 0));
+        let e = days_from_civil(y, mo, d) * 86400 + h * 3600 + mi * 60 + s;
+        assert_eq!(e, 1_767_225_600); // 2026-01-01T00:00:00Z
+    }
+}
