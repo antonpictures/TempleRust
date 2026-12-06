@@ -3542,6 +3542,105 @@ fn screen_mind_set_goal(s: &str) {
     if let Ok(mut g) = SCREEN_MIND_GOAL.lock() { *g = s.to_string(); }
 }
 
+// ---- Creature continuity (host-side, like the identity vault) -------------
+// The kernel has no writable persistent storage, so continuity is a host
+// promise: the bridge keeps an op log across sessions. On start the creature
+// inherits its last intent and recent ops (memory continuity, non-destructive);
+// `mind regrow` replays the pixels, and `mind on` does that automatically only
+// when the canvas is genuinely blank.
+
+const OPLOG_MAX_LINES: usize = 4000;
+const REGROW_OPS: usize = 120;
+const REGROW_CHUNK: usize = 8;
+
+fn oplog_path() -> std::path::PathBuf {
+    sifta_log_dir().join("screen-mind-oplog.txt")
+}
+
+fn oplog_format_intent(ms: u64, intent: &str) -> String {
+    format!("I {} {}\n", ms, intent.replace(['\n', '\r'], " ").trim())
+}
+
+fn oplog_format_op(ms: u64, op: &str) -> String {
+    format!("O {} {}\n", ms, op.replace(['\n', '\r'], " ").trim())
+}
+
+/// Parse the log into (ops in order, last intent). Garbage lines are skipped.
+fn oplog_parse(text: &str) -> (Vec<String>, String) {
+    let mut ops = Vec::new();
+    let mut intent = String::new();
+    for line in text.lines() {
+        let line = line.trim_end();
+        if let Some(rest) = line.strip_prefix("I ") {
+            if let Some((_, s)) = rest.split_once(' ') {
+                if !s.is_empty() { intent = s.to_string(); }
+            }
+        } else if let Some(rest) = line.strip_prefix("O ") {
+            if let Some((_, s)) = rest.split_once(' ') {
+                if !s.is_empty() { ops.push(s.to_string()); }
+            }
+        }
+    }
+    (ops, intent)
+}
+
+/// Keep the last `max` lines. The log is a rolling memory, not an archive.
+fn oplog_trim(text: &str, max: usize) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.len() <= max {
+        return text.to_string();
+    }
+    let mut out = lines[lines.len() - max..].join("\n");
+    out.push('\n');
+    out
+}
+
+fn oplog_load() -> (Vec<String>, String) {
+    let text = std::fs::read_to_string(oplog_path()).unwrap_or_default();
+    oplog_parse(&text)
+}
+
+fn oplog_record(intent: &str, ops: &[String]) {
+    if intent.is_empty() && ops.is_empty() { return; }
+    let ms = now_millis().max(0) as u64;
+    let mut add = String::new();
+    if !intent.is_empty() { add.push_str(&oplog_format_intent(ms, intent)); }
+    for op in ops { add.push_str(&oplog_format_op(ms, op)); }
+    let old = std::fs::read_to_string(oplog_path()).unwrap_or_default();
+    let merged = oplog_trim(&format!("{}{}", old, add), OPLOG_MAX_LINES);
+    let _ = std::fs::create_dir_all(sifta_log_dir());
+    let _ = std::fs::write(oplog_path(), merged);
+}
+
+fn oplog_forget() {
+    let _ = std::fs::remove_file(oplog_path());
+}
+
+/// A canvas grid is blank when every sampled cell is color 0.
+fn canvas_is_blank(grid: &str) -> bool {
+    grid.chars().all(|c| c == '0' || c == '/')
+}
+
+/// Replay stored ops through COM1 in small chunks so the kernel's polled UART
+/// keeps up. Returns how many ops were replayed.
+fn regrow_ops(stream_lock: &Arc<Mutex<UnixStream>>, ops: &[String]) -> usize {
+    let start = ops.len().saturating_sub(REGROW_OPS);
+    let todo = &ops[start..];
+    let mut done = 0usize;
+    for chunk in todo.chunks(REGROW_CHUNK) {
+        if let Ok(mut s) = stream_lock.lock() {
+            for op in chunk {
+                let _ = writeln!(s, "{}", op);
+            }
+            let _ = s.flush();
+            thread::sleep(Duration::from_millis(150));
+            let _ = drain_socket(&mut s);
+        }
+        done += chunk.len();
+    }
+    done
+}
+
 fn screen_mind_goal() -> String {
     SCREEN_MIND_GOAL.lock().map(|g| g.clone()).unwrap_or_default()
 }
@@ -3609,8 +3708,16 @@ fn screen_mind_loop(stream_lock: Arc<Mutex<UnixStream>>) {
     daemon_log("[MIND] awake");
     let mut beat: usize = 0;
     let mut last_clear: Option<usize> = None;
-    let mut prev_intent = String::new();
-    let mut history: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+    // Continuity: inherit the last intent and recent ops from the op log, so
+    // the creature continues yesterday's form instead of amnesia-scribbling.
+    let (saved_ops, saved_intent) = oplog_load();
+    let mut prev_intent = saved_intent;
+    let mut history: std::collections::VecDeque<String> = saved_ops.into_iter().collect();
+    while history.len() > 10 { history.pop_front(); }
+    if !history.is_empty() {
+        println!("[MIND] inherited {} ops, last intent: {}", history.len(), prev_intent);
+        daemon_log(&format!("[MIND] inherited ops={} intent={}", history.len(), prev_intent));
+    }
     let mut last_goal = screen_mind_goal();
     while SCREEN_MIND_ACTIVE.load(Ordering::Relaxed) {
         // Yield instantly to the human: voice, typed turns, loops, TTS.
@@ -3673,6 +3780,8 @@ fn screen_mind_loop(stream_lock: Arc<Mutex<UnixStream>>) {
             while history.len() > 10 { history.pop_front(); }
             if op == "draw clear" { last_clear = Some(beat); }
         }
+        // Persist this beat: the log is the creature's memory across reboots.
+        oplog_record(&intent, &ops);
         if !intent.is_empty() { prev_intent = intent.clone(); }
         println!("[MIND] beat={} intent={} ops={}", beat, intent, ops.len());
         daemon_log(&format!("[MIND] intent={} ops={}", intent, ops.len()));
@@ -5697,12 +5806,36 @@ fn main() {
             if SCREEN_MIND_ACTIVE.load(Ordering::Relaxed) {
                 println!("[MIND] already awake");
             } else {
+                // Morning regrowth only on a truly blank canvas: replaying over
+                // an existing form would double-draw it. `mind regrow` forces it.
+                let grid = read_canvas_grid(&stream_lock);
+                if canvas_is_blank(&grid) {
+                    let (ops, _) = oplog_load();
+                    let n = regrow_ops(&stream_lock, &ops);
+                    if n > 0 {
+                        println!("[MIND] morning regrowth: replayed {} ops", n);
+                        daemon_log(&format!("[MIND] regrowth ops={}", n));
+                    }
+                }
                 SCREEN_MIND_ACTIVE.store(true, Ordering::Relaxed);
                 let ls = Arc::clone(&stream_lock);
                 println!("[MIND] waking the bio screen creature");
                 daemon_log("[MIND] on");
                 thread::spawn(move || screen_mind_loop(ls));
             }
+            continue;
+        }
+        if goal_lower == "mind regrow" {
+            let (ops, _) = oplog_load();
+            let n = regrow_ops(&stream_lock, &ops);
+            println!("[MIND] regrew {} of {} stored ops", n, ops.len());
+            daemon_log(&format!("[MIND] regrow ops={}/{}", n, ops.len()));
+            continue;
+        }
+        if goal_lower == "mind forget" {
+            oplog_forget();
+            println!("[MIND] op log forgotten (next start begins from nothing)");
+            daemon_log("[MIND] oplog forgotten");
             continue;
         }
         if goal_lower == "mind off" {
@@ -5712,8 +5845,9 @@ fn main() {
             continue;
         }
         if goal_lower == "mind status" {
-            println!("[MIND] active={} goal={}",
-                SCREEN_MIND_ACTIVE.load(Ordering::Relaxed), screen_mind_goal());
+            let (ops, intent) = oplog_load();
+            println!("[MIND] active={} goal={} oplog_ops={} last_intent=\"{}\"",
+                SCREEN_MIND_ACTIVE.load(Ordering::Relaxed), screen_mind_goal(), ops.len(), intent);
             continue;
         }
         if goal_lower.starts_with("mind goal") {
@@ -7374,5 +7508,59 @@ mod face_parse_tests {
     fn missing_field_is_none_not_a_false_match() {
         assert_eq!(parse_hex_i32(FACE, "nope="), None);
         assert_eq!(parse_hex_i32("[STIGMERGY] face label=UNKNOWN no_face lock=0", "dist="), None);
+    }
+}
+
+#[cfg(test)]
+mod continuity_tests {
+    use super::*;
+
+    #[test]
+    fn oplog_roundtrips_intent_and_ops() {
+        let text = format!(
+            "{}{}{}",
+            oplog_format_intent(1000, "grow a reef"),
+            oplog_format_op(1001, "draw circle 10 20 5 9"),
+            oplog_format_op(1002, "fly target 40 40")
+        );
+        let (ops, intent) = oplog_parse(&text);
+        assert_eq!(intent, "grow a reef");
+        assert_eq!(ops, vec!["draw circle 10 20 5 9".to_string(), "fly target 40 40".to_string()]);
+    }
+
+    #[test]
+    fn oplog_keeps_last_intent_and_skips_garbage() {
+        let text = "garbage\nI 1 first\nO 2 draw pixel 1 1 9\nI 3 second\nO 4 fly mood calm\n";
+        let (ops, intent) = oplog_parse(text);
+        assert_eq!(intent, "second");
+        assert_eq!(ops, vec!["draw pixel 1 1 9".to_string(), "fly mood calm".to_string()]);
+    }
+
+    #[test]
+    fn oplog_trim_keeps_the_tail() {
+        let text: String = (0..10).map(|i| format!("O {} op{}\n", i, i)).collect();
+        let out = oplog_trim(&text, 4);
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 4);
+        assert_eq!(lines[0], "O 6 op6");
+        assert_eq!(lines[3], "O 9 op9");
+        assert_eq!(oplog_trim("O 1 a\n", 4), "O 1 a\n");
+    }
+
+    #[test]
+    fn oplog_lines_stay_single_line() {
+        let s = oplog_format_op(5, "draw text 10 10 \"hi\nthere\" 9");
+        assert_eq!(s.matches('\n').count(), 1, "an op must never inject a line");
+        assert!(s.ends_with('\n'));
+        let i = oplog_format_intent(6, "line one\r\nline two");
+        assert_eq!(i.matches('\n').count(), 1);
+    }
+
+    #[test]
+    fn blank_canvas_detection() {
+        assert!(canvas_is_blank(""));
+        assert!(canvas_is_blank("000000/000000/000000"));
+        assert!(!canvas_is_blank("000000/000a00/000000"));
+        assert!(!canvas_is_blank("00000f"));
     }
 }

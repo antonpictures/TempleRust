@@ -97,7 +97,7 @@
     "src/bin/retina_face.rs": "affeb34f30b00f87aef2ba148b039a837236492e514e5bef0057312a59271d37",
     "src/bin/run_llm_loop.rs": "41c6e069f77f0dbfc2e77dc812c8d854b9f32ee9cb8e46cebd7850675f0bf427",
     "src/bin/sense_bridge.rs": "9ff5d4cea08355c5ae1bd425e50a38f06c2b4570ae757ac6ad928c0f1f3fddca",
-    "src/bin/temple_bridge.rs": "a54d8f2fc79a45c034ea8cf00dc55d9c7dfb5ea24fa84ac2651341734f4c0117",
+    "src/bin/temple_bridge.rs": "7e915c1fba77b7d2dc014dcafc9e057fb4c2f985997551f6a840730049ef771c",
     "src/bin/test_reflex.rs": "677ab165b134721c7482b58be54302bdebf4c23746744a153775b017f7a5a87e",
     "src/bin/tool_analyze_overnight.rs": "bc0028c160b8aa5350525147e2ac0b073a670fc70d1600c49499c35d96d81806",
     "src/bin/tool_self_improve_tick.rs": "893ed56da6cf6e1cc73cfe44b4e1ae1a8370a57918fe88c672c44e66edb910e1",
@@ -176,5 +176,5 @@
     "tools/vad_segment_gate.rs": "b642fa687e630fdb4d97ab6dad28da853dfc6535da438df35d89690916175999"
   },
   "image_sha256": "fcfa27c240c7ebb5d1cd2e2df2ce3dbe59248be32824e1e436e5894b12904779",
-  "snapshot_sha256": "40bacb0e4d699bf8874f6eb909aa17c262a8e85530c8511c47572f9bc1af1a6b"
+  "snapshot_sha256": "3fbd41b9e73bf25c8775dd3a7a5027880835aa2994f5e3e375e7ee35ec03c40a"
 }
