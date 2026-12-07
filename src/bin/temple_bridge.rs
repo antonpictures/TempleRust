@@ -1370,11 +1370,12 @@ struct AlienGen {
     ops: Vec<String>,
     first_op_ms: u128,
     total_ms: u128,
+    timed_out: bool,
 }
 
 /// Streamed generation via Ollama NDJSON (/api/chat) or llama.cpp SSE
 /// (/v1/chat/completions), parsed into draw ops as text arrives.
-fn alien_generate_http(model: &str, system: &str, prompt: &str) -> AlienGen {
+fn alien_generate_http(model: &str, system: &str, prompt: &str, limit_secs: u64) -> AlienGen {
     let t0 = Instant::now();
     let sensenova = is_sensenova_model(model);
     let (addr, path) = cortex_endpoint(model);
@@ -1389,7 +1390,7 @@ fn alien_generate_http(model: &str, system: &str, prompt: &str) -> AlienGen {
             model, serde_json_string(system), serde_json_string(prompt)
         )
     };
-    let empty = AlienGen { ops: Vec::new(), first_op_ms: 0, total_ms: 0 };
+    let empty = AlienGen { ops: Vec::new(), first_op_ms: 0, total_ms: 0, timed_out: false };
     let mut stream = match TcpStream::connect(addr) { Ok(s) => s, Err(_) => return empty };
     stream.set_read_timeout(Some(Duration::from_secs(30))).ok();
     stream.set_write_timeout(Some(Duration::from_secs(10))).ok();
@@ -1423,22 +1424,24 @@ fn alien_generate_http(model: &str, system: &str, prompt: &str) -> AlienGen {
                 first_op_ms = Some(t0.elapsed().as_millis());
             }
         }
+        if t0.elapsed().as_secs() >= limit_secs { break; }
     }
     parser.finish();
     let total_ms = t0.elapsed().as_millis();
-    AlienGen { ops: parser.ops, first_op_ms: first_op_ms.unwrap_or(total_ms), total_ms }
+    let timed_out = total_ms >= (limit_secs as u128) * 1000;
+    AlienGen { ops: parser.ops, first_op_ms: first_op_ms.unwrap_or(total_ms), total_ms, timed_out }
 }
 
 /// Streamed generation via `opencode run --format json`: text parts are
 /// fed to the op parser as their lines arrive.
-fn alien_generate_opencode(model: &str, system: &str, prompt: &str) -> AlienGen {
+fn alien_generate_opencode(model: &str, system: &str, prompt: &str, limit_secs: u64) -> AlienGen {
     let t0 = Instant::now();
     let _ = fs::create_dir_all("/tmp/abtest-sandbox");
     let full_prompt = format!(
         "Your body is the TempleRust screen. When a human is in the room, you communicate with them by drawing on it.\n\n{}\n\n{}",
         system, prompt
     );
-    let empty = AlienGen { ops: Vec::new(), first_op_ms: 0, total_ms: 0 };
+    let empty = AlienGen { ops: Vec::new(), first_op_ms: 0, total_ms: 0, timed_out: false };
     let mut child = match Command::new(OPENCOD_BIN)
         .current_dir("/tmp/abtest-sandbox")
         .args(["run", "-m", model, "--format", "json", &full_prompt])
@@ -1454,7 +1457,7 @@ fn alien_generate_opencode(model: &str, system: &str, prompt: &str) -> AlienGen 
     let mut first_op_ms: Option<u128> = None;
     let mut reader = std::io::BufReader::new(stdout);
     use std::io::BufRead;
-    let deadline = t0 + Duration::from_secs(120);
+    let deadline = t0 + Duration::from_secs(limit_secs);
     loop {
         let mut line = String::new();
         match reader.read_line(&mut line) {
@@ -1475,14 +1478,15 @@ fn alien_generate_opencode(model: &str, system: &str, prompt: &str) -> AlienGen 
     let _ = child.wait();
     parser.finish();
     let total_ms = t0.elapsed().as_millis();
-    AlienGen { ops: parser.ops, first_op_ms: first_op_ms.unwrap_or(total_ms), total_ms }
+    let timed_out = total_ms >= (limit_secs as u128) * 1000;
+    AlienGen { ops: parser.ops, first_op_ms: first_op_ms.unwrap_or(total_ms), total_ms, timed_out }
 }
 
-fn alien_generate(model: &str, system: &str, prompt: &str) -> AlienGen {
+fn alien_generate(model: &str, system: &str, prompt: &str, limit_secs: u64) -> AlienGen {
     if is_opencode_model(model) {
-        alien_generate_opencode(model, system, prompt)
+        alien_generate_opencode(model, system, prompt, limit_secs)
     } else {
-        alien_generate_http(model, system, prompt)
+        alien_generate_http(model, system, prompt, limit_secs)
     }
 }
 
@@ -1585,12 +1589,18 @@ fn run_alien_with<F: FnMut(&str, &str, &str) -> AlienGen, S: FnMut(&[String]), G
         let concept = ALIEN_CONCEPTS[i % ALIEN_CONCEPTS.len()];
         let prompt = alien_round_prompt(concept);
         let mut gen = runner(model, ALIEN_SYSTEM, &prompt);
-        if gen.ops.is_empty() {
+        if gen.timed_out {
+            // Smart-mode cap hit: don't wait on the slow session — draw the
+            // deterministic fallback for this concept and continue the round.
+            println!("[ALIEN] smart timeout; using fast drawing");
+            daemon_log("[ALIEN] smart timeout; using fast drawing");
+            gen.ops = fallback_step(&concept.to_lowercase(), 1).into_iter().filter(|l| validate_draw(l)).collect();
+        } else if gen.ops.is_empty() {
             // One retry with the grammar spelled out; still nothing ->
             // deterministic fallback drawing so the round never freezes.
             let retry = format!("{}\nOutput ONLY draw command lines (max 6), no text and no draw text.", prompt);
             let gen2 = runner(model, ALIEN_SYSTEM, &retry);
-            if !gen2.ops.is_empty() { gen = gen2; }
+            if !gen2.ops.is_empty() && !gen2.timed_out { gen = gen2; }
         }
         let draw_ops: Vec<String> = if gen.ops.is_empty() {
             fallback_step(&concept.to_lowercase(), 1).into_iter().filter(|l| validate_draw(l)).collect()
@@ -1637,7 +1647,12 @@ fn alien_run(stream_lock: &Arc<Mutex<UnixStream>>, rx: &std::sync::mpsc::Receive
     // redraws do not paint over the alien's strokes mid-round.
     ALIEN_PLAYING.store(true, Ordering::Relaxed);
     let _ = stig_send(stream_lock, "creature off");
-    let runner = |m: &str, system: &str, prompt: &str| alien_generate(m, system, prompt);
+    let runner = |m: &str, system: &str, prompt: &str| {
+        // Smart mode caps the slow session at 30 s (fallback drawing takes
+        // over); otherwise opencode gets its full 120 s, local models 60 s.
+        let limit = if smart && is_opencode_model(m) { 30 } else if is_opencode_model(m) { 120 } else { 60 };
+        alien_generate(m, system, prompt, limit)
+    };
     let sender = |ops: &[String]| {
         let _ = alien_send_batch(stream_lock, ops);
     };
@@ -11174,13 +11189,13 @@ mod listening_mode_tests {
             let mut c = calls.lock().unwrap();
             *c += 1;
             if prompt.contains("Draw `APPLE`") {
-                AlienGen { ops: vec!["draw circle 632 342 80 4".into()], first_op_ms: 10, total_ms: 20 }
+                AlienGen { ops: vec!["draw circle 632 342 80 4".into()], first_op_ms: 10, total_ms: 20, timed_out: false }
             } else if prompt.contains("Draw `WATER`") {
-                AlienGen { ops: vec!["draw line 300 400 900 400 9".into()], first_op_ms: 5, total_ms: 9 }
+                AlienGen { ops: vec!["draw line 300 400 900 400 9".into()], first_op_ms: 5, total_ms: 9, timed_out: false }
             } else if prompt.contains("human guessed") {
-                AlienGen { ops: vec!["draw circle 632 342 140 2".into()], first_op_ms: 3, total_ms: 6 }
+                AlienGen { ops: vec!["draw circle 632 342 140 2".into()], first_op_ms: 3, total_ms: 6, timed_out: false }
             } else {
-                AlienGen { ops: Vec::new(), first_op_ms: 0, total_ms: 1 }
+                AlienGen { ops: Vec::new(), first_op_ms: 0, total_ms: 1, timed_out: false }
             }
         };
         let sender = |ops: &[String]| { sent.lock().unwrap().push(ops.to_vec()); };
@@ -11201,7 +11216,7 @@ mod listening_mode_tests {
 
     #[test]
     fn alien_fallback_after_two_empty_generations() {
-        let runner = |_m: &str, _s: &str, _p: &str| AlienGen { ops: Vec::new(), first_op_ms: 0, total_ms: 1 };
+        let runner = |_m: &str, _s: &str, _p: &str| AlienGen { ops: Vec::new(), first_op_ms: 0, total_ms: 1, timed_out: false };
         let sent: std::sync::Mutex<Vec<Vec<String>>> = std::sync::Mutex::new(Vec::new());
         let sender = |ops: &[String]| { sent.lock().unwrap().push(ops.to_vec()); };
         let guesser = || "house".to_string();
@@ -11213,6 +11228,39 @@ mod listening_mode_tests {
         assert!(house.correct);
         // Feedback for wrong rounds uses the fallback X + detail strokes.
         assert!(report.rounds[0].feedback_ops.iter().any(|o| o.contains("draw line")));
+    }
+
+    #[test]
+    fn alien_smart_timeout_uses_fast_fallback_drawing() {
+        // Runner always times out (even with partial ops present): the round
+        // must draw the deterministic fallback, not wait or emit partials.
+        let runner = |_m: &str, _s: &str, _p: &str| AlienGen {
+            ops: vec!["draw circle 1 2 3 4".into()],
+            first_op_ms: 29_000,
+            total_ms: 30_000,
+            timed_out: true,
+        };
+        let sent: std::sync::Mutex<Vec<Vec<String>>> = std::sync::Mutex::new(Vec::new());
+        let sender = |ops: &[String]| { sent.lock().unwrap().push(ops.to_vec()); };
+        let guesser = || "apple".to_string();
+        let report = run_alien_with(1, "opencode-go/beam-contributor", runner, sender, guesser);
+        assert_eq!(report.rounds[0].concept, "APPLE");
+        assert_eq!(report.rounds[0].draw_ops, fallback_step("apple", 1));
+        assert!(report.rounds[0].correct);
+    }
+
+    #[test]
+    fn alien_suspends_ear_segments_not_just_cues() {
+        // Source audit: inside the SEGMENT branch, the exclusive-mode drop
+        // (ear_input_blocked, which includes ALIEN_PLAYING) must come
+        // before any live_turn call.
+        let src = include_str!("temple_bridge.rs");
+        let seg = src.find("if line.starts_with(\"SEGMENT \")").expect("SEGMENT branch missing");
+        let body = &src[seg..seg + 6_000];
+        let blocked = body.find("ear_input_blocked()").expect("segment branch lacks exclusive drop");
+        let turn = body.find("live_turn(&stream_lock").expect("live_turn call missing");
+        assert!(blocked < turn, "exclusive drop must precede live_turn");
+        assert!(body.contains("segment dropped (calibration/dictation exclusive)"));
     }
 
     #[test]
