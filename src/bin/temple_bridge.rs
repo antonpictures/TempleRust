@@ -3092,6 +3092,42 @@ fn clean_retry_reply(text: &str, transcript: &str) -> Option<String> {
     Some(t)
 }
 
+/// Split a reply on the FIRST case-insensitive `MUTATE:` anywhere in it:
+/// returns (speech before it, trimmed intent). Models append directives
+/// after real speech ("I just want to talk. MUTATE: fly_hover_curious") —
+/// a prefix-only check missed those and TTS read the token aloud. Byte
+/// search (not lowercase-copy search) keeps indices valid for slicing:
+/// ASCII pattern bytes cannot occur inside multi-byte UTF-8 sequences.
+fn split_mutate_directive(reply: &str) -> (&str, Option<&str>) {
+    let bytes = reply.as_bytes();
+    let pat = b"mutate:";
+    let mut found: Option<usize> = None;
+    if bytes.len() >= pat.len() {
+        for i in 0..=bytes.len() - pat.len() {
+            if bytes[i..i + pat.len()].eq_ignore_ascii_case(pat) {
+                found = Some(i);
+                break;
+            }
+        }
+    }
+    match found {
+        None => (reply.trim(), None),
+        Some(i) => {
+            let speech = reply[..i].trim();
+            let rest = &reply[i + pat.len()..];
+            let intent = rest.lines().next().unwrap_or("").trim();
+            (speech, Some(intent))
+        }
+    }
+}
+
+/// Playback-active truth for gating: a child is playing right now OR
+/// playback ended within the 600 ms echo tail. Supersedes the mute timer
+/// (which can expire while afplay is still running) for cue/echo decisions.
+fn playback_active_now() -> bool {
+    is_echo_segment(tts_playing_now(), LAST_TTS_END_MS.load(Ordering::Relaxed), now_millis())
+}
+
 /// True when the room's words ask for something visual, the only case where
 /// a MUTATE intent may replace speech. Conversational lines ("who are you",
 /// "do I have to mention your name") must be answered in words; routing
@@ -3250,23 +3286,39 @@ fn live_turn(stream_lock: &Arc<Mutex<UnixStream>>, wav_path: &str, bonsai_line: 
 
     // LFM3 is mouth only - no draw commands from LFM3. Bonsai handles drawing.
     let mut spoken = reply.to_string();
-    // MUTATE policy: only a visual request may replace speech with a
-    // mutation. Conversational lines answered with MUTATE used to compile
-    // into unrelated drawings and silence (the room asked a question and
-    // got a picture of nothing). Non-visual lines retry once as speech.
-    if let Some(intent) = spoken.strip_prefix("MUTATE:").or_else(|| spoken.strip_prefix("mutate:")) {
-        let intent = intent.trim();
-        if is_visual_request(&transcript) {
-            if !intent.is_empty() && !LOOP_ACTIVE.load(Ordering::Relaxed) {
-                let _ = compile_mutation_intent(intent, stream_lock);
+    // MUTATE policy: the directive may appear anywhere in the reply, not
+    // just at the start. Speech before it is always spoken (intent text
+    // NEVER reaches TTS); the intent compiles only for visual requests.
+    // A reply that is ONLY a directive follows the reject -> spoken-retry
+    // path for non-visual lines.
+    let (speech_part, intent_part) = split_mutate_directive(&spoken);
+    let speech_owned = speech_part.to_string();
+    let intent_owned = intent_part.map(|s| s.to_string());
+    if let Some(intent) = intent_owned.as_deref() {
+        if speech_owned.is_empty() {
+            if is_visual_request(&transcript) {
+                if !intent.is_empty() && !LOOP_ACTIVE.load(Ordering::Relaxed) {
+                    let _ = compile_mutation_intent(intent, stream_lock);
+                }
+                spoken = String::new(); // the canvas changes instead of parroting intent
+                eprintln!("[LIVE] MUTATE intent handled; no speech");
+            } else {
+                eprintln!("[LIVE] MUTATE rejected for non-visual line {:?}; retrying as speech", intent);
+                daemon_log(&format!("[LIVE] MUTATE rejected for non-visual line; retrying as speech"));
+                spoken = retry_as_spoken(&cortex, &transcript, &state)
+                    .unwrap_or_else(|| "I heard you, but I don't have an answer yet.".to_string());
             }
-            spoken = String::new(); // the canvas changes instead of parroting intent
-            eprintln!("[LIVE] MUTATE intent handled; no speech");
         } else {
-            eprintln!("[LIVE] MUTATE rejected for non-visual line {:?}; retrying as speech", intent);
-            daemon_log(&format!("[LIVE] MUTATE rejected for non-visual line; retrying as speech"));
-            spoken = retry_as_spoken(&cortex, &transcript, &state)
-                .unwrap_or_else(|| "I heard you, but I don't have an answer yet.".to_string());
+            spoken = speech_owned;
+            if is_visual_request(&transcript) {
+                if !intent.is_empty() && !LOOP_ACTIVE.load(Ordering::Relaxed) {
+                    let _ = compile_mutation_intent(intent, stream_lock);
+                }
+                eprintln!("[LIVE] MUTATE intent compiled alongside speech (visual request)");
+            } else {
+                eprintln!("[LIVE] MUTATE intent ignored; speech present, non-visual line");
+                daemon_log("[LIVE] MUTATE intent ignored (speech present, non-visual)");
+            }
         }
     }
     // Anti-parrot guard: if most of the reply is copied from the transcript,
@@ -3416,6 +3468,15 @@ fn live_turn(stream_lock: &Arc<Mutex<UnixStream>>, wav_path: &str, bonsai_line: 
         }
     }
     if speak_enabled && !spoken.is_empty() {
+        // Final guard: intent text must never reach TTS, whatever path the
+        // reply took to get here.
+        let spoken = if is_machine_token_reply(&normalize_spoken_candidate(strip_say_prefix(&spoken))) {
+            eprintln!("[LIVE] machine token suppressed before TTS: {:?}", spoken.chars().take(60).collect::<String>());
+            daemon_log("[LIVE] machine token suppressed before TTS");
+            "I heard you, but I don't have an answer yet.".to_string()
+        } else {
+            spoken.clone()
+        };
         // Use LFM3-Omni's own female voice (not macOS say fallback)
         let _speak_guard = SPEAK_LOCK.lock().unwrap();
         let speech_payload = format!(r#"{{"model":"lfm3-omni:latest","input":{},"voice":"female-american-english"}}"#, json_quote(&spoken));
@@ -4185,8 +4246,9 @@ fn live_ear_thread(stream_lock: Arc<Mutex<UnixStream>>, speak_enabled: bool, _vo
             // at segment end), never over TTS, max 2 per utterance.
             if let Ok(elapsed) = ms_s.trim().parse::<u64>() {
                 let owner_face = debounced_stig_label() == 1;
-                // Playback truth is PLAYING_CHILD, not the mute timer.
-                if speak_enabled && !ear_input_blocked() && backchannel_due(elapsed, bc_played, bc_last_elapsed, owner_face, tts_playing_now()) {
+                // Playback truth is PLAYING_CHILD plus the 600 ms tail —
+                // not the mute timer, which can expire mid-playback.
+                if speak_enabled && !ear_input_blocked() && backchannel_due(elapsed, bc_played, bc_last_elapsed, owner_face, playback_active_now()) {
                     bc_played += 1;
                     bc_last_elapsed = Some(elapsed);
                     // Per-utterance rotation: first cue is always cue 1.
@@ -4266,7 +4328,7 @@ fn live_ear_thread(stream_lock: Arc<Mutex<UnixStream>>, speak_enabled: bool, _vo
             // proven otherwise. Holding and processing it was the self-talk
             // loop; drop it unless a verified owner barge or a wake word in
             // the transcript claims it for a human.
-            if is_echo_segment(tts_playing_now(), LAST_TTS_END_MS.load(Ordering::Relaxed), now_millis()) {
+            if playback_active_now() {
                 let wake = !owner_voice_verified
                     && whisper_transcribe(&wav_path)
                         .map(|t| ear_gate_check(Some(&t)).0)
@@ -8400,20 +8462,30 @@ fn main() {
             // typed question answered with MUTATE: must be retried as
             // speech — otherwise it was wrapped below into a literal
             // spoken "MUTATE: ..." or silenced into an unrelated drawing.
-            if let Some(intent) = clean_cmd.strip_prefix("MUTATE:").or_else(|| clean_cmd.strip_prefix("mutate:")) {
-                let intent = intent.trim().to_string();
-                if is_visual_request(&goal) {
-                    if !intent.is_empty() && !LOOP_ACTIVE.load(Ordering::Relaxed) {
+            let (speech_part, intent_part) = split_mutate_directive(&clean_cmd);
+            if let Some(intent) = intent_part {
+                let intent = intent.to_string();
+                let speech_owned = speech_part.to_string();
+                if speech_owned.is_empty() {
+                    if is_visual_request(&goal) {
+                        if !intent.is_empty() && !LOOP_ACTIVE.load(Ordering::Relaxed) {
+                            let _ = compile_mutation_intent(&intent, &stream_lock);
+                        }
+                        println!("[CORTEX] MUTATE intent applied for visual typed goal; confirmation spoken");
+                        clean_cmd = "say MUTATION APPLIED".to_string();
+                    } else {
+                        println!("[CORTEX] MUTATE rejected for non-visual typed goal {:?}; retrying as speech", intent);
+                        daemon_log(&format!("[CORTEX] MUTATE rejected for non-visual typed goal; retrying as speech"));
+                        let spoken_retry = retry_as_spoken(&current_model, &goal, &situation)
+                            .unwrap_or_else(|| "I heard you, but I don't have an answer yet.".to_string());
+                        clean_cmd = format!("say {}", spoken_retry.replace('\n', " "));
+                    }
+                } else {
+                    if is_visual_request(&goal) && !intent.is_empty() && !LOOP_ACTIVE.load(Ordering::Relaxed) {
                         let _ = compile_mutation_intent(&intent, &stream_lock);
                     }
-                    println!("[CORTEX] MUTATE intent applied for visual typed goal; confirmation spoken");
-                    clean_cmd = "say MUTATION APPLIED".to_string();
-                } else {
-                    println!("[CORTEX] MUTATE rejected for non-visual typed goal {:?}; retrying as speech", intent);
-                    daemon_log(&format!("[CORTEX] MUTATE rejected for non-visual typed goal; retrying as speech"));
-                    let spoken_retry = retry_as_spoken(&current_model, &goal, &situation)
-                        .unwrap_or_else(|| "I heard you, but I don't have an answer yet.".to_string());
-                    clean_cmd = format!("say {}", spoken_retry.replace('\n', " "));
+                    println!("[CORTEX] speech kept, MUTATE intent {} (visual={})", if is_visual_request(&goal) { "compiled" } else { "ignored" }, is_visual_request(&goal));
+                    clean_cmd = format!("say {}", strip_say_prefix(&speech_owned).replace('\n', " "));
                 }
             }
             if !clean_cmd.starts_with("say ") && !clean_cmd.starts_with("jit ") && !clean_cmd.starts_with("patch ") && !clean_cmd.starts_with("save ")
@@ -8464,6 +8536,11 @@ fn main() {
                     };
                     println!("[VOICE-GUARD] unverified hearing claim replaced -> {}", clean_cmd);
                 }
+            }
+            // Final guard: intent/machine tokens must never reach TTS.
+            if is_machine_token_reply(&normalize_spoken_candidate(strip_say_prefix(&clean_cmd))) {
+                eprintln!("[CORTEX] machine token suppressed before TTS: {:?}", clean_cmd.chars().take(60).collect::<String>());
+                clean_cmd = "say I heard you, but I don't have an answer yet.".to_string();
             }
             println!("[CORTEX] ({:.2}s) -> {}", dt, clean_cmd);
             // Rust-only live pixel diagnostic: push timing/echo state to Ring-0.
@@ -9095,11 +9172,19 @@ mod barge_in_tests {
         let child = sleeper().expect("sleep spawns");
         if let Ok(mut g) = PLAYING_CHILD.lock() { *g = Some(child); }
         assert!(tts_playing_now());
-        assert!(!backchannel_due(5_000, 0, None, true, tts_playing_now()), "cue fired over playback");
+        assert!(playback_active_now(), "registered child must read as playback");
+        assert!(!backchannel_due(5_000, 0, None, true, playback_active_now()), "cue fired over playback");
         if let Ok(mut g) = PLAYING_CHILD.lock() {
             if let Some(mut c) = g.take() { let _ = c.kill(); let _ = c.wait(); }
         }
         assert!(!tts_playing_now());
+        // Tail: just-ended playback still suppresses cues for 600 ms, then clears.
+        LAST_TTS_END_MS.store(now_millis(), Ordering::Relaxed);
+        assert!(playback_active_now(), "echo tail must suppress cues");
+        assert!(!backchannel_due(5_000, 0, None, true, playback_active_now()));
+        LAST_TTS_END_MS.store(now_millis() - 10_000, Ordering::Relaxed);
+        assert!(!playback_active_now());
+        LAST_TTS_END_MS.store(0, Ordering::Relaxed);
     }
 
     #[test]
@@ -9323,6 +9408,28 @@ mod mutate_policy_tests {
         // Multi-byte first character must not panic the byte-slice check.
         assert_eq!(strip_say_prefix("éclair please"), "éclair please");
         assert_eq!(strip_say_prefix("say say again"), "say again");
+    }
+
+    #[test]
+    fn mutate_directive_splits_anywhere() {
+        // The logged leak: speech first, directive appended.
+        assert_eq!(
+            split_mutate_directive("Hello there. MUTATE: fly_hover_curious"),
+            ("Hello there.", Some("fly_hover_curious"))
+        );
+        assert_eq!(
+            split_mutate_directive("I just want to talk to you, that's all. MUTATE: fly_hover_curious"),
+            ("I just want to talk to you, that's all.", Some("fly_hover_curious"))
+        );
+        // Directive only -> empty speech (retry path upstream).
+        assert_eq!(split_mutate_directive("MUTATE: x_y"), ("", Some("x_y")));
+        assert_eq!(split_mutate_directive("mutate: x_y"), ("", Some("x_y")));
+        // Case-insensitive, mid-sentence.
+        assert_eq!(split_mutate_directive("Hi. mutate: do_thing"), ("Hi.", Some("do_thing")));
+        // No directive -> trimmed whole reply.
+        assert_eq!(split_mutate_directive("  Hello.  "), ("Hello.", None));
+        // Multi-byte speech before the directive must slice safely.
+        assert_eq!(split_mutate_directive("éclair. MUTATE: x_y"), ("éclair.", Some("x_y")));
     }
 }
 
