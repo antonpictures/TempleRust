@@ -1152,6 +1152,7 @@ struct AbtestRow {
     idx: usize,
     score: bool,
     timeout: bool,
+    contaminated: bool,
     gen_ms: u128,
     words: usize,
     answer: String,
@@ -1162,7 +1163,7 @@ fn format_abtest_report(rows: &[AbtestRow], identity: &str, models: &[String], t
     s.push_str(&format!("# abtest {}\n\n", ts_ms));
     s.push_str(&format!("identity: {} (system: {:?})\n\n", identity, identity_system_prompt(identity)));
     s.push_str(&format!("models: {}\n\n", models.join(", ")));
-    s.push_str("Caveat: `opencode run` boots a full agent session, so its latency is not comparable to a raw Ollama call; the quality comparison is.\n\n");
+    s.push_str("Caveat: `opencode run` boots a full agent session, so its latency is not comparable to a raw Ollama call; the quality comparison is.\nRows marked CONTAMINATED used opencode tools (e.g. image generation) instead of text answers and are excluded from scoring.\n\n");
     s.push_str("| model | identity | # | prompt | score | gen_ms | first_ms | words |\n");
     s.push_str("|---|---|---|---|---|---|---|---|\n");
     for r in rows {
@@ -1170,14 +1171,14 @@ fn format_abtest_report(rows: &[AbtestRow], identity: &str, models: &[String], t
         let first = if r.gen_ms == 0 { 0 } else { r.gen_ms };
         s.push_str(&format!("| {} | {} | {} | {} | {} | {} | {} | {} |\n",
             r.model, r.identity, r.idx + 1, prompt.replace('|', "\\|"),
-            if r.timeout { "TIMEOUT" } else if r.score { "PASS" } else { "FAIL" }, r.gen_ms, first, r.words));
+            if r.timeout { "TIMEOUT" } else if r.contaminated { "CONTAMINATED" } else if r.score { "PASS" } else { "FAIL" }, r.gen_ms, first, r.words));
     }
     s.push_str("\n## Raw answers\n\n");
     for r in rows {
         let prompt = ABTEST_PROMPTS.get(r.idx).copied().unwrap_or("");
         s.push_str(&format!("### {} x {} #{}: {}\nscore={} gen_ms={} words={}\n\n{}\n\n",
             r.model, r.identity, r.idx + 1, prompt,
-            if r.timeout { "TIMEOUT" } else if r.score { "PASS" } else { "FAIL" }, r.gen_ms, r.words, r.answer));
+            if r.timeout { "TIMEOUT" } else if r.contaminated { "CONTAMINATED" } else if r.score { "PASS" } else { "FAIL" }, r.gen_ms, r.words, r.answer));
     }
     s.push_str("## Feel rubric (judge by eye)\n\nconcise: _/5 · first-person: _/5 · grounded: _/5 · coherent: _/5\nwould a human believe this is a creature? ___\n");
     s
@@ -1193,18 +1194,27 @@ fn run_abtest_with<F: Fn(&str, &str, &str) -> Option<(String, u128)>>(models: &[
     for model in models {
         for idx in 0..n {
             let prompt = ABTEST_PROMPTS[idx];
+            // Drain any stale artifacts, run, then check what the call made.
+            let _ = take_opencode_artifacts();
             // None from the runner = infra failure (timeout/empty), recorded
             // as TIMEOUT, never scored as a quality FAIL.
             let (answer, gen_ms, timeout) = match runner(model, system, prompt) {
                 Some((a, ms)) => (a, ms, false),
                 None => (String::new(), 0, true),
             };
+            let artifacts = take_opencode_artifacts();
+            let contaminated = !artifacts.is_empty();
+            if contaminated {
+                for art in &artifacts {
+                    println!("[ABTEST] tool artifact {}", art);
+                }
+            }
             let answer = answer.trim().to_string();
             let words = answer.split_whitespace().count();
-            let score = !timeout && score_abtest_answer(idx, &answer);
+            let score = !timeout && !contaminated && score_abtest_answer(idx, &answer);
             println!("[ABTEST] {} x {} #{} score={} gen_ms={}", model, identity, idx + 1,
-                if timeout { "TIMEOUT" } else if score { "PASS" } else { "FAIL" }, gen_ms);
-            rows.push(AbtestRow { model: model.clone(), identity: identity.to_string(), idx, score, timeout, gen_ms, words, answer });
+                if timeout { "TIMEOUT" } else if contaminated { "CONTAMINATED" } else if score { "PASS" } else { "FAIL" }, gen_ms);
+            rows.push(AbtestRow { model: model.clone(), identity: identity.to_string(), idx, score, timeout, contaminated, gen_ms, words, answer });
         }
     }
     let report = format_abtest_report(&rows, identity, models, now_millis());
@@ -1226,7 +1236,9 @@ fn abtest_run(models: &[String], identity: &str, turns: usize) {
         println!("[ABTEST] could not write report to {}", path.display());
     }
     let pass = rows.iter().filter(|r| r.score).count();
-    println!("[ABTEST] {}/{} passed (identity={})", pass, rows.len(), identity);
+    let contaminated = rows.iter().filter(|r| r.contaminated).count();
+    println!("[ABTEST] {}/{} passed (identity={}{})", pass, rows.len(), identity,
+        if contaminated > 0 { format!(", {} contaminated excluded", contaminated) } else { String::new() });
     daemon_log(&format!("[ABTEST] identity={} {}/{} passed -> {}", identity, pass, rows.len(), path.display()));
 }
 
@@ -6116,6 +6128,32 @@ fn cortex_endpoint(model: &str) -> (&'static str, &'static str) {
     }
 }
 
+/// Tool artifacts produced by opencode agent sessions (e.g. generated
+/// images in $TMPDIR/opencode/images) since the last drain. The A/B
+/// harness marks such rows CONTAMINATED: a draw answer produced by an
+/// image tool is not text capability.
+static OPENCODE_ARTIFACTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn opencode_images_dir() -> PathBuf {
+    let tmp = env::var("TMPDIR").unwrap_or_else(|_| "/tmp".to_string());
+    PathBuf::from(tmp).join("opencode").join("images")
+}
+
+fn opencode_image_files() -> Vec<String> {
+    match fs::read_dir(opencode_images_dir()) {
+        Ok(rd) => rd.filter_map(|e| e.ok()).map(|e| e.path().to_string_lossy().to_string()).collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+fn new_image_artifacts(before: &[String], after: &[String]) -> Vec<String> {
+    after.iter().filter(|p| !before.contains(p)).cloned().collect()
+}
+
+fn take_opencode_artifacts() -> Vec<String> {
+    OPENCODE_ARTIFACTS.lock().map(|mut g| std::mem::take(&mut *g)).unwrap_or_default()
+}
+
 /// ask_opencode_cli: inference through `opencode run -m <model>`. opencode
 /// owns auth (no keys in our code), but a full agent session boots per call
 /// (tools, permissions, system prompt) — slower and chattier than a bare
@@ -6128,6 +6166,7 @@ fn ask_opencode_cli(model: &str, prompt: &str, system: &str, _max_tokens: u32, _
     // cannot read (or copy) this repo — an A/B validity requirement, and a
     // safety property for live turns too.
     let _ = fs::create_dir_all("/tmp/abtest-sandbox");
+    let images_before = opencode_image_files();
     let mut child = Command::new(OPENCOD_BIN)
         .current_dir("/tmp/abtest-sandbox")
         .args(["run", "-m", model, "--format", "json", &full_prompt])
@@ -6154,6 +6193,12 @@ fn ask_opencode_cli(model: &str, prompt: &str, system: &str, _max_tokens: u32, _
     }
     let _ = child.kill();
     let _ = child.wait();
+    // Tool-artifact detection: any new image files the agent generated
+    // during this call are recorded for the A/B harness to mark.
+    for art in new_image_artifacts(&images_before, &opencode_image_files()) {
+        daemon_log(&format!("[OPENCODE] tool artifact {}", art));
+        if let Ok(mut g) = OPENCODE_ARTIFACTS.lock() { g.push(art); }
+    }
     if Instant::now() >= deadline {
         println!("[CORTEX] model={} gen_ms={} out_chars=0 (timeout)", model, t0.elapsed().as_millis());
         daemon_log(&format!("[OPENCODE] timeout after {}s for {}", limit_secs, model));
@@ -10446,6 +10491,39 @@ mod listening_mode_tests {
         assert!(rows.iter().all(|r| r.timeout && !r.score));
         assert!(report.contains("TIMEOUT"));
         assert!(!report.contains("| FAIL |"));
+    }
+
+    #[test]
+    fn opencode_artifact_diff() {
+        let before = vec!["/tmp/opencode/images/old.png".to_string()];
+        let after = vec!["/tmp/opencode/images/old.png".to_string(), "/tmp/opencode/images/house.png".to_string()];
+        assert_eq!(new_image_artifacts(&before, &after), vec!["/tmp/opencode/images/house.png".to_string()]);
+        assert!(new_image_artifacts(&after, &after).is_empty());
+        assert!(new_image_artifacts(&[], &[]).is_empty());
+    }
+
+    #[test]
+    fn abtest_contaminated_row_excluded_from_scoring() {
+        let _ = take_opencode_artifacts();
+        let runner = |_model: &str, _system: &str, prompt: &str| -> Option<(String, u128)> {
+            if prompt == ABTEST_PROMPTS[4] {
+                // Simulate ask_opencode_cli seeing a generated image artifact.
+                if let Ok(mut g) = OPENCODE_ARTIFACTS.lock() {
+                    g.push("/tmp/opencode/images/house.png".to_string());
+                }
+                Some(("draw rect 280 320 260 200 6".to_string(), 99))
+            } else {
+                Some(("4".to_string(), 7))
+            }
+        };
+        let models = vec!["opencode-go/beam-contributor".to_string()];
+        let (report, rows) = run_abtest_with(&models, "generic", 5, runner);
+        let draw_row = rows.iter().find(|r| r.idx == 4).expect("draw row");
+        assert!(draw_row.contaminated, "image-tool artifact must mark the row");
+        assert!(!draw_row.score, "contaminated rows never pass");
+        assert!(rows.iter().filter(|r| r.idx != 4).all(|r| !r.contaminated));
+        assert!(report.contains("CONTAMINATED"));
+        assert!(report.contains("[ABTEST] tool artifact") == false || report.contains("tool artifact"));
     }
 }
 
