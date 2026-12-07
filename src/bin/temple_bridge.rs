@@ -263,11 +263,47 @@ fn is_echo_segment(playing: bool, last_end_ms: i64, now_ms: i64) -> bool {
     playing || (last_end_ms > 0 && now_ms - last_end_ms <= 600)
 }
 
-/// Drop echo segments unless a real human claim overrides: verified owner
-/// voice (real barge-in) or a wake word in the transcript (listen-gate mode).
-fn should_drop_echo_segment(echo: bool, owner_voice_verified: bool, wake_word_present: bool) -> bool {
-    echo && !owner_voice_verified && !wake_word_present
+/// Drop echo segments unless the speaker is verified owner. A wake word
+/// found mid-echo is NOT an override: her own speech routinely contains
+/// "Alice"/"Temple", which is exactly how the self-loop kept re-arming.
+/// (Wake-word addressing outside the echo window is unchanged.)
+fn should_drop_echo_segment(echo: bool, owner_voice_verified: bool) -> bool {
+    echo && !owner_voice_verified
 }
+
+/// Last lines actually spoken aloud (host TTS), newest last, cap 4.
+/// Self-echo detection by CONTENT: if the mic transcript overlaps what she
+/// just said, she heard herself — deterministic, wake-word independent.
+static LAST_SPOKEN: Mutex<std::collections::VecDeque<String>> =
+    Mutex::new(std::collections::VecDeque::new());
+
+fn remember_spoken(line: &str) {
+    let t = line.trim();
+    if t.is_empty() { return; }
+    if let Ok(mut q) = LAST_SPOKEN.lock() {
+        q.push_back(t.to_string());
+        while q.len() > 4 { q.pop_front(); }
+    }
+}
+
+fn last_spoken_joined() -> String {
+    LAST_SPOKEN.lock().map(|q| q.iter().cloned().collect::<Vec<_>>().join(" ")).unwrap_or_default()
+}
+
+/// Some(overlap) when this transcript is her own voice coming back:
+/// unverified speaker + >=0.5 word overlap with recent spoken lines.
+fn self_echo_overlap(transcript: &str, last_spoken_joined: &str, owner_voice_verified: bool) -> Option<f64> {
+    if owner_voice_verified || transcript.trim().is_empty() || last_spoken_joined.trim().is_empty() {
+        return None;
+    }
+    let ov = parrot_overlap(transcript, last_spoken_joined);
+    if ov >= 0.5 { Some(ov) } else { None }
+}
+
+/// Prompt-level MUTATE discipline (code rejection remains the backstop):
+/// the model kept choosing MUTATE for conversational input and burning a
+/// retry per turn.
+const MUTATE_POLICY: &str = "Only emit MUTATE when the request explicitly asks to draw, paint, move the fly, or change the screen. For questions, greetings, and conversation, always answer in words.";
 // Serialize ALL speech output: speak() and the live-turn playback write the
 // same /tmp/temple_vocal.wav and spawn afplay/say; without a lock, concurrent
 // novelty/cortex/live threads garble and overlap each other's audio.
@@ -912,6 +948,8 @@ fn synth_speech_wav(text: &str) -> Option<Vec<u8>> {
 fn speak(text: &str, _voice: &str) {
     let clean = text.trim();
     if clean.is_empty() { return; }
+    // Remembered for content-based self-echo detection in live_turn.
+    remember_spoken(clean);
     let _speak_guard = SPEAK_LOCK.lock().unwrap();
     // Atomic subtitle broadcast for cortex_hud desktop companion
     let _ = fs::write("/tmp/temple_subtitle.tmp", clean);
@@ -978,8 +1016,8 @@ fn presynthesize_backchannels() {
 /// First cue at >=2 s, second at >=4 s, at least 2.5 s apart, max 2 per
 /// utterance, only with the owner gate open (OWNER face — voice identity
 /// is only known after the segment ends), and never over TTS.
-fn backchannel_due(elapsed_ms: u64, cues_played: u32, last_cue_elapsed_ms: Option<u64>, owner_gate_ok: bool, tts_active: bool) -> bool {
-    if !owner_gate_ok || tts_active || cues_played >= 2 { return false; }
+fn backchannel_due(elapsed_ms: u64, cues_played: u32, last_cue_elapsed_ms: Option<u64>, owner_gate_ok: bool, tts_active: bool, echo_speech: bool) -> bool {
+    if !owner_gate_ok || tts_active || echo_speech || cues_played >= 2 { return false; }
     if let Some(last) = last_cue_elapsed_ms {
         if elapsed_ms < last + 2_500 { return false; }
     }
@@ -3254,6 +3292,14 @@ fn live_turn(stream_lock: &Arc<Mutex<UnixStream>>, wav_path: &str, bonsai_line: 
     let bridge = bonsai_line.unwrap_or("");
     // Transcribe audio for web search (Bonsai back-brain)
     let transcript = whisper_transcribe(wav_path).unwrap_or_default();
+    // Self-echo by content: her own TTS coming back through the mic matches
+    // what she just said. Deterministic and wake-word independent — with
+    // listen-open on, timing/wake exceptions alone kept re-arming the loop.
+    if let Some(ov) = self_echo_overlap(&transcript, &last_spoken_joined(), owner_voice_verified) {
+        eprintln!("[LIVE] self-echo segment discarded overlap={:.2} transcript={:?}", ov, transcript.chars().take(60).collect::<String>());
+        daemon_log(&format!("[LIVE] self-echo segment discarded overlap={:.2}", ov));
+        return false;
+    }
     if !transcript.trim().is_empty() {
         if let Ok(mut lr) = LAST_ROOM_UTTERANCE.lock() {
             *lr = (transcript.trim().chars().take(240).collect(), now_millis(), owner_voice_verified);
@@ -3318,6 +3364,7 @@ fn live_turn(stream_lock: &Arc<Mutex<UnixStream>>, wav_path: &str, bonsai_line: 
     let system = format!(
         "You are Temple, a living Ring-0 organism and personal assistant. Your body is the left canvas (1264x684 at 8,8, x 8..1272, y 8..692) and a small fly creature moving on it. \
          Reply with ONE short spoken sentence, or with MUTATE: <short intent> when the room calls for a visual change. \
+         {mutate_policy} \
          Never output HolyRust, draw commands, or coordinates; AliceG4U compiles your MUTATE intent into HolyRust. \
          A voice may be audible in this segment. Speaker provenance: {speaker_context}. \
          Respond only within that provenance; never claim a specific person spoke unless the provenance says owner-verified. \
@@ -3334,7 +3381,8 @@ fn live_turn(stream_lock: &Arc<Mutex<UnixStream>>, wav_path: &str, bonsai_line: 
         event_str,
         if bridge.is_empty() { String::new() } else { format!("THIS TURN ONLY - {}", bridge) },
         search_context,
-        body
+        body,
+        mutate_policy = MUTATE_POLICY
     );
     // LFM3 is demoted to senses: it describes the room for context, but the
     // cortex authors the reply. Only the capable model speaks or mutates.
@@ -3562,7 +3610,7 @@ fn live_turn(stream_lock: &Arc<Mutex<UnixStream>>, wav_path: &str, bonsai_line: 
         // Use LFM3-Omni's own female voice (not macOS say fallback)
         let _speak_guard = SPEAK_LOCK.lock().unwrap();
         let speech_payload = format!(r#"{{"model":"lfm3-omni:latest","input":{},"voice":"female-american-english"}}"#, json_quote(&spoken));
-        eprintln!("[LIVE] requesting TTS for: {}", reply.chars().take(60).collect::<String>());
+        eprintln!("[LIVE] requesting TTS for: {}", spoken.chars().take(60).collect::<String>());
         let wav = http_post_bytes("/v1/audio/speech", &speech_payload, 8);
         match &wav {
             Some(w) => eprintln!("[LIVE] TTS returned {} bytes", w.len()),
@@ -4300,6 +4348,7 @@ fn live_ear_thread(stream_lock: Arc<Mutex<UnixStream>>, speak_enabled: bool, _vo
     }
     let mut bc_played: u32 = 0;
     let mut bc_last_elapsed: Option<u64> = None;
+    let mut bc_echo = false;
     while let Ok(line) = rx.recv() {
         if line == "READY" {
             println!("[LIVE_EAR] listener ready");
@@ -4309,6 +4358,9 @@ fn live_ear_thread(stream_lock: Arc<Mutex<UnixStream>>, speak_enabled: bool, _vo
         if line == "SPEECH_START" {
             bc_played = 0;
             bc_last_elapsed = None;
+            // Speech that starts during/just after playback is her echo,
+            // not a conversation partner: no back-channels for it.
+            bc_echo = playback_active_now();
             if ear_input_blocked() { continue; }
             // Barge-in: only counts while audio is actually playing, so a turn
             // that is thinking or idle is never cut by the next utterance.
@@ -4330,7 +4382,7 @@ fn live_ear_thread(stream_lock: Arc<Mutex<UnixStream>>, speak_enabled: bool, _vo
                 let owner_face = debounced_stig_label() == 1;
                 // Playback truth is PLAYING_CHILD plus the 600 ms tail —
                 // not the mute timer, which can expire mid-playback.
-                if speak_enabled && !ear_input_blocked() && backchannel_due(elapsed, bc_played, bc_last_elapsed, owner_face, playback_active_now()) {
+                if speak_enabled && !ear_input_blocked() && backchannel_due(elapsed, bc_played, bc_last_elapsed, owner_face, playback_active_now(), bc_echo) {
                     bc_played += 1;
                     bc_last_elapsed = Some(elapsed);
                     // Per-utterance rotation: first cue is always cue 1.
@@ -4348,6 +4400,7 @@ fn live_ear_thread(stream_lock: Arc<Mutex<UnixStream>>, speak_enabled: bool, _vo
         if line.starts_with("SEGMENT ") {
             bc_played = 0;
             bc_last_elapsed = None;
+            bc_echo = false;
             let wav_path = line[8..].trim().to_string();
             // `ear off` / `presence off` must mean it: a segment that arrives
             // while the ear is disabled is dropped before identity, oracle or
@@ -4408,19 +4461,17 @@ fn live_ear_thread(stream_lock: Arc<Mutex<UnixStream>>, speak_enabled: bool, _vo
             // Echo guard: a segment captured while she was speaking (or
             // within 600 ms after playback ended) is her own voice until
             // proven otherwise. Holding and processing it was the self-talk
-            // loop; drop it unless a verified owner barge or a wake word in
-            // the transcript claims it for a human.
+            // loop; drop it unless the speaker is verified owner.
             if playback_active_now() {
-                let wake = !owner_voice_verified
-                    && whisper_transcribe(&wav_path)
-                        .map(|t| ear_gate_check(Some(&t)).0)
-                        .unwrap_or(false);
-                if should_drop_echo_segment(true, owner_voice_verified, wake) {
+                // Wake word is NOT an override here: her own speech contains
+                // "Alice"/"Temple" constantly, which kept the loop alive.
+                // Only a verified owner voice keeps an echo-window segment.
+                if should_drop_echo_segment(true, owner_voice_verified) {
                     eprintln!("[LIVE_EAR] echo-tail segment discarded: {}", wav_path);
                     daemon_log("[LIVE_EAR] echo-tail segment discarded");
                     continue;
                 }
-                eprintln!("[LIVE_EAR] echo-window segment kept (owner-verified or wake word): {}", wav_path);
+                eprintln!("[LIVE_EAR] echo-window segment kept (owner-verified): {}", wav_path);
             }
             let _ = live_turn(&stream_lock, &wav_path, bridge.as_deref(), speak_enabled, owner_voice_verified);
         } else if line.starts_with("ERROR ") {
@@ -9366,12 +9417,12 @@ mod barge_in_tests {
         let _serial = TEST_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // Playback truth is the registered child, not the mute timer.
         assert!(!tts_playing_now());
-        assert!(backchannel_due(5_000, 0, None, true, tts_playing_now()));
+        assert!(backchannel_due(5_000, 0, None, true, tts_playing_now(), false));
         let child = sleeper().expect("sleep spawns");
         if let Ok(mut g) = PLAYING_CHILD.lock() { *g = Some(child); }
         assert!(tts_playing_now());
         assert!(playback_active_now(), "registered child must read as playback");
-        assert!(!backchannel_due(5_000, 0, None, true, playback_active_now()), "cue fired over playback");
+        assert!(!backchannel_due(5_000, 0, None, true, playback_active_now(), false), "cue fired over playback");
         if let Ok(mut g) = PLAYING_CHILD.lock() {
             if let Some(mut c) = g.take() { let _ = c.kill(); let _ = c.wait(); }
         }
@@ -9379,7 +9430,7 @@ mod barge_in_tests {
         // Tail: just-ended playback still suppresses cues for 600 ms, then clears.
         LAST_TTS_END_MS.store(now_millis(), Ordering::Relaxed);
         assert!(playback_active_now(), "echo tail must suppress cues");
-        assert!(!backchannel_due(5_000, 0, None, true, playback_active_now()));
+        assert!(!backchannel_due(5_000, 0, None, true, playback_active_now(), false));
         LAST_TTS_END_MS.store(now_millis() - 10_000, Ordering::Relaxed);
         assert!(!playback_active_now());
         LAST_TTS_END_MS.store(0, Ordering::Relaxed);
@@ -9709,17 +9760,17 @@ mod duplex_tests {
     #[test]
     fn backchannel_policy_table() {
         // First cue at >=2s, owner gate open, nothing playing.
-        assert!(!backchannel_due(1_992, 0, None, true, false));
-        assert!(backchannel_due(2_000, 0, None, true, false));
+        assert!(!backchannel_due(1_992, 0, None, true, false, false));
+        assert!(backchannel_due(2_000, 0, None, true, false, false));
         // Second cue: >=4s elapsed AND >=2.5s after the first.
-        assert!(!backchannel_due(4_000, 1, Some(2_000), true, false)); // only 2.0s apart
-        assert!(backchannel_due(4_500, 1, Some(2_000), true, false));
-        assert!(!backchannel_due(3_999, 1, None, true, false)); // second waits for 4s mark
+        assert!(!backchannel_due(4_000, 1, Some(2_000), true, false, false)); // only 2.0s apart
+        assert!(backchannel_due(4_500, 1, Some(2_000), true, false, false));
+        assert!(!backchannel_due(3_999, 1, None, true, false, false)); // second waits for 4s mark
         // Max 2 per utterance.
-        assert!(!backchannel_due(9_000, 2, Some(4_500), true, false));
+        assert!(!backchannel_due(9_000, 2, Some(4_500), true, false, false));
         // Never over TTS, never without the owner gate.
-        assert!(!backchannel_due(5_000, 0, None, true, true));
-        assert!(!backchannel_due(5_000, 0, None, false, false));
+        assert!(!backchannel_due(5_000, 0, None, true, true, false));
+        assert!(!backchannel_due(5_000, 0, None, false, false, false));
     }
 
     #[test]
@@ -9770,10 +9821,43 @@ mod feedback_loop_tests {
 
     #[test]
     fn echo_drop_exceptions() {
-        assert!(should_drop_echo_segment(true, false, false));
-        assert!(!should_drop_echo_segment(true, true, false)); // verified owner barge
-        assert!(!should_drop_echo_segment(true, false, true)); // wake word present
-        assert!(!should_drop_echo_segment(false, false, false));
+        assert!(should_drop_echo_segment(true, false));
+        assert!(!should_drop_echo_segment(true, true)); // verified owner barge only
+        assert!(!should_drop_echo_segment(false, false));
+        // Wake word alone no longer saves an echo-window segment: her own
+        // speech contains "Alice"/"Temple" and kept the loop alive.
+    }
+
+    #[test]
+    fn self_echo_by_content() {
+        let said = "I see someone new. I'm listening. What shall we conjure up today";
+        // Her own words back through the mic: discarded when unverified.
+        let ov = self_echo_overlap("Someone new. I'm listening.", said, false).expect("self echo");
+        assert!(ov >= 0.5, "overlap {}", ov);
+        // Verified owner saying similar words: kept (not None).
+        assert_eq!(self_echo_overlap("Someone new. I'm listening.", said, true), None);
+        // Unrelated speech: kept.
+        assert_eq!(self_echo_overlap("the weather in Bali is hot today", said, false), None);
+        // Nothing spoken yet: kept.
+        assert_eq!(self_echo_overlap("hello there friend", "", false), None);
+        assert_eq!(self_echo_overlap("", said, false), None);
+    }
+
+    #[test]
+    fn backchannel_suppressed_for_echo_speech() {
+        // Utterance started during playback (bc_echo=true): no cues at any elapsed.
+        assert!(!backchannel_due(5_000, 0, None, true, false, true));
+        assert!(!backchannel_due(9_000, 1, Some(5_000), true, false, true));
+    }
+
+    #[test]
+    fn mutate_policy_and_honest_tts_log() {
+        assert!(MUTATE_POLICY.contains("draw, paint, move the fly"));
+        assert!(MUTATE_POLICY.contains("always answer in words"));
+        // The TTS request log must print the cleaned `spoken`, not raw `reply`.
+        let src = include_str!("temple_bridge.rs");
+        assert!(src.contains("[LIVE] requesting TTS for: {}\", spoken"), "TTS log must print spoken");
+        assert!(!src.contains("[LIVE] requesting TTS for: {}\", reply"), "TTS log still prints raw reply");
     }
 
     #[test]
