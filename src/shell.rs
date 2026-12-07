@@ -105,8 +105,14 @@ fn poker_command(rest: &str) {
         if let Ok(s) = core::str::from_utf8(&line[..n]) { console::puts(s); console::puts("\n"); }
     }
     render_poker();
-    // One machine-readable receipt per command: the bridge mirrors it so the
-    // cortex prompt can carry the real table (phase, money, exact hand).
+    poker_receipt();
+}
+
+/// One machine-readable table receipt: the bridge mirrors it so the cortex
+/// prompt carries the real table (phase, money, exact hand, holds, last
+/// revealed card). Also emitted by `creature status` while body=poker, so
+/// the bridge learns the table without a poker command.
+fn poker_receipt() {
     serial::puts("[POKER] phase=");
     with_poker(|p| {
         serial::puts(match p.phase {
@@ -1735,6 +1741,11 @@ fn exec(line: &str) {
                 console::puts("creature: unknown command\n");
             } else {
                 console::puts("creature: ok\n");
+            }
+            // Status while the table is the body also reports the table, so
+            // the bridge can validate poker ops against a real phase.
+            if cmd.trim() == "creature status" && crate::creature::body() == crate::creature::BODY_POKER {
+                poker_receipt();
             }
             // Entering poker draws the table; leaving erases it so the next
             // body starts clean instead of over old cards.

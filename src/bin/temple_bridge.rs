@@ -2417,7 +2417,7 @@ const TABLE_POLICY: &str = "You are the voice of the table. Report only what BOD
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum TableIntent {
-    Deal, Draw, Hold(Vec<usize>), Cash, Double,
+    Deal, Draw, Hold(Vec<usize>), Cash, Double, Next,
     GambleRed, GambleBlack, BetUp, BetDown, BetMax,
 }
 
@@ -2459,6 +2459,10 @@ fn parse_table_intent(text: &str, m: &PokerMirror) -> Option<TableIntent> {
     let t = text.trim().trim_end_matches(['.', '!', '?']).trim().to_lowercase();
     match t.as_str() {
         "deal" | "new hand" | "hit me" | "deal me in" => return Some(TableIntent::Deal),
+        // One autonomous step of whatever the table needs next: deal, draw,
+        // double-or-cash prompt, then bank.
+        "keep playing" | "keep playing poker" | "play poker" | "play on"
+        | "continue" | "next" => return Some(TableIntent::Next),
         "draw" | "replace" => return Some(TableIntent::Draw),
         "cash" | "cash out" | "collect" => return Some(TableIntent::Cash),
         "double" | "double it" | "let it ride" => return Some(TableIntent::Double),
@@ -2505,6 +2509,7 @@ fn table_intent_ops(intent: &TableIntent, m: &PokerMirror) -> Vec<String> {
         TableIntent::Deal => vec!["poker deal".to_string()],
         TableIntent::Draw => vec!["poker draw".to_string()],
         TableIntent::Cash => vec!["poker cash".to_string()],
+        TableIntent::Next => vec!["poker next".to_string()],
         TableIntent::GambleRed => vec!["poker gamble red".to_string()],
         TableIntent::GambleBlack => vec!["poker gamble black".to_string()],
         TableIntent::BetUp => vec!["poker bet up".to_string()],
@@ -2641,7 +2646,10 @@ fn say_line_and_speak(stream_lock: &Arc<Mutex<UnixStream>>, line: &str, speak_en
 /// enforces the same rules; this is what keeps the model from wasting a turn
 /// on `poker draw` while it is still betting.
 fn poker_op_legal(op: &str, m: Option<&PokerMirror>) -> bool {
-    let Some(m) = m else { return false; };
+    // No table state yet (bridge just started, body=poker): the kernel owns
+    // the table and already validates every op, so forward instead of
+    // judging blind. Only a parsed phase lets the bridge reject.
+    let Some(m) = m else { return true; };
     let toks: Vec<&str> = op.split_whitespace().collect();
     match toks.as_slice() {
         ["poker", "deal"] => m.phase != "dealt" && m.bet > 0 && m.credits >= m.bet,
@@ -9301,6 +9309,15 @@ fn main() {
     // Persistent VLookup: re-inject stored biometric means into the RAM-only
     // ring-0 vault so a fresh QEMU boot already knows George.
     vault_replay(&stream_lock);
+
+    // Seed the body mirrors once: `creature status` reports kind/body/hue/
+    // phase and, while body=poker, the table receipt too. Without this the
+    // first poker op of a session would be judged against an unknown table.
+    {
+        let out = stig_send(&stream_lock, "creature status");
+        sync_fractal_from_kernel_output(&out);
+        daemon_log(&format!("[BODY] startup state: {}", body_state_one_line()));
+    }
     if !test_mode {
         // The visual body and the kernel-enforced JIT lease come alive with
         // the organism. Gates run with TEMPLE_TEST_MODE and stay unaffected.
@@ -13078,7 +13095,12 @@ mod listening_mode_tests {
         assert!(!poker_op_legal("poker gamble red", Some(&drawn)), "gamble needs the gamble phase");
         let gamble = PokerMirror { phase: "gamble".into(), ..drawn.clone() };
         assert!(poker_op_legal("poker gamble black", Some(&gamble)));
-        assert!(!poker_op_legal("poker draw", None), "no mirrored table, no action");
+        // No table state yet: forward, the kernel is the source of truth.
+        assert!(poker_op_legal("poker draw", None), "unknown phase must forward");
+        assert!(poker_op_legal("poker next", None), "unknown phase must forward");
+        // A parsed phase still lets the bridge reject provably illegal ops.
+        assert!(!poker_op_legal("poker draw", Some(&betting)));
+        assert!(poker_op_legal("poker draw", Some(&dealt)));
         assert!(poker_op_legal("poker bet up", Some(&betting)), "bet is legal while betting");
         assert!(!poker_op_legal("poker bet up", Some(&dealt)), "bet is not legal after the deal");
         // A poker op can never carry cards, a deck or a win amount: the
@@ -13113,6 +13135,9 @@ mod listening_mode_tests {
         assert_eq!(parse_table_intent("hit me", &m), Some(TableIntent::Deal));
         assert_eq!(parse_table_intent("draw", &m), Some(TableIntent::Draw));
         assert_eq!(parse_table_intent("cash out", &m), Some(TableIntent::Cash));
+        assert_eq!(parse_table_intent("keep playing poker", &m), Some(TableIntent::Next));
+        assert_eq!(parse_table_intent("Continue.", &m), Some(TableIntent::Next));
+        assert_eq!(table_intent_ops(&TableIntent::Next, &m), vec!["poker next".to_string()]);
         assert_eq!(parse_table_intent("double it", &m), Some(TableIntent::Double));
         assert_eq!(parse_table_intent("red", &m), Some(TableIntent::GambleRed));
         assert_eq!(parse_table_intent("black.", &m), Some(TableIntent::GambleBlack));

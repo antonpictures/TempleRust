@@ -99,7 +99,9 @@ fn held_winning_and_suit_colours() {
     assert_eq!(card_rects.len(), 5);
     assert_eq!(card_rects[0].4, 14, "held card outlined YELLOW");
     assert_eq!(card_rects[1].4, 10, "winning card outlined LIGHT_GREEN");
-    assert_eq!(card_rects[2].4, 11, "plain card outlined LIGHT_CYAN");
+    // Plain cards carry their suit colour: half the deck is red.
+    assert_eq!(card_rects[2].4, 12, "plain red card outlined LIGHT_RED");
+    assert_eq!(card_rects[3].4, 7, "plain black card outlined LIGHT_GRAY");
     // Rank/suit glyph colours per card: red suits LIGHT_RED, black LIGHT_GRAY.
     let reds = r.texts.iter().filter(|t| t.3 == 12).count();
     let blacks = r.texts.iter().filter(|t| t.3 == 7).count();

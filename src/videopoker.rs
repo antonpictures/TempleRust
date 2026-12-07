@@ -469,14 +469,17 @@ pub fn render(p: &Poker, c: &mut impl PokerCanvas) {
 
     for i in 0..N_CARDS {
         let x = card_x(i);
-        let outline = if p.winning[i] { 10 } else if p.held[i] { 14 } else { 11 };
-        c.rect(x, CARD_Y, CARD_W, CARD_H, outline);
         let card = p.hand[i];
-        let col = if card.is_red() { 12 } else { 7 };
+        // Half the deck is red (hearts and diamonds): the outline carries the
+        // suit colour, except when held (YELLOW) or winning (LIGHT_GREEN)
+        // must stand out. Rank and suit glyphs use the same suit colour.
+        let suit_col = if card.is_red() { 12 } else { 7 };
+        let outline = if p.winning[i] { 10 } else if p.held[i] { 14 } else { suit_col };
+        c.rect(x, CARD_Y, CARD_W, CARD_H, outline);
         let r = [card.rank_char()];
         let s = [card.suit_char()];
-        if let Ok(t) = core::str::from_utf8(&r) { c.text(x + CARD_W / 2 - 8, CARD_Y + 30, t, col); }
-        if let Ok(t) = core::str::from_utf8(&s) { c.text(x + CARD_W / 2 - 8, CARD_Y + 80, t, col); }
+        if let Ok(t) = core::str::from_utf8(&r) { c.text(x + CARD_W / 2 - 8, CARD_Y + 30, t, suit_col); }
+        if let Ok(t) = core::str::from_utf8(&s) { c.text(x + CARD_W / 2 - 8, CARD_Y + 80, t, suit_col); }
     }
 
     if p.phase == Phase::Gamble {
