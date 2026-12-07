@@ -123,21 +123,110 @@ fn speech_probability(frame: &[f32]) -> f32 {
     (0.65 * e_score + 0.2 * s_score + 0.15 * z_score) as f32
 }
 
-/// Python live_ear callback gain/auto-normalize, verbatim math.
-fn condition(frame: &[f32], gain: f64) -> Vec<f32> {
-    let mut audio: Vec<f32> = frame.iter().map(|&x| (x as f64 * gain) as f32).collect();
-    let sum_sq: f64 = audio.iter().map(|&x| (x as f64) * (x as f64)).sum();
-    let rms = (sum_sq / audio.len() as f64).sqrt();
-    if rms > 0.0 && rms < 0.05 {
-        let mul = 0.1 / rms.max(1e-6);
-        for x in &mut audio {
-            *x = ((*x as f64) * mul).clamp(-1.0, 1.0) as f32;
+/// --- Noise-floor gate -----------------------------------------------------
+/// Python live_ear callback gain/auto-normalize, verbatim math, plus a gate:
+/// a gained frame under 0.05 RMS used to be boosted to exactly 0.1 RMS, which
+/// pins the energy score in `speech_probability` at 1.0 — so steady room
+/// noise alone cleared the VAD start threshold (0.65 weight) forever, and
+/// every utterance ran into the 250-frame (8 s) cap
+/// (128000-sample, RMS=0.1000 segments). Now a running noise floor is tracked
+/// from the gained RMS and normalization is skipped while the frame sits
+/// within `NOISE_FLOOR_FACTOR`x of that floor; real speech above the floor
+/// still gets the full boost to 0.1. `TEMPLE_LIVE_NOISE_FLOOR_FACTOR=0`
+/// disables the gate (pre-fix behaviour) for A/B debugging.
+const NORMALIZE_BELOW_RMS: f64 = 0.05;
+const NORMALIZE_TARGET_RMS: f64 = 0.1;
+const NOISE_FLOOR_FACTOR_DEFAULT: f64 = 2.0;
+/// Frames before the gate engages. Kept below the segmenter's default
+/// start_frames (4) so even boosted warm-up noise can never open an
+/// utterance on its own; 3x512 samples is already a stable RMS estimate
+/// for stationary room noise.
+const NOISE_FLOOR_WARMUP_FRAMES: usize = 3;
+/// Only learn the floor from frames at most this far above it; louder frames
+/// are speech/transients and must not drag the floor up behind them.
+const NOISE_FLOOR_TRACK_MAX_FACTOR: f64 = 3.0;
+const NOISE_FLOOR_ALPHA_DOWN: f64 = 0.1;
+/// Slow upward adaptation (~200 frames): a genuinely louder room is learned
+/// in seconds, a speech burst is not learned at all (alpha is this small and
+/// learning is frozen outright while in speech).
+const NOISE_FLOOR_ALPHA_UP: f64 = 0.01;
+/// Effective floor never drops below this: boosting -60 dBFS hiss up to
+/// 0.1 RMS is exactly the flood this gate exists to stop.
+const NOISE_FLOOR_MIN_EPS: f64 = 1e-3;
+/// At-floor frames are room noise by definition (SNR < ~6 dB, unintelligible
+/// to STT anyway), so cap their speech probability below the VAD end
+/// threshold regardless of the un-boosted level. Guarantees at-floor audio
+/// neither opens an utterance nor extends one.
+const MAX_PROB_AT_NOISE_FLOOR: f32 = 0.30;
+
+struct Conditioned {
+    audio: Vec<f32>,
+    at_noise_floor: bool,
+}
+
+struct Conditioner {
+    noise_floor: Option<f64>,
+    seen: usize,
+    factor: f64,
+}
+
+impl Conditioner {
+    fn new() -> Self {
+        Self {
+            noise_floor: None,
+            seen: 0,
+            factor: env_f64("TEMPLE_LIVE_NOISE_FLOOR_FACTOR", NOISE_FLOOR_FACTOR_DEFAULT),
         }
     }
-    for x in &mut audio {
-        *x = (*x).clamp(-1.0, 1.0);
+
+    fn noise_floor(&self) -> Option<f64> {
+        self.noise_floor
     }
-    audio
+
+    fn effective_floor(&self) -> f64 {
+        self.noise_floor.unwrap_or(0.0).max(NOISE_FLOOR_MIN_EPS)
+    }
+
+    fn condition(&mut self, frame: &[f32], gain: f64, in_speech: bool) -> Conditioned {
+        let mut audio: Vec<f32> = frame.iter().map(|&x| (x as f64 * gain) as f32).collect();
+        if audio.is_empty() {
+            return Conditioned { audio, at_noise_floor: false };
+        }
+        let sum_sq: f64 = audio.iter().map(|&x| (x as f64) * (x as f64)).sum();
+        let rms = (sum_sq / audio.len() as f64).sqrt();
+
+        let at_noise_floor = self.factor > 0.0
+            && self.seen >= NOISE_FLOOR_WARMUP_FRAMES
+            && rms <= self.factor * self.effective_floor();
+        self.seen += 1;
+        if !in_speech {
+            self.update_floor(rms);
+        }
+
+        if !at_noise_floor && rms > 0.0 && rms < NORMALIZE_BELOW_RMS {
+            let mul = NORMALIZE_TARGET_RMS / rms.max(1e-6);
+            for x in &mut audio {
+                *x = ((*x as f64) * mul).clamp(-1.0, 1.0) as f32;
+            }
+        }
+        for x in &mut audio {
+            *x = (*x).clamp(-1.0, 1.0);
+        }
+        Conditioned { audio, at_noise_floor }
+    }
+
+    fn update_floor(&mut self, rms: f64) {
+        match self.noise_floor {
+            None => self.noise_floor = Some(rms.max(1e-6)),
+            Some(f) => {
+                let eff = f.max(1e-6);
+                if rms <= NOISE_FLOOR_TRACK_MAX_FACTOR * eff {
+                    let alpha = if rms < f { NOISE_FLOOR_ALPHA_DOWN } else { NOISE_FLOOR_ALPHA_UP };
+                    self.noise_floor = Some(f * (1.0 - alpha) + rms * alpha);
+                }
+            }
+        }
+    }
 }
 
 fn write_wav(path: &str, samples: &[f32], sr: u32) -> Result<(), String> {
@@ -299,6 +388,8 @@ fn live(source: &mut FrameSource, frames: Option<usize>, gain: f64, guarded_at_s
 
     let mut seg = vad_segment::VadSegmenter::new(vad_segment::VadConfig::default());
     seg.guarded = guarded_at_start;
+    let mut conditioner = Conditioner::new();
+    let mut in_speech = false;
     let mut windowed = vec![0.0f32; WINDOW];
     let mut seg_counter = 0usize;
     let mut rms_counter = 0usize;
@@ -310,16 +401,26 @@ fn live(source: &mut FrameSource, frames: Option<usize>, gain: f64, guarded_at_s
         if frame.len() != FRAME { break; }
         count += 1;
 
-        let audio = condition(&frame, gain);
+        // Floor frozen while in speech so the talker's own level can never
+        // be learned as "noise" and then gated out mid-utterance.
+        let conditioned = conditioner.condition(&frame, gain, in_speech);
+        let audio = conditioned.audio;
         rms_counter += 1;
         if rms_counter % 31 == 0 {
             let sum: f64 = audio.iter().map(|&x| (x as f64) * (x as f64)).sum();
-            eprintln!("[LIVE_EAR] mic RMS={:.4} gain={}", (sum / FRAME as f64).sqrt(), gain);
+            eprintln!(
+                "[LIVE_EAR] mic RMS={:.4} gain={} noise_floor={:.4}",
+                (sum / FRAME as f64).sqrt(), gain,
+                conditioner.noise_floor().unwrap_or(0.0)
+            );
         }
 
         windowed.copy_within(FRAME..WINDOW, 0);
         windowed[CONTEXT..].copy_from_slice(&audio);
-        let prob = speech_probability(&windowed[CONTEXT..]);
+        let mut prob = speech_probability(&windowed[CONTEXT..]);
+        if conditioned.at_noise_floor {
+            prob = prob.min(MAX_PROB_AT_NOISE_FLOOR);
+        }
 
         let file_guarded = !ignore_guard_file && std::path::Path::new("/tmp/temple-live-guarded").exists();
         if file_guarded {
@@ -330,14 +431,17 @@ fn live(source: &mut FrameSource, frames: Option<usize>, gain: f64, guarded_at_s
 
         match seg.push(&audio, prob) {
             Some(vad_segment::VadEvent::Start) => {
+                in_speech = true;
                 eprintln!("[LIVE_EAR] speech start");
                 println!("SPEECH_START");
                 let _ = std::io::stdout().flush();
             }
             Some(vad_segment::VadEvent::Misfire) => {
+                in_speech = false;
                 eprintln!("[LIVE_EAR] misfire (too short)");
             }
             Some(vad_segment::VadEvent::End { samples }) => {
+                in_speech = false;
                 seg_counter += 1;
                 let path = format!("/tmp/temple-live-utterance-{}.wav", seg_counter);
                 match write_wav(&path, &samples, SR) {
@@ -444,14 +548,103 @@ mod tests {
         std::fs::remove_file(p).unwrap();
     }
 
+    fn rms_of(samples: &[f32]) -> f64 {
+        let sum: f64 = samples.iter().map(|&x| (x as f64) * (x as f64)).sum();
+        (sum / samples.len() as f64).sqrt()
+    }
+
     #[test]
     fn conditioner_matches_python_math() {
+        // First frames: floor not yet warmed up, so the verbatim Python
+        // auto-normalize still applies — 0.001 * gain 8 must land on 0.1.
         let frame = vec![0.001f32; FRAME];
-        let out = condition(&frame, 8.0);
-        let sum: f64 = out.iter().map(|&x| (x as f64) * (x as f64)).sum();
-        let rms = (sum / FRAME as f64).sqrt();
+        let mut c = Conditioner::new();
+        let out = c.condition(&frame, 8.0, false);
+        assert!(!out.at_noise_floor);
+        let rms = rms_of(&out.audio);
         assert!((rms - 0.1).abs() < 1e-3, "auto-normalize target 0.1, got {}", rms);
-        assert!(out.iter().all(|&x| x <= 1.0 && x >= -1.0));
+        assert!(out.audio.iter().all(|&x| x <= 1.0 && x >= -1.0));
+    }
+
+    #[test]
+    fn conditioner_skips_boost_at_noise_floor() {
+        // Steady room noise: gained RMS 0.008. Once the floor is learned the
+        // boost must stop — this is the RMS=0.1000 flood from the bug report.
+        let frame = vec![0.001f32; FRAME];
+        let mut c = Conditioner::new();
+        let mut last = c.condition(&frame, 8.0, false);
+        for _ in 0..24 {
+            last = c.condition(&frame, 8.0, false);
+        }
+        assert!(last.at_noise_floor, "steady noise should reach the floor gate");
+        let rms = rms_of(&last.audio);
+        assert!(rms < 0.02, "at-floor frame must not be boosted to 0.1, got {}", rms);
+        let floor = c.noise_floor().expect("floor learned");
+        assert!((floor - 0.008).abs() < 0.002, "floor should track gained noise, got {}", floor);
+    }
+
+    #[test]
+    fn conditioner_still_boosts_quiet_speech_above_floor() {
+        let mut c = Conditioner::new();
+        let room = vec![0.001f32; FRAME]; // gained RMS 0.008
+        for _ in 0..16 { let _ = c.condition(&room, 8.0, false); }
+        // Quiet speech above 2x floor but under the 0.05 normalize ceiling:
+        // gained RMS 0.03 -> still boosted to the 0.1 target, not gated.
+        let speech = tone(0.03 * std::f64::consts::SQRT_2 as f32 / 8.0);
+        let out = c.condition(&speech, 8.0, false);
+        assert!(!out.at_noise_floor, "speech above 2x floor must not be gated");
+        let rms = rms_of(&out.audio);
+        assert!((rms - 0.1).abs() < 0.01, "quiet speech should normalize to 0.1, got {}", rms);
+    }
+
+    #[test]
+    fn conditioner_floor_not_dragged_up_by_loud_speech() {
+        let mut c = Conditioner::new();
+        let room = vec![0.001f32; FRAME];
+        for _ in 0..16 { let _ = c.condition(&room, 8.0, false); }
+        let floor_before = c.noise_floor().unwrap();
+        let loud = tone(0.3);
+        for _ in 0..16 { let _ = c.condition(&loud, 8.0, false); }
+        let floor_after = c.noise_floor().unwrap();
+        assert!(
+            floor_after < floor_before * 1.5,
+            "loud speech dragged floor {} -> {}",
+            floor_before, floor_after
+        );
+    }
+
+    #[test]
+    fn room_noise_no_longer_floods_segmenter() {
+        // Deterministic white noise at room level (gained RMS ~0.01). Before
+        // the gate it was boosted to RMS 0.1, prob pinned >=0.65, and the
+        // segmenter emitted a capped 128000-sample segment every 8 s.
+        let mut state: u32 = 0x1234_5678;
+        let next_noise = |state: &mut u32| -> Vec<f32> {
+            (0..FRAME).map(|_| {
+                *state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                let u = ((*state >> 16) & 0x7fff) as f32 / 32767.0; // 0..1
+                (u * 2.0 - 1.0) * 0.002
+            }).collect()
+        };
+        let mut c = Conditioner::new();
+        let mut seg = vad_segment::VadSegmenter::new(vad_segment::VadConfig::default());
+        for _ in 0..600 {
+            let frame = next_noise(&mut state);
+            let conditioned = c.condition(&frame, 8.0, false);
+            let mut prob = speech_probability(&conditioned.audio);
+            if conditioned.at_noise_floor {
+                prob = prob.min(MAX_PROB_AT_NOISE_FLOOR);
+            }
+            match seg.push(&conditioned.audio, prob) {
+                Some(vad_segment::VadEvent::Start) => {
+                    panic!("room noise opened an utterance at the noise floor");
+                }
+                Some(vad_segment::VadEvent::End { samples }) => {
+                    panic!("room noise emitted a {}-sample segment", samples.len());
+                }
+                _ => {}
+            }
+        }
     }
 
     #[test]

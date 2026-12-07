@@ -187,14 +187,19 @@ static EAR_ENABLED: AtomicBool = AtomicBool::new(true);
 static BARGE_SEQ: AtomicU64 = AtomicU64::new(0);
 /// Handle to the currently playing audio child, if any.
 static PLAYING_CHILD: Mutex<Option<Child>> = Mutex::new(None);
-/// Whether voice barge-in is enabled. Defaults on; `TEMPLE_BARGE_IN=0` disables.
-static BARGE_ENABLED: AtomicBool = AtomicBool::new(true);
+/// Whether voice barge-in is enabled. Off by default: through built-in
+/// speakers the creature hears itself and would cut its own replies.
+/// `TEMPLE_BARGE_IN=1` enables it (reliable with headphones).
+static BARGE_ENABLED: AtomicBool = AtomicBool::new(false);
 /// `listen loop`: keep hearing and processing turns until toggled off.
 static LISTEN_LOOP: AtomicBool = AtomicBool::new(false);
 /// Owner-only gate for the listen loop. Off by default: running the loop on
 /// TV/room audio is deliberate fuzzing ("let the world operate it, watch the
 /// results"). `listen gate` turns it on when the owner wants a protected loop.
 static LISTEN_GATE: AtomicBool = AtomicBool::new(false);
+/// `listen open`: accept any speech as addressed, with no wake word. Off by
+/// default; the owner turns it on when they want the room to talk to the body.
+static LISTEN_OPEN: AtomicBool = AtomicBool::new(false);
 static CORTEX_BUSY: AtomicBool = AtomicBool::new(false);
 static OLLAMA_IN_FLIGHT: Mutex<()> = Mutex::new(());
 static HIPPOCAMPUS_ENABLED: AtomicBool = AtomicBool::new(false);
@@ -831,6 +836,19 @@ fn play_cancellable(spawn: impl FnOnce() -> Option<Child>) -> bool {
     completed
 }
 
+/// Real duration of a RIFF wav in ms, from its own header (sample rate,
+/// channels, bits). The old estimate assumed 48 kHz mono, but the voice is
+/// 24 kHz stereo 16-bit, so the mute window expired halfway through a reply
+/// and the creature captured its own tail as a new utterance.
+fn wav_duration_ms(wav: &[u8]) -> i64 {
+    if wav.len() < 44 { return 0; }
+    let sr = u32::from_le_bytes([wav[24], wav[25], wav[26], wav[27]]).max(1) as i64;
+    let ch = u16::from_le_bytes([wav[22], wav[23]]).max(1) as i64;
+    let bits = (u16::from_le_bytes([wav[34], wav[35]]) as i64 / 8).max(1);
+    let data = (wav.len() as i64 - 44).max(0);
+    (data * 1000) / (sr * ch * bits)
+}
+
 /// The single voice of the organism: LFM3-Omni's native 24 kHz speech.
 fn speak(text: &str, _voice: &str) {
     let clean = text.trim();
@@ -852,8 +870,9 @@ fn speak(text: &str, _voice: &str) {
             let data = ((wav.len() - 44) as u32).to_le_bytes();
             wav[4..8].copy_from_slice(&riff);
             wav[40..44].copy_from_slice(&data);
-            let pcm = (wav.len() - 44) as i64;
-            let ms = (pcm * 1000) / 48_000 + 350;
+            // Header-derived duration plus an echo tail: the mic hears the
+            // speakers after playback ends, and that tail was being captured.
+            let ms = wav_duration_ms(&wav) + 700;
             TTS_MUTE_UNTIL_MS.store(now_millis() + ms, Ordering::Relaxed);
             let _ = fs::write("/tmp/temple_vocal.wav", &wav);
             let completed = play_cancellable(|| {
@@ -2457,12 +2476,12 @@ fn last_json_string(s: &str, key: &str) -> Option<String> {
 }
 
 /// LFM3-Omni hears the raw WAV directly (no Whisper/TTS chain).
-/// Returns IGNORE / SAY: ... / THINK: ...
+/// Returns IGNORE or THINK: ... - it is awareness, not a mouth.
 fn omni_reflex(wav_path: &str, state: &str) -> Option<String> {
     let wav = fs::read(wav_path).ok()?;
     let b64 = base64_encode(&wav);
     let payload = format!(
-        r#"{{"model":"lfm3-omni:latest","stream":false,"messages":[{{"role":"system","content":"You are Temple, a living Ring-0 organism. Reply with EXACTLY one line: IGNORE, SAY: <short spoken reflex>, or THINK: <request needing world knowledge>. Background TV and non-addressed speech is IGNORE."}},{{"role":"user","content":[{{"type":"text","text":{}}},{{"type":"input_audio","input_audio":{{"data":{},"format":"wav"}}}}]}}]}}"#,
+        r#"{{"model":"lfm3-omni:latest","stream":false,"messages":[{{"role":"system","content":"You are the awareness layer of a Ring-0 organism. You do not speak. Reply with EXACTLY one line: IGNORE, or THINK: <request needing world knowledge>. Background TV and non-addressed speech is IGNORE."}},{{"role":"user","content":[{{"type":"text","text":{}}},{{"type":"input_audio","input_audio":{{"data":{},"format":"wav"}}}}]}}]}}"#,
         json_quote(state), json_quote(&b64)
     );
     let out = http_post_json("/api/chat", &payload, 12)?;
@@ -2473,8 +2492,8 @@ fn omni_reflex_turn(
     stream_lock: &Arc<Mutex<UnixStream>>,
     reason: &str,
     scratch: [i64; 8],
-    speak_enabled: bool,
-    voice: &str,
+    _speak_enabled: bool,
+    _voice: &str,
 ) -> bool {
     if is_tts_muted() { return false; }
     let wav = "/tmp/temple-ear-reflex.wav";
@@ -2488,19 +2507,6 @@ fn omni_reflex_turn(
     let reply = reply.trim();
     if reply.eq_ignore_ascii_case("IGNORE") {
         println!("[OMNI] IGNORE background audio");
-        return true;
-    }
-    if let Some(words) = reply.strip_prefix("SAY:").or_else(|| reply.strip_prefix("say:")) {
-        let words = words.trim();
-        let cmd = format!("say {}", words.replace('\n', " "));
-        let (ok, _) = exorcist_validate(&cmd);
-        if !ok { return false; }
-        if let Ok(mut s) = stream_lock.lock() {
-            let _ = writeln!(s, "{}", cmd);
-            let _ = s.flush();
-        }
-        if speak_enabled { speak(words, voice); }
-        println!("[OMNI] SAY {}", words);
         return true;
     }
     if let Some(words) = reply.strip_prefix("THINK:").or_else(|| reply.strip_prefix("think:")) {
@@ -2734,7 +2740,6 @@ fn parrot_overlap(reply: &str, transcript: &str) -> f64 {
 fn live_turn(stream_lock: &Arc<Mutex<UnixStream>>, wav_path: &str, bonsai_line: Option<&str>, speak_enabled: bool, owner_voice_verified: bool) -> bool {
     if is_tts_muted() { return false; }
     let wav = match std::fs::read(wav_path) { Ok(w) => w, Err(_) => return false };
-    let b64 = base64_encode(&wav);
     let state = format!("label={} see={} hear={} absent={}",
         STIG_LABEL.load(Ordering::Relaxed),
         current_masked_state().see,
@@ -2753,7 +2758,13 @@ fn live_turn(stream_lock: &Arc<Mutex<UnixStream>>, wav_path: &str, bonsai_line: 
     // as provenance, but by itself it does not bypass the wake-word gate; this
     // is the same law the novelty ear gate enforces. Otherwise the segment is
     // ambient audio (TV, music, another speaker) and is only recorded above.
-    let (wake_ok, wake_word) = ear_gate_check(if transcript.is_empty() { None } else { Some(&transcript) });
+    let (wake_ok, wake_word) = if LISTEN_OPEN.load(Ordering::Relaxed) {
+        // Open ear: the owner asked for un-gated listening, so any speech is
+        // addressed. Provenance still records whether the voiceprint matched.
+        (true, Some("OPEN".to_string()))
+    } else {
+        ear_gate_check(if transcript.is_empty() { None } else { Some(&transcript) })
+    };
     if !wake_ok {
         // Background audio (TV/room): store silently. Nothing is painted and
         // nothing is spoken unless an LLM explicitly emits a mutation.
@@ -2819,15 +2830,17 @@ fn live_turn(stream_lock: &Arc<Mutex<UnixStream>>, wav_path: &str, bonsai_line: 
         search_context,
         body
     );
-    let payload = format!(
-        r#"{{"model":"lfm3-omni:latest","stream":false,"messages":[{{"role":"system","content":{}}},{{"role":"user","content":[{{"type":"text","text":{}}},{{"type":"input_audio","input_audio":{{"data":{},"format":"wav"}}}}]}}]}}"#,
-        json_quote(&system), json_quote(&state), json_quote(&b64)
-    );
-    let out = match http_post_json("/v1/chat/completions", &payload, 15) { Some(o) => o, None => return false };
-    // Extract content from OpenAI-format response
-    let text = last_json_string(&out, "content").unwrap_or_default();
+    // LFM3 is demoted to senses: it describes the room for context, but the
+    // cortex authors the reply. Only the capable model speaks or mutates.
+    let cortex = CURRENT_CORTEX.lock().map(|c| c.clone()).unwrap_or_default();
+    let user_prompt = format!("{}\nHeard (Whisper transcript): {}", state, transcript);
+    let (turn_tokens, turn_timeout) = turn_limits(&transcript);
+    let Some(text) = ask_ollama_turn(&cortex, &user_prompt, &system, turn_tokens, turn_timeout) else {
+        eprintln!("[LIVE] cortex did not respond");
+        return false;
+    };
     let reply = text.trim();
-    eprintln!("[LIVE] LFM3 raw response: {:?}", reply.chars().take(100).collect::<String>());
+    eprintln!("[LIVE] cortex raw response: {:?}", reply.chars().take(100).collect::<String>());
 
     // LFM3 is mouth only - no draw commands from LFM3. Bonsai handles drawing.
     let mut spoken = reply.to_string();
@@ -2845,7 +2858,9 @@ fn live_turn(stream_lock: &Arc<Mutex<UnixStream>>, wav_path: &str, bonsai_line: 
     // own words back sounds like agreement and feeds the echo loop.
     if !spoken.is_empty() && !transcript.is_empty() {
         let ov = parrot_overlap(&spoken, &transcript);
-        if ov >= 0.70 {
+        // 0.70 silenced legitimate answers that merely reused the question's
+        // words. Only a near-verbatim echo feeds the loop and gets muted.
+        if ov >= 0.95 {
             eprintln!("[LIVE] parrot guard: reply overlaps transcript {:.2}; suppressing speech (draw only)", ov);
             daemon_log(&format!("[LIVE] parrot guard overlap={:.2}; speech suppressed", ov));
             spoken = String::new();
@@ -2983,8 +2998,7 @@ fn live_turn(stream_lock: &Arc<Mutex<UnixStream>>, wav_path: &str, bonsai_line: 
                 let data = ((w.len() - 44) as u32).to_le_bytes();
                 w[4..8].copy_from_slice(&riff);
                 w[40..44].copy_from_slice(&data);
-                let pcm = (w.len() - 44) as i64;
-                let ms = (pcm * 1000) / 48_000 + 350;
+                let ms = wav_duration_ms(&w) + 700;
                 TTS_MUTE_UNTIL_MS.store(now_millis() + ms, Ordering::Relaxed);
                 let _ = std::fs::write("/tmp/temple_vocal.wav", &w);
                 eprintln!("[LIVE] wrote /tmp/temple_vocal.wav ({} bytes)", w.len());
@@ -3667,7 +3681,7 @@ fn stigmergy_console_cmd(goal: &str, stream_lock: &Arc<Mutex<UnixStream>>) {
 /// Live ear thread: spawns the compiled live_ear binary (continuous VAD
 /// listener) and processes utterance segments by calling live_turn.
 /// Also manages Bonsai bridge lines.
-fn live_ear_thread(stream_lock: Arc<Mutex<UnixStream>>, speak_enabled: bool, voice: String) {
+fn live_ear_thread(stream_lock: Arc<Mutex<UnixStream>>, speak_enabled: bool, _voice: String) {
     let tool = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target").join("debug").join("live_ear");
     if !tool.exists() {
         eprintln!("[LIVE_EAR] missing target/debug/live_ear (cargo build --bin live_ear)");
@@ -3745,16 +3759,17 @@ fn live_ear_thread(stream_lock: Arc<Mutex<UnixStream>>, speak_enabled: bool, voi
             if voice_id_enabled() {
                 if let Some((matches, dist, thr)) = voice_identity(Some(&wav_path)) {
                     if !matches {
-                        eprintln!("[LIVE] voice mismatch (dist={:.3} thr={:.3}) — ignoring", dist, thr);
+                        eprintln!("[LIVE] voice mismatch (dist={:.3} thr={:.3}) — unverified, not ignored", dist, thr);
                         daemon_log(&format!("[LIVE] voice mismatch dist={:.3} thr={:.3}", dist, thr));
-                        let lbl = debounced_stig_label();
-                        if lbl != 1 && lbl != 3 {
-                            let _ = stranger_oracle(&stream_lock, &wav_path, speak_enabled, &voice);
-                        }
-                        continue;
+                        // Keep the segment: live_turn still requires a wake word
+                        // for unverified audio, so the owner can be heard while
+                        // a stale voiceprint is recalibrated. The stranger
+                        // oracle is no longer fired automatically here - it
+                        // spoke religious passages over TV audio, unasked.
+                    } else {
+                        owner_voice_verified = true;
+                        eprintln!("[LIVE] voice match (dist={:.3} thr={:.3})", dist, thr);
                     }
-                    owner_voice_verified = true;
-                    eprintln!("[LIVE] voice match (dist={:.3} thr={:.3})", dist, thr);
                 }
             }
             // No profile / identity check unavailable (voice_identity -> None):
@@ -5939,10 +5954,10 @@ fn main() {
     println!("=== TempleRust Native Host Bridge (Rust) ===");
     let args: Vec<String> = env::args().collect();
     let speak_enabled = args.iter().any(|a| a == "--speak");
-    // Voice barge-in is on unless explicitly disabled (headphones are the
-    // reliable case; built-in speakers may occasionally self-interrupt).
-    if env::var("TEMPLE_BARGE_IN").map(|v| v == "0").unwrap_or(false) {
-        BARGE_ENABLED.store(false, Ordering::Relaxed);
+    // Voice barge-in is opt-in: without headphones the speaker output trips
+    // the VAD and the creature cuts its own replies.
+    if env::var("TEMPLE_BARGE_IN").map(|v| v == "1").unwrap_or(false) {
+        BARGE_ENABLED.store(true, Ordering::Relaxed);
     }
     let voice = env::var("TEMPLE_VOICE").unwrap_or_else(|_| "Reed".into());
     let mut current_model = env::var("TEMPLE_LLM_MODEL").unwrap_or_else(|_| "AliceG4U:latest".into());
@@ -5964,7 +5979,10 @@ fn main() {
     let ear_gate = env::var("TEMPLE_EAR_GATE").map(|v| v == "1").unwrap_or(!test_mode);
     EAR_GATE_ENABLED.store(ear_gate, Ordering::Relaxed);
     let profile_present = voiceprint_path().exists();
-    let voice_id = (env::var("TEMPLE_VOICE_ID").map(|v| v == "1").unwrap_or(false) || voice_stub() || profile_present)
+    // Voice identity is opt-in. A stored profile alone no longer turns it on:
+    // a stale enrollment silently rejects the owner's own voice (measured
+    // 3.5-5.6 vs a 1.2 threshold). TEMPLE_VOICE_ID=1 enables matching.
+    let voice_id = (env::var("TEMPLE_VOICE_ID").map(|v| v == "1").unwrap_or(false) || voice_stub())
         && (!test_mode || voice_stub());
     VOICE_ID_ENABLED.store(voice_id, Ordering::Relaxed);
     println!("[EAR] identity gate={} (wake word TEMPLE/GEORGE/ALICE or PTT)", ear_gate);
@@ -6365,6 +6383,16 @@ fn main() {
                 "off"
             });
             daemon_log(&format!("[LISTEN] loop {}", if on { "on" } else { "off" }));
+            continue;
+        }
+
+        // listen open: accept any speech as addressed (no wake word). The
+        // owner turns this on when the room should talk to the body directly.
+        if goal_lower == "listen open" {
+            let on = !LISTEN_OPEN.load(Ordering::Relaxed);
+            LISTEN_OPEN.store(on, Ordering::Relaxed);
+            println!("[LISTEN] open {}", if on { "on - any speech is addressed (no wake word)" } else { "off - wake word TEMPLE/GEORGE/ALICE required" });
+            daemon_log(&format!("[LISTEN] open {}", if on { "on" } else { "off" }));
             continue;
         }
 
@@ -8458,6 +8486,7 @@ mod barge_in_tests {
         let ok = play_cancellable(sleeper);
         t.join().ok();
         assert!(!ok, "barged playback must report interruption");
+        BARGE_ENABLED.store(false, Ordering::Relaxed);
         assert!(t0.elapsed() < Duration::from_secs(3), "took {:?}", t0.elapsed());
         assert!(PLAYING_CHILD.lock().unwrap().is_none(), "handle not reaped");
         assert!(BARGE_SEQ.load(Ordering::Relaxed) > before);
@@ -8480,7 +8509,6 @@ mod barge_in_tests {
         t.join().ok();
         assert!(ok, "barge disabled must not interrupt");
         assert!(t0.elapsed() >= Duration::from_millis(400));
-        BARGE_ENABLED.store(true, Ordering::Relaxed);
     }
 
     #[test]
@@ -8599,5 +8627,16 @@ mod presence_wiring_tests {
         let deflect = body.find("deflect_reason").expect("live_turn has no deflection");
         let search = body.find("web_search(&transcript)").expect("live_turn has no web search");
         assert!(deflect < search, "live_turn searches the web before deflecting");
+    }
+}
+
+#[cfg(test)]
+mod open_ear_tests {
+    use super::*;
+
+    #[test]
+    fn open_ear_state_is_a_toggle_with_a_honest_default() {
+        // Default is closed: the wake word is required.
+        assert!(!LISTEN_OPEN.load(Ordering::Relaxed));
     }
 }
