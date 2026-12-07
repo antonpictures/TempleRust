@@ -184,7 +184,7 @@ packs deterministically. `cargo kernel` is an alias for the first command.
 
 Nightly drift record: the packer toolchain is floating nightly (no
 date-pinned dist release exists to pin), so record it at every reseal —
-at the `d4b870a7…` seal it was `rustc 1.102.0-nightly (c82ce1563 2026-11-27)`
+at the `063a6db7…` seal it was `rustc 1.102.0-nightly (c82ce1563 2026-11-27)`
 (`rustc +nightly --version`); the same string is carried in both manifests
 as `nightly_packer_toolchain`. If a rebuild produces a different image,
 check this first: nightly moved → reseal deliberately, don't re-litigate
@@ -193,7 +193,7 @@ determinism.
 Expected Milestone 5 release image SHA-256 (JIT-rendered `varoom` + 2 KiB JIT slots + telemetry + games):
 
 ```
-d4b870a796265761013795111ec6135e1e302c83b985229500256b4c6640154e  target/temple-rust.img  (hermetic creature reset; supersedes e6261fca… gaze/idle reset)
+063a6db77ce8efae19aacc91438f18367b10de1907695ddc32d23694dc11469a  target/temple-rust.img  (status bar STRANGER→LISTENING; supersedes d4b870a7… hermetic creature reset)
 
 Historical anchors: r18 = 8809678b0416576619b15d50f193c2645dddf0ac49453f2c85359aaace2b4b92,
 r17 = 0b6ed6a735e6d7e2ee9a3b7bbd926ffa63a3be485c8434cd2bfed6fc42f8c75d,

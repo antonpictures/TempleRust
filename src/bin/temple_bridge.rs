@@ -197,9 +197,16 @@ static LISTEN_LOOP: AtomicBool = AtomicBool::new(false);
 /// TV/room audio is deliberate fuzzing ("let the world operate it, watch the
 /// results"). `listen gate` turns it on when the owner wants a protected loop.
 static LISTEN_GATE: AtomicBool = AtomicBool::new(false);
-/// `listen open`: accept any speech as addressed, with no wake word. Off by
-/// default; the owner turns it on when they want the room to talk to the body.
+/// `listen open`: accept any speech as addressed, with no wake word.
+/// ON by default (podcast mode: respond to everything in the room);
+/// `TEMPLE_LISTEN_OPEN=0` at launch restores the wake-word gate, and typing
+/// `listen open` at [mutate] > toggles it either way.
 static LISTEN_OPEN: AtomicBool = AtomicBool::new(false);
+
+/// Launch default for LISTEN_OPEN from the env value: on unless exactly "0".
+fn listen_open_default_from(env_val: Option<&str>) -> bool {
+    env_val != Some("0")
+}
 static CORTEX_BUSY: AtomicBool = AtomicBool::new(false);
 static OLLAMA_IN_FLIGHT: Mutex<()> = Mutex::new(());
 static HIPPOCAMPUS_ENABLED: AtomicBool = AtomicBool::new(false);
@@ -538,6 +545,19 @@ fn stat_val_by_idx(st: &MaskedState, idx: usize) -> i64 {
 
 fn is_tts_muted() -> bool {
     now_millis() < TTS_MUTE_UNTIL_MS.load(Ordering::Relaxed)
+}
+
+/// Turn-taking: while she is speaking (plus the echo tail), hold the next
+/// segment instead of dropping it or talking over her. Returns true once
+/// unmuted, false if the cap elapsed (caller proceeds; live_turn re-checks
+/// and drops with its own log line). Polls the existing mute window — no
+/// new state.
+fn wait_until_unmuted(max_ms: u64) -> bool {
+    let deadline = Instant::now() + Duration::from_millis(max_ms);
+    while is_tts_muted() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(100));
+    }
+    !is_tts_muted()
 }
 
 fn note_tts_speaking(text: &str) {
@@ -1798,6 +1818,15 @@ static LAST_FACE_GEN: AtomicI64 = AtomicI64::new(0);
 /// dist=d1, d2, lock, ts_ms). Updated by log_face_dist on every reply;
 /// `calibrate face` taps this instead of generating its own camera traffic.
 static LAST_FACE_SAMPLE: Mutex<Option<(u8, i32, i32, i32, i64)>> = Mutex::new(None);
+/// Last spoken new-face acknowledgement (ms), for the 30 s cooldown.
+static LAST_FACE_ACK_MS: AtomicI64 = AtomicI64::new(0);
+
+/// Podcast-mode video reaction: acknowledge a newly-arrived unrecognised
+/// face (label transitions INTO 2=STRANGER/LISTENING) once per cooldown,
+/// so being seen is answered in words, not just logged.
+fn should_acknowledge_new_face(prev: u8, now: u8, last_ack_ms: i64, now_ms: i64) -> bool {
+    prev != 2 && now == 2 && now_ms - last_ack_ms >= 30_000
+}
 
 // Bonsai bridge line: (text, expiry_ms). Injected into LFM3's system prompt
 // for exactly one turn, then cleared. Mirrors Sifta's bridgeContext/nudge.
@@ -4041,6 +4070,18 @@ fn live_ear_thread(stream_lock: Arc<Mutex<UnixStream>>, speak_enabled: bool, _vo
                     None
                 }
             };
+            // Turn-taking: if she is still speaking (or in the echo tail),
+            // hold this segment until she finishes instead of dropping it
+            // or starting a second voice over hers. Capped at 20 s;
+            // live_turn re-checks the mute window itself.
+            if is_tts_muted() {
+                eprintln!("[LIVE_EAR] she is speaking — holding segment (turn-taking): {}", wav_path);
+                if wait_until_unmuted(20_000) {
+                    eprintln!("[LIVE_EAR] speech finished — processing held segment");
+                } else {
+                    eprintln!("[LIVE_EAR] still muted after 20s hold — proceeding, live_turn will decide");
+                }
+            }
             let _ = live_turn(&stream_lock, &wav_path, bridge.as_deref(), speak_enabled, owner_voice_verified);
         } else if line.starts_with("ERROR ") {
             eprintln!("[LIVE_EAR] {}", line);
@@ -4709,7 +4750,7 @@ fn draw_loop(stream_lock: Arc<Mutex<UnixStream>>, n: usize, subject: String, spe
     LOOP_ACTIVE.store(false, Ordering::Relaxed);
 }
 
-fn stigmergy_daemon(stream_lock: Arc<Mutex<UnixStream>>) {
+fn stigmergy_daemon(stream_lock: Arc<Mutex<UnixStream>>, speak_enabled: bool, voice: String) {
     loop {
         thread::sleep(Duration::from_millis(3000));
         if CORTEX_BUSY.load(Ordering::Relaxed) { continue; }
@@ -4719,9 +4760,31 @@ fn stigmergy_daemon(stream_lock: Arc<Mutex<UnixStream>>) {
                 .unwrap_or(8);
             *LAST_FACE_VEC.lock().unwrap() = Some(vec.clone());
             LAST_FACE_GEN.fetch_add(1, Ordering::Relaxed);
+            let prev_label = STIG_LABEL.load(Ordering::Relaxed);
             let out = stig_face_seen(&stream_lock, x, y, jitter, &vec);
             log_face_dist(&out);
             maybe_learn_face(&stream_lock, &out, &vec);
+            // Podcast-mode video reaction: a new unrecognised face gets one
+            // spoken acknowledgement (30 s cooldown), on its own thread so
+            // the sense loop never blocks on TTS. Guard file up while
+            // speaking so she does not hear herself as a new segment.
+            let now_label = STIG_LABEL.load(Ordering::Relaxed);
+            let now_ms = now_millis();
+            if speak_enabled
+                && EAR_ENABLED.load(Ordering::Relaxed)
+                && !LOOP_ACTIVE.load(Ordering::Relaxed)
+                && !is_tts_muted()
+                && should_acknowledge_new_face(prev_label, now_label, LAST_FACE_ACK_MS.load(Ordering::Relaxed), now_ms)
+            {
+                LAST_FACE_ACK_MS.store(now_ms, Ordering::Relaxed);
+                let ack_voice = voice.clone();
+                thread::spawn(move || {
+                    let _ = std::fs::write("/tmp/temple-live-guarded", "1");
+                    speak("I see someone new. I'm listening.", &ack_voice);
+                    let _ = std::fs::remove_file("/tmp/temple-live-guarded");
+                });
+                daemon_log("[FACE] new face acknowledged (LISTENING)");
+            }
         } else {
             stig_face_missed(&stream_lock);
         }
@@ -6208,6 +6271,13 @@ fn main() {
     if env::var("TEMPLE_BARGE_IN").map(|v| v == "1").unwrap_or(false) {
         BARGE_ENABLED.store(true, Ordering::Relaxed);
     }
+    // Podcast mode by default: the room talks, she answers — no wake word
+    // required. TEMPLE_LISTEN_OPEN=0 brings the wake-word gate back.
+    if listen_open_default_from(env::var("TEMPLE_LISTEN_OPEN").ok().as_deref()) {
+        LISTEN_OPEN.store(true, Ordering::Relaxed);
+        println!("[LISTEN] open ON by default — any speech is addressed (TEMPLE_LISTEN_OPEN=0 requires the wake word; `listen open` toggles)");
+        daemon_log("[LISTEN] open on by default");
+    }
     let voice = env::var("TEMPLE_VOICE").unwrap_or_else(|_| "Reed".into());
     let mut current_model = env::var("TEMPLE_LLM_MODEL").unwrap_or_else(|_| "AliceG4U:latest".into());
     *CURRENT_CORTEX.lock().unwrap() = current_model.clone();
@@ -6500,8 +6570,10 @@ fn main() {
     // Pixels and audio stay on the host; only 32+26 integers cross COM1.
     if !test_mode {
         let stig_stream = Arc::clone(&stream_lock);
+        let stig_speak = speak_enabled;
+        let stig_voice = voice.clone();
         println!("[STIGMERGY] live hardware daemon STARTED (3s face + voice vectors)");
-        thread::spawn(move || stigmergy_daemon(stig_stream));
+        thread::spawn(move || stigmergy_daemon(stig_stream, stig_speak, stig_voice));
         // Live continuous ear (VAD + LFM3 audio in/out). Runs alongside stigmergy.
         let live_stream = Arc::clone(&stream_lock);
         let live_speak = speak_enabled;
@@ -9068,5 +9140,32 @@ mod calibrate_face_tests {
         assert_eq!(percentile_nearest_rank(&[42], 50.0), 42);
         assert_eq!(percentile_nearest_rank(&[10, 20], 95.0), 20);
         assert_eq!(percentile_nearest_rank(&[10, 20], 5.0), 10);
+    }
+}
+
+#[cfg(test)]
+mod listening_mode_tests {
+    use super::*;
+
+    #[test]
+    fn listen_open_defaults_on_unless_explicit_zero() {
+        assert!(listen_open_default_from(None));
+        assert!(listen_open_default_from(Some("1")));
+        assert!(listen_open_default_from(Some("")));
+        assert!(!listen_open_default_from(Some("0")));
+    }
+
+    #[test]
+    fn new_face_acknowledged_once_per_cooldown() {
+        // Transition into STRANGER/LISTENING with cooldown elapsed.
+        assert!(should_acknowledge_new_face(0, 2, 0, 100_000));
+        assert!(should_acknowledge_new_face(1, 2, 0, 100_000));
+        // Already listening to them: no repeated acknowledgement.
+        assert!(!should_acknowledge_new_face(2, 2, 0, 100_000));
+        // Cooldown not yet elapsed.
+        assert!(!should_acknowledge_new_face(0, 2, 100_000, 110_000));
+        // Owner/unknown transitions are not new-face events.
+        assert!(!should_acknowledge_new_face(0, 1, 0, 100_000));
+        assert!(!should_acknowledge_new_face(2, 0, 0, 100_000));
     }
 }

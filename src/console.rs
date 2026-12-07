@@ -192,7 +192,7 @@ pub fn draw_dock() {
     static mut DOCK_INIT: bool = false;
     static mut LAST_DRAWER: bool = false;
     static mut LAST_CLOCK: [u8; 18] = [0; 18];
-    static mut LAST_LABEL: [u8; 8] = [0; 8];
+    static mut LAST_LABEL: [u8; 16] = [0; 16];
     static mut LAST_ORACLE: [u8; 32] = [0; 32];
     static mut LAST_ORACLE_N: usize = 0;
     static mut LAST_TOGGLE: u8 = 0;
@@ -221,7 +221,7 @@ pub fn draw_dock() {
         });
         unsafe {
             LAST_CLOCK = [0; 18];
-            LAST_LABEL = [0; 8];
+            LAST_LABEL = [0; 16];
             LAST_ORACLE_N = 0;
             LAST_TOGGLE = 0;
             LAST_BODY = [0; 16];
@@ -250,19 +250,23 @@ pub fn draw_dock() {
         draw_text(8, top, line, LIGHT_GRAY);
     }
 
+    // Label 2 reads LISTENING on the body, not STRANGER: an unrecognised
+    // face is someone the body is paying attention to, not an alarm. The
+    // kernel serial protocol still says label=STRANGER (host parsers and
+    // presence_metrics key on it); this is display text only.
     let label = match crate::stigmergy::label() {
         1 => if crate::stigmergy::owner_locked() { "OWNER*" } else { "OWNER" },
-        2 => "STRANGER",
+        2 => "LISTENING",
         3 => "FRIEND",
         _ => "UNKNOWN",
     };
-    let mut label_buf = [b' '; 8];
+    let mut label_buf = [b' '; 16];
     let lb = label.as_bytes();
-    let ln = lb.len().min(8);
+    let ln = lb.len().min(16);
     label_buf[..ln].copy_from_slice(&lb[..ln]);
     if unsafe { LAST_LABEL } != label_buf {
         unsafe { LAST_LABEL = label_buf; }
-        clear_dock_span(8 + 22 * CELL_W_PX, 8, top);
+        clear_dock_span(8 + 22 * CELL_W_PX, 12, top);
         if let Ok(s) = core::str::from_utf8(&label_buf) {
             draw_text(8 + 22 * CELL_W_PX, top, s.trim_end(), LIGHT_CYAN);
         }
