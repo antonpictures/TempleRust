@@ -2109,11 +2109,32 @@ static LAST_FACE_XY: Mutex<Option<(i32, i32)>> = Mutex::new(None);
 /// Last spoken new-face acknowledgement (ms), for the 30 s cooldown.
 static LAST_FACE_ACK_MS: AtomicI64 = AtomicI64::new(0);
 
-/// Podcast-mode video reaction: acknowledge a newly-arrived unrecognised
-/// face (label transitions INTO 2=STRANGER/LISTENING) once per cooldown,
-/// so being seen is answered in words, not just logged.
+/// Podcast-mode video reaction: acknowledge a face appearing after no
+/// face (prev label 0), once per 30 s cooldown. Label *changes* while a
+/// face is present (owner<->stranger flicker) never re-ack.
 fn should_acknowledge_new_face(prev: u8, now: u8, last_ack_ms: i64, now_ms: i64) -> bool {
-    prev != 2 && now == 2 && now_ms - last_ack_ms >= 30_000
+    prev == 0 && (now == 1 || now == 2 || now == 3) && now_ms - last_ack_ms >= 30_000
+}
+
+/// Spoken acknowledgement wording by label. The owner gets "I see you.";
+/// anyone else gets the neutral line unless calibration actually
+/// separates strangers from the owner (two-sided samples on record) —
+/// "someone new" is a claim the matcher has not earned yet.
+fn face_ack_line(label: u8, calibration_separates: bool) -> Option<&'static str> {
+    match label {
+        1 => Some("I see you."),
+        2 => Some(if calibration_separates { "I see someone new. I'm listening." } else { "A face is in view. I'm listening." }),
+        3 => Some("A face is in view. I'm listening."),
+        _ => None,
+    }
+}
+
+/// True when a past calibration run produced a two-sided recommendation
+/// (recorded in ~/.sifta-logs/face-calibration.txt).
+fn calibration_separates() -> bool {
+    fs::read_to_string(sifta_log_dir().join("face-calibration.txt"))
+        .map(|s| s.contains("recommended FACE_THRESHOLD="))
+        .unwrap_or(false)
 }
 
 // Bonsai bridge line: (text, expiry_ms). Injected into LFM3's system prompt
@@ -3576,11 +3597,12 @@ fn live_turn(stream_lock: &Arc<Mutex<UnixStream>>, wav_path: &str, bonsai_line: 
     let (speech_part, intent_part) = split_mutate_directive(&spoken);
     let speech_owned = speech_part.to_string();
     let intent_owned = intent_part.map(|s| s.to_string());
+    let mut emitted_action = false;
     if let Some(intent) = intent_owned.as_deref() {
         if speech_owned.is_empty() {
             if is_visual_request(&transcript) {
                 if !intent.is_empty() && !LOOP_ACTIVE.load(Ordering::Relaxed) {
-                    let _ = compile_mutation_intent(intent, stream_lock);
+                    emitted_action = compile_mutation_intent(intent, stream_lock);
                 }
                 spoken = String::new(); // the canvas changes instead of parroting intent
                 daemon_log("[LIVE] MUTATE intent handled; no speech");
@@ -3594,7 +3616,7 @@ fn live_turn(stream_lock: &Arc<Mutex<UnixStream>>, wav_path: &str, bonsai_line: 
             spoken = speech_owned;
             if is_visual_request(&transcript) {
                 if !intent.is_empty() && !LOOP_ACTIVE.load(Ordering::Relaxed) {
-                    let _ = compile_mutation_intent(intent, stream_lock);
+                    emitted_action = compile_mutation_intent(intent, stream_lock);
                 }
                 daemon_log("[LIVE] MUTATE intent compiled alongside speech (visual request)");
             } else {
@@ -3651,6 +3673,14 @@ fn live_turn(stream_lock: &Arc<Mutex<UnixStream>>, wav_path: &str, bonsai_line: 
             spoken = third_person_retry(&cortex, &transcript, &state)
                 .unwrap_or_else(|| recovery_ladder(stream_lock, &transcript));
         }
+    }
+
+    // False-action guard (live path, mirroring typed): never speak a claim
+    // of controlling/drawing/moving/flying that this turn did not back
+    // with a matching command.
+    if let Some(honest) = live_claim_override(&spoken, emitted_action) {
+        daemon_log(&format!("[LIVE] false action claim suppressed: {:?}", spoken.chars().take(60).collect::<String>()));
+        spoken = honest;
     }
 
     // Bonsai trigger: if LFM3 indicates it lacks facts, trigger Bonsai web search
@@ -5329,10 +5359,13 @@ fn stigmergy_daemon(stream_lock: Arc<Mutex<UnixStream>>, speak_enabled: bool, vo
             let out = stig_face_seen(&stream_lock, x, y, jitter, &vec);
             log_face_dist(&out);
             maybe_learn_face(&stream_lock, &out, &vec);
-            // Podcast-mode video reaction: a new unrecognised face gets one
-            // spoken acknowledgement (30 s cooldown), on its own thread so
-            // the sense loop never blocks on TTS. Guard file up while
-            // speaking so she does not hear herself as a new segment.
+            // Podcast-mode video reaction: a face appearing after no face
+            // gets one spoken acknowledgement (30 s cooldown), on its own
+            // thread so the sense loop never blocks on TTS. Guard file up
+            // while speaking so she does not hear herself as a new segment.
+            // Wording by label: owner → "I see you."; anyone else → neutral
+            // "A face is in view. I'm listening." ("someone new" only once
+            // calibration actually separates strangers from the owner).
             let now_label = STIG_LABEL.load(Ordering::Relaxed);
             let now_ms = now_millis();
             if speak_enabled
@@ -5342,14 +5375,17 @@ fn stigmergy_daemon(stream_lock: Arc<Mutex<UnixStream>>, speak_enabled: bool, vo
                 && !is_tts_muted()
                 && should_acknowledge_new_face(prev_label, now_label, LAST_FACE_ACK_MS.load(Ordering::Relaxed), now_ms)
             {
-                LAST_FACE_ACK_MS.store(now_ms, Ordering::Relaxed);
-                let ack_voice = voice.clone();
-                thread::spawn(move || {
-                    let _ = std::fs::write("/tmp/temple-live-guarded", "1");
-                    speak("I see someone new. I'm listening.", &ack_voice);
-                    let _ = std::fs::remove_file("/tmp/temple-live-guarded");
-                });
-                daemon_log("[FACE] new face acknowledged (LISTENING)");
+                if let Some(line) = face_ack_line(now_label, calibration_separates()) {
+                    LAST_FACE_ACK_MS.store(now_ms, Ordering::Relaxed);
+                    let ack_voice = voice.clone();
+                    let ack_line = line.to_string();
+                    thread::spawn(move || {
+                        let _ = std::fs::write("/tmp/temple-live-guarded", "1");
+                        speak(&ack_line, &ack_voice);
+                        let _ = std::fs::remove_file("/tmp/temple-live-guarded");
+                    });
+                    daemon_log(&format!("[FACE] face acknowledged label={}: {}", now_label, line));
+                }
             }
         } else {
             stig_face_missed(&stream_lock);
@@ -5815,6 +5851,17 @@ fn exorcist_validate(cmd: &str) -> (bool, &'static str) {
 /// that claims a physical action while no action command was emitted is a
 /// bluff. Deterministic substring check — no LLM — so the machine answers
 /// honestly instead of claiming work it never did.
+/// Live-turn false-action override: a spoken reply claiming an action
+/// (CONTROLLING/DRAWING/MOVING/FLYING) with NO matching fly/draw/jit/patch
+/// command emitted this turn is replaced with an honest line.
+fn live_claim_override(spoken: &str, emitted_action: bool) -> Option<String> {
+    if !emitted_action && is_false_action_claim(&format!("say {}", spoken)) {
+        Some("I can't do that yet.".to_string())
+    } else {
+        None
+    }
+}
+
 fn is_false_action_claim(cmd: &str) -> bool {
     let c = cmd.trim();
     if !c.starts_with("say ") {
@@ -5940,6 +5987,7 @@ fn cortex_endpoint(model: &str) -> (&'static str, &'static str) {
 /// completion. Hard 60 s timeout, kill on timeout, parse final text.
 fn ask_opencode_cli(model: &str, prompt: &str, system: &str, _max_tokens: u32, _timeout_secs: u64) -> Option<String> {
     use std::process::Command;
+    let t0 = Instant::now();
     let full_prompt = format!("{}\n\n{}", system, prompt);
     let mut child = Command::new(OPENCOD_BIN)
         .args(["run", "-m", model, "--format", "json", &full_prompt])
@@ -5966,6 +6014,7 @@ fn ask_opencode_cli(model: &str, prompt: &str, system: &str, _max_tokens: u32, _
     let _ = child.kill();
     let _ = child.wait();
     if Instant::now() >= deadline {
+        println!("[CORTEX] model={} gen_ms={} out_chars=0 (timeout)", model, t0.elapsed().as_millis());
         daemon_log(&format!("[OPENCODE] timeout after 60s for {}", model));
         return None;
     }
@@ -6004,6 +6053,7 @@ fn ask_opencode_cli(model: &str, prompt: &str, system: &str, _max_tokens: u32, _
         // Fall back to the last non-empty line of stdout.
         text = out.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim().to_string();
     }
+    println!("[CORTEX] model={} gen_ms={} out_chars={}", model, t0.elapsed().as_millis(), text.len());
     if text.is_empty() { None } else { Some(text) }
 }
 
@@ -10150,16 +10200,47 @@ mod listening_mode_tests {
 
     #[test]
     fn new_face_acknowledged_once_per_cooldown() {
-        // Transition into STRANGER/LISTENING with cooldown elapsed.
+        // Face appearing after no face (prev 0), cooldown elapsed.
         assert!(should_acknowledge_new_face(0, 2, 0, 100_000));
-        assert!(should_acknowledge_new_face(1, 2, 0, 100_000));
-        // Already listening to them: no repeated acknowledgement.
+        assert!(should_acknowledge_new_face(0, 1, 0, 100_000));
+        assert!(should_acknowledge_new_face(0, 3, 0, 100_000));
+        // Label changes while a face is present are NOT new-face events
+        // (owner<->stranger flicker must not re-announce).
+        assert!(!should_acknowledge_new_face(1, 2, 0, 100_000));
         assert!(!should_acknowledge_new_face(2, 2, 0, 100_000));
+        assert!(!should_acknowledge_new_face(1, 1, 0, 100_000));
         // Cooldown not yet elapsed.
         assert!(!should_acknowledge_new_face(0, 2, 100_000, 110_000));
-        // Owner/unknown transitions are not new-face events.
-        assert!(!should_acknowledge_new_face(0, 1, 0, 100_000));
+        // No face -> no face: nothing to acknowledge.
         assert!(!should_acknowledge_new_face(2, 0, 0, 100_000));
+        assert!(!should_acknowledge_new_face(0, 0, 0, 100_000));
+    }
+
+    #[test]
+    fn face_ack_wording_by_label() {
+        assert_eq!(face_ack_line(1, false), Some("I see you."));
+        assert_eq!(face_ack_line(1, true), Some("I see you."));
+        assert_eq!(face_ack_line(2, false), Some("A face is in view. I'm listening."));
+        assert_eq!(face_ack_line(2, true), Some("I see someone new. I'm listening."));
+        assert_eq!(face_ack_line(3, true), Some("A face is in view. I'm listening."));
+        assert_eq!(face_ack_line(0, true), None);
+    }
+
+    #[test]
+    fn false_action_claim_override() {
+        // Claim with nothing emitted -> honest replacement.
+        assert_eq!(live_claim_override("I'm controlling the screen now", false), Some("I can't do that yet.".to_string()));
+        assert_eq!(live_claim_override("Drawing it now", false), Some("I can't do that yet.".to_string()));
+        // Claim backed by an emitted command -> spoken as-is.
+        assert_eq!(live_claim_override("I'm controlling the screen now", true), None);
+        // Ordinary speech -> untouched.
+        assert_eq!(live_claim_override("Hello, good to see you", false), None);
+    }
+
+    #[test]
+    fn opencode_receipt_present() {
+        let src = include_str!("temple_bridge.rs");
+        assert!(src.contains("[CORTEX] model={} gen_ms={} out_chars={}"), "opencode path must print the cortex receipt");
     }
 }
 
