@@ -27,6 +27,12 @@ pub const KIND_MANDALA: u8 = 3;
 // Reef and mandala repaint the whole body; 10 Hz is plenty for growth.
 const EVERY_SMALL: u16 = 2;
 const EVERY_FULL: u16 = 6;
+// Retina face centre is in [0,160]x[0,120] (retina_face.rs), top-down.
+const FACE_CX: i32 = 80;
+const FACE_CY: i32 = 60;
+// Camera updates arrive every ~3 s; easing the gaze keeps the eyes gliding
+// instead of teleporting. Mouse-driven gaze stays immediate.
+const GAZE_EASE: i16 = 8;
 
 /// 1264x684 colour-index backbuffer (864 KB of .bss).
 static mut CANVAS: [u8; W * H] = [0; W * H];
@@ -43,6 +49,9 @@ struct Creature {
     speed: i16,
     phase: u16,
     gaze: [i16; 2],
+    gaze_target: [i16; 2],
+    last_mouse: [i32; 2],
+    mouse_idle: u16,
     hear: i16,
     motion: i16,
     dirty: [usize; 4],
@@ -50,7 +59,7 @@ struct Creature {
 }
 
 static mut C: Creature = Creature {
-    on: false,
+    on: true,
     kind: KIND_FACE,
     hue: 14,
     mood: 1,
@@ -58,6 +67,9 @@ static mut C: Creature = Creature {
     speed: 4,
     phase: 0,
     gaze: [0; 2],
+    gaze_target: [0; 2],
+    last_mouse: [0; 2],
+    mouse_idle: 0,
     hear: 0,
     motion: 0,
     dirty: [0; 4],
@@ -139,7 +151,25 @@ fn rect(x: i32, y: i32, w: i32, h: i32, c: u8) {
     line(x + w, y, x + w, y + h, c);
 }
 
-// ---- scenes ---------------------------------------------------------------
+// ---- scenes ---------------------------------------------------------------/// Move `cur` toward `target` by at most `GAZE_EASE`. Pure, so the easing can
+/// be tested without a camera.
+pub fn ease_toward(cur: i16, target: i16) -> i16 {
+    if cur < target {
+        (cur + GAZE_EASE).min(target)
+    } else if cur > target {
+        (cur - GAZE_EASE).max(target)
+    } else {
+        cur
+    }
+}
+
+/// Tiny deterministic drift so the eyes never look pinned. Render-only: the
+/// stored gaze stays exact, which keeps eye-position tests crisp.
+pub fn saccade(phase: u16) -> (i32, i32) {
+    let x = if (phase / 40) % 2 == 0 { 2 } else { -2 };
+    let y = if (phase / 57) % 2 == 0 { 1 } else { -1 };
+    (x, y)
+}
 
 fn scene_face(phase: u16) {
     let hue = unsafe { C.hue };
@@ -148,16 +178,23 @@ fn scene_face(phase: u16) {
     let ex = 150i32;
     let ey = 0i32;
     let blink = unsafe { C.mood } == 3 || (phase % 180) < 8;
-    circle(cx - ex, cy + ey, 96, hue);
-    circle(cx + ex, cy + ey, 96, hue);
+    let gx = unsafe { C.gaze[0] } as i32;
+    let gy = unsafe { C.gaze[1] } as i32;
+    // A third of the gaze shifts the sockets, so the whole head leans toward
+    // what it is looking at instead of only the pupils sliding.
+    let hx = gx / 3;
+    let hy = gy / 3;
+    circle(cx - ex + hx, cy + ey + hy, 96, hue);
+    circle(cx + ex + hx, cy + ey + hy, 96, hue);
     if blink {
-        line(cx - ex - 90, cy + ey, cx - ex + 90, cy + ey, hue);
-        line(cx + ex - 90, cy + ey, cx + ex + 90, cy + ey, hue);
+        line(cx - ex - 90 + hx, cy + ey + hy, cx - ex + 90 + hx, cy + ey + hy, hue);
+        line(cx + ex - 90 + hx, cy + ey + hy, cx + ex + 90 + hx, cy + ey + hy, hue);
     } else {
-        let gx = unsafe { C.gaze[0] } as i32;
-        let gy = unsafe { C.gaze[1] } as i32;
-        fill_circle(cx - ex + gx, cy + ey + gy, 36, 15);
-        fill_circle(cx + ex + gx, cy + ey + gy, 36, 15);
+        let (sx, sy) = saccade(phase);
+        let px = gx + sx;
+        let py = gy + sy;
+        fill_circle(cx - ex + px, cy + ey + py, 36, 15);
+        fill_circle(cx + ex + px, cy + ey + py, 36, 15);
     }
     // Mouth width tracks HEAR: louder room, wider mouth.
     let hear = unsafe { C.hear }.clamp(0, 100) as i32;
@@ -306,8 +343,39 @@ pub fn tick() {
         // Live senses, read directly by the kernel: the body reacts to the
         // owner in under a frame, before any LLM can be consulted.
         let (mx, my, _) = mouse::pos();
-        C.gaze[0] = (mx - (8 + W as i32 / 2)).clamp(-44, 44) as i16;
-        C.gaze[1] = (my - (8 + (H as i32 / 2 - 40))).clamp(-34, 34) as i16;
+        // Mouse rest: after ~1 s without cursor movement, look at the real
+        // face the retina reports instead. The face wins only when the mouse
+        // is idle, so moving the mouse always takes the gaze back.
+        if mx == C.last_mouse[0] && my == C.last_mouse[1] {
+            C.mouse_idle = C.mouse_idle.saturating_add(1);
+        } else {
+            C.last_mouse = [mx, my];
+            C.mouse_idle = 0;
+        }
+        let face = if C.mouse_idle > 30 { crate::stigmergy::face_pos() } else { None };
+        match face {
+            Some((fx, fy)) => {
+                // Retina coords: [0,160]x[0,120], centre (80,60), y top-down.
+                C.gaze_target[0] = (((fx - FACE_CX) * 44) / FACE_CX).clamp(-44, 44) as i16;
+                C.gaze_target[1] = (((fy - FACE_CY) * 34) / FACE_CY).clamp(-34, 34) as i16;
+                C.gaze[0] = ease_toward(C.gaze[0], C.gaze_target[0]);
+                C.gaze[1] = ease_toward(C.gaze[1], C.gaze_target[1]);
+            }
+            None => {
+                if C.mouse_idle > 30 {
+                    // Nobody there and the mouse is resting: break eye contact
+                    // by easing to centre and slightly down, instead of
+                    // freezing on the last face.
+                    C.gaze_target = [0, 8];
+                    C.gaze[0] = ease_toward(C.gaze[0], C.gaze_target[0]);
+                    C.gaze[1] = ease_toward(C.gaze[1], C.gaze_target[1]);
+                } else {
+                    C.gaze[0] = (mx - (8 + W as i32 / 2)).clamp(-44, 44) as i16;
+                    C.gaze[1] = (my - (8 + (H as i32 / 2 - 40))).clamp(-34, 34) as i16;
+                    C.gaze_target = C.gaze;
+                }
+            }
+        }
         C.hear = crate::jit::scratch_get(5).clamp(-20, 100) as i16;
         C.motion = crate::jit::scratch_get(2).clamp(-20, 100) as i16;
 

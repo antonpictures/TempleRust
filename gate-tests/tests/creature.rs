@@ -58,6 +58,20 @@ pub mod serial {
     pub fn put_hex(_v: u64) {}
 }
 
+pub mod stigmergy {
+    use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+    pub static FACE_ON: AtomicBool = AtomicBool::new(false);
+    pub static FACE_X: AtomicI32 = AtomicI32::new(0);
+    pub static FACE_Y: AtomicI32 = AtomicI32::new(0);
+    pub fn face_pos() -> Option<(i32, i32)> {
+        if FACE_ON.load(Ordering::Relaxed) {
+            Some((FACE_X.load(Ordering::Relaxed), FACE_Y.load(Ordering::Relaxed)))
+        } else {
+            None
+        }
+    }
+}
+
 #[path = "../../src/trig.rs"]
 mod trig;
 
@@ -74,6 +88,7 @@ fn fresh(kind: &str) -> std::sync::MutexGuard<'static, ()> {
     creature::exec(&format!("creature set kind={}", kind));
     mouse::X.store(0, Ordering::Relaxed);
     mouse::Y.store(0, Ordering::Relaxed);
+    stigmergy::FACE_ON.store(false, Ordering::Relaxed);
     jit::SCRATCH5.store(0, Ordering::Relaxed);
     jit::SCRATCH2.store(0, Ordering::Relaxed);
     console::reset();
@@ -195,6 +210,8 @@ fn source_stays_pure() {
         assert!(!src.contains(banned), "creature.rs contains banned token {:?}", banned);
     }
     assert!(src.contains("static mut CANVAS: [u8; W * H]"));
+    // The creature is the screen: it starts on, and `creature off` stops it.
+    assert!(src.contains("on: true"), "creature no longer starts on by default");
 }
 
 #[test]
@@ -228,4 +245,67 @@ fn motion_and_hear_steer_the_scenes() {
         console::BLIT_HASH.load(Ordering::Relaxed)
     };
     assert_ne!(hush, loud, "HEAR does not steer the reef");
+}
+
+#[test]
+fn eyes_follow_the_real_face_when_the_mouse_rests() {
+    let _g = fresh("face");
+    stigmergy::FACE_ON.store(true, Ordering::Relaxed);
+    // Real retina ranges: x 0..160, y 0..120, both top-down, centre (80,60).
+    stigmergy::FACE_X.store(160, Ordering::Relaxed);
+    stigmergy::FACE_Y.store(120, Ordering::Relaxed);
+    // The mouse sits far left; while it moves it owns the gaze.
+    mouse::X.store(8 + creature::W as i32 / 2 - 10_000, Ordering::Relaxed);
+    mouse::Y.store(300, Ordering::Relaxed);
+    run(2);
+    assert_eq!(creature::gaze().0, -44, "moving mouse should own the gaze");
+    // Rest the mouse: the face at the bottom-right takes over, eased in.
+    run(200);
+    assert_eq!(creature::gaze(), (44, 34), "face at the bottom-right should be followed");
+    // Retina y is already top-down: a face at the top looks up.
+    stigmergy::FACE_X.store(0, Ordering::Relaxed);
+    stigmergy::FACE_Y.store(0, Ordering::Relaxed);
+    run(200);
+    assert_eq!(creature::gaze(), (-44, -34), "face at the top-left should look up-left");
+    // Centre is neutral.
+    stigmergy::FACE_X.store(80, Ordering::Relaxed);
+    stigmergy::FACE_Y.store(60, Ordering::Relaxed);
+    run(200);
+    assert_eq!(creature::gaze(), (0, 0), "centred face should look straight ahead");
+    // A mouse move takes the gaze back immediately.
+    mouse::X.store(8 + creature::W as i32 / 2 + 10_000, Ordering::Relaxed);
+    mouse::Y.store(8 + (creature::H as i32 / 2 - 40) + 10_000, Ordering::Relaxed);
+    run(2);
+    assert_eq!(creature::gaze(), (44, 34));
+}
+
+#[test]
+fn gaze_eases_toward_the_target() {
+    assert_eq!(creature::ease_toward(0, 44), 8);
+    assert_eq!(creature::ease_toward(40, 44), 44);
+    assert_eq!(creature::ease_toward(44, 0), 36);
+    assert_eq!(creature::ease_toward(-2, 0), 0);
+    assert_eq!(creature::ease_toward(7, 7), 7);
+}
+
+#[test]
+fn saccade_is_small_and_moves() {
+    let a = creature::saccade(0);
+    assert!(a.0.abs() <= 2 && a.1.abs() <= 1, "saccade too large: {:?}", a);
+    assert_ne!(creature::saccade(0), creature::saccade(45), "saccade never moves");
+    assert_eq!(creature::saccade(0), creature::saccade(0), "saccade must be deterministic");
+}
+
+#[test]
+fn gaze_breaks_contact_when_nobody_is_there() {
+    let _g = fresh("face");
+    stigmergy::FACE_ON.store(true, Ordering::Relaxed);
+    stigmergy::FACE_X.store(160, Ordering::Relaxed);
+    stigmergy::FACE_Y.store(60, Ordering::Relaxed);
+    run(200);
+    assert_eq!(creature::gaze().0, 44);
+    // Face leaves and the mouse rests: look away (centre, slightly down).
+    stigmergy::FACE_ON.store(false, Ordering::Relaxed);
+    run(200);
+    assert_eq!(creature::gaze(), (0, 8), "gaze should break contact, not freeze");
 }

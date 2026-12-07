@@ -90,6 +90,12 @@ static mut KIN_VX: i32 = 0;
 static mut KIN_VY: i32 = 0;
 static mut KIN_DZ: i32 = 0;
 static mut LAST_FACE_DIST: i32 = -1;
+// Last face centre from the host retina: x 0..160, y 0..120, centre
+// (80, 60), y top-down (retina_face.rs). The creature's eyes read this to
+// look at the real face when the mouse is idle; presence geometry, not identity.
+static mut FACE_CX: i32 = 0;
+static mut FACE_CY: i32 = 0;
+static mut FACE_AT: i64 = -1;
 static mut LAST_VOICE_DIST: i32 = -1;
 static mut LAST_LABEL: u8 = 0; // 0 unknown, 1 owner, 2 stranger
 static mut TICKS: u64 = 0;
@@ -501,6 +507,9 @@ pub fn observe_face(bytes: &[u8]) {
     if !read_vec(bytes, &mut pos, &mut v) { return; }
     let ci = cell_index(x, y);
     unsafe {
+        FACE_CX = x;
+        FACE_CY = y;
+        FACE_AT = crate::rtc::epoch();
         let mut label = 0u8;
         let (slot, d1, d2) = best_slot(&v, true);
         if slot < MAX_SLOTS {
@@ -697,6 +706,19 @@ pub fn query(chem: usize, cell: usize) -> i32 {
 }
 
 pub fn label() -> u8 { unsafe { LAST_LABEL } }
+
+/// Fresh face centre in [-256, 256] per axis, if a face was seen in the last
+/// few seconds. Used by the creature to look at the owner; it carries no
+/// identity, only presence geometry.
+pub fn face_pos() -> Option<(i32, i32)> {
+    unsafe {
+        if FACE_AT >= 0 && crate::rtc::epoch() - FACE_AT <= 4 {
+            Some((FACE_CX, FACE_CY))
+        } else {
+            None
+        }
+    }
+}
 
 /// r19: 0 REFLEX, 2 BATH (reflection due), 3 SLEEP (already reflected).
 pub fn dmn_state() -> u8 {

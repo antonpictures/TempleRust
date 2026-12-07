@@ -323,14 +323,16 @@ fn live(source: &mut FrameSource, frames: Option<usize>, gain: f64, guarded_at_s
 
         let file_guarded = !ignore_guard_file && std::path::Path::new("/tmp/temple-live-guarded").exists();
         if file_guarded {
-            seg.reset();
-            continue;
+            seg.guarded = true;
+        } else {
+            seg.guarded = guarded_at_start;
         }
-        seg.guarded = guarded_at_start || file_guarded;
 
         match seg.push(&audio, prob) {
             Some(vad_segment::VadEvent::Start) => {
                 eprintln!("[LIVE_EAR] speech start");
+                println!("SPEECH_START");
+                let _ = std::io::stdout().flush();
             }
             Some(vad_segment::VadEvent::Misfire) => {
                 eprintln!("[LIVE_EAR] misfire (too short)");

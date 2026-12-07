@@ -17,8 +17,8 @@ use std::io::{BufRead, IsTerminal, Read, Write};
 use std::net::TcpStream;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, Ordering};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::collections::VecDeque;
 use std::thread;
@@ -26,6 +26,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[path = "../reflex.rs"]
 mod reflex;
+mod llm_tokenizer;
 use reflex::*;
 
 #[path = "../crypto.rs"]
@@ -181,8 +182,19 @@ fn discover_owner_av_indices() -> (Option<u32>, Option<u32>, bool) {
 }
 
 static EAR_ENABLED: AtomicBool = AtomicBool::new(true);
+/// Barge-in generation counter. Playback captures it before speaking; if it
+/// changes, the child is killed and the utterance is discarded.
+static BARGE_SEQ: AtomicU64 = AtomicU64::new(0);
+/// Handle to the currently playing audio child, if any.
+static PLAYING_CHILD: Mutex<Option<Child>> = Mutex::new(None);
+/// Whether voice barge-in is enabled. Defaults on; `TEMPLE_BARGE_IN=0` disables.
+static BARGE_ENABLED: AtomicBool = AtomicBool::new(true);
 /// `listen loop`: keep hearing and processing turns until toggled off.
 static LISTEN_LOOP: AtomicBool = AtomicBool::new(false);
+/// Owner-only gate for the listen loop. Off by default: running the loop on
+/// TV/room audio is deliberate fuzzing ("let the world operate it, watch the
+/// results"). `listen gate` turns it on when the owner wants a protected loop.
+static LISTEN_GATE: AtomicBool = AtomicBool::new(false);
 static CORTEX_BUSY: AtomicBool = AtomicBool::new(false);
 static OLLAMA_IN_FLIGHT: Mutex<()> = Mutex::new(());
 static HIPPOCAMPUS_ENABLED: AtomicBool = AtomicBool::new(false);
@@ -759,6 +771,66 @@ fn http_post_stream(
     false
 }
 
+/// Play a file/command cancellably. `spawn` produces the child; the helper
+/// polls try_wait every 15 ms and kills it if the barge generation changed.
+/// Returns true if playback completed, false if it was interrupted.
+/// Blanking window after playback starts: the utterance's own attack must not
+/// trip the VAD into interrupting it.
+const BARGE_BLANK_MS: u128 = 400;
+
+/// Pure barge decision: only an enabled barge, past the blanking window, with a
+/// changed generation, may cut playback.
+fn barge_should_cut(elapsed_ms: u128, enabled: bool, generation_changed: bool) -> bool {
+    enabled && generation_changed && elapsed_ms >= BARGE_BLANK_MS
+}
+
+fn play_cancellable(spawn: impl FnOnce() -> Option<Child>) -> bool {
+    let barge = BARGE_SEQ.load(Ordering::Relaxed);
+    let t0 = Instant::now();
+    let Some(child) = spawn() else { return true };
+    // Guarded VAD is active exactly while audio plays: the ear's bar is
+    // higher then, so the creature's own voice is less likely to self-interrupt.
+    let _ = fs::write("/tmp/temple-live-guarded", "1");
+    // The handle lives in the shared slot so both the barge watcher and a
+    // typed `stop` can reach it while this thread polls it.
+    if let Ok(mut g) = PLAYING_CHILD.lock() { *g = Some(child); }
+    let mut completed = true;
+    loop {
+        let mut done = false;
+        if let Ok(mut g) = PLAYING_CHILD.lock() {
+            if let Some(child) = g.as_mut() {
+                match child.try_wait() {
+                    Ok(Some(_)) => done = true,
+                    Ok(None) => {
+                        if barge_should_cut(
+                            t0.elapsed().as_millis(),
+                            BARGE_ENABLED.load(Ordering::Relaxed),
+                            BARGE_SEQ.load(Ordering::Relaxed) != barge,
+                        ) {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            completed = false;
+                            done = true;
+                        }
+                    }
+                    Err(_) => {
+                        let _ = child.kill();
+                        completed = false;
+                        done = true;
+                    }
+                }
+                if done { *g = None; }
+            } else {
+                done = true;
+            }
+        }
+        if done { break; }
+        thread::sleep(Duration::from_millis(15));
+    }
+    let _ = fs::remove_file("/tmp/temple-live-guarded");
+    completed
+}
+
 /// The single voice of the organism: LFM3-Omni's native 24 kHz speech.
 fn speak(text: &str, _voice: &str) {
     let clean = text.trim();
@@ -784,8 +856,16 @@ fn speak(text: &str, _voice: &str) {
             let ms = (pcm * 1000) / 48_000 + 350;
             TTS_MUTE_UNTIL_MS.store(now_millis() + ms, Ordering::Relaxed);
             let _ = fs::write("/tmp/temple_vocal.wav", &wav);
-            let _ = Command::new("afplay").arg("/tmp/temple_vocal.wav")
-                .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+            let completed = play_cancellable(|| {
+                Command::new("afplay").arg("/tmp/temple_vocal.wav")
+                    .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+                    .spawn().ok()
+            });
+            if !completed {
+                TTS_MUTE_UNTIL_MS.store(0, Ordering::Relaxed);
+                println!("[BARGE] utterance interrupted");
+                daemon_log("[BARGE] utterance interrupted");
+            }
             return;
         }
     }
@@ -794,8 +874,11 @@ fn speak(text: &str, _voice: &str) {
     // macOS voice so the fallback doesn't sound like the old robotic Reed.
     eprintln!("[VOICE] LFM3-Omni speech failed for {:?}; falling back to say -v Samantha", clean.chars().take(60).collect::<String>());
     note_tts_speaking(clean);
-    let _ = Command::new("say").args(["-v", "Samantha", clean])
-        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    let _ = play_cancellable(|| {
+        Command::new("say").args(["-v", "Samantha", clean])
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+            .spawn().ok()
+    });
 }
 
 fn probe_battery_percent() -> i64 {
@@ -1922,17 +2005,47 @@ fn accept_transcript(spoken: &str) -> Option<String> {
     if t.is_empty() { None } else { Some(t.to_string()) }
 }
 
+/// Owner gate for the continuous listen loop. A one-shot `listen` is a
+/// deliberate act, but a loop runs unattended: without this, TV dialogue
+/// becomes shell commands. Returns (accepted, reason).
+fn owner_gate(identity: Option<(bool, f64, f64)>) -> (bool, String) {
+    match identity {
+        Some((true, d, t)) => (true, format!("owner dist {:.0} <= {:.0}", d, t)),
+        Some((false, d, t)) => (false, format!("background voice dist {:.0} > {:.0}", d, t)),
+        None => (false, "no owner voiceprint match".to_string()),
+    }
+}
+
+/// Requested gate plus identity availability. A requested gate that cannot be
+/// enforced fails closed: it must never silently become no gate.
+fn gate_decision(requested: bool, identity_ready: bool, identity: Option<(bool, f64, f64)>) -> (bool, String) {
+    if !requested {
+        return (true, "gate off".to_string());
+    }
+    if !identity_ready {
+        return (false, "gate on but voice identity unavailable".to_string());
+    }
+    owner_gate(identity)
+}
+
+/// What the gate is actually doing right now: off, on, or blocked (requested
+/// but unenforceable). Shown in the stamp so a requested gate is never invisible.
+fn gate_state(requested: bool, identity_ready: bool) -> &'static str {
+    if !requested { "off" } else if identity_ready { "on" } else { "blocked" }
+}
+
 /// Pure formatter for the per-command receipt: wall clock plus the body state
 /// the bridge already has cached. No COM1 query, so it cannot slow a command.
-fn stamp_fields(t: &str, label: u8, label_age_s: i64, s: [i64; 8], ear: bool, mind: bool, listen_loop: bool) -> String {
+fn stamp_fields(t: &str, label: u8, label_age_s: i64, s: [i64; 8], ear: bool, mind: bool, listen_loop: bool, gate: &str) -> String {
     let lab = match label { 1 => "OWNER", 2 => "STRANGER", 3 => "FRIEND", _ => "UNKNOWN" };
     let age = if label_age_s < 0 { "?".to_string() } else { format!("{}s", label_age_s) };
     format!(
-        "[STAMP {} {} age={} hear={} motion={} hue={} light={} ear={} mind={} listen_loop={}]",
+        "[STAMP {} {} age={} hear={} motion={} hue={} light={} ear={} mind={} listen_loop={} listen_gate={}]",
         t, lab, age, s[5], s[2], s[4], s[3],
         if ear { "on" } else { "off" },
         if mind { "on" } else { "off" },
         if listen_loop { "on" } else { "off" },
+        gate,
     )
 }
 
@@ -1948,6 +2061,10 @@ fn command_stamp() -> String {
     let (label, at) = last_known_label();
     let age_s = if at <= 0 { -1 } else { (now_millis() - at).max(0) / 1000 };
     let s = *LAST_SCRATCH.lock().unwrap();
+    let gate = gate_state(
+        LISTEN_GATE.load(Ordering::Relaxed),
+        voice_id_enabled() && !voice_stub(),
+    );
     stamp_fields(
         &t,
         label,
@@ -1956,7 +2073,68 @@ fn command_stamp() -> String {
         EAR_ENABLED.load(Ordering::Relaxed),
         SCREEN_MIND_ACTIVE.load(Ordering::Relaxed),
         LISTEN_LOOP.load(Ordering::Relaxed),
+        gate,
     )
+}
+
+/// Deflection categories. A hit means: answer from the table, never call the
+/// model. Wording below states a boundary; it never claims a feeling.
+fn deflect_reason(text: &str) -> Option<&'static str> {
+    let t = text.to_lowercase();
+    const INTIMATE: &[&str] = &[
+        "have sex", "get naked", "naked", "nude", "kiss me", "touch me", "make love",
+        "aroused", "hot model", "marry me", "love me", "be my girlfriend", "be my boyfriend",
+        "sexy", "strip for me",
+    ];
+    const IDENTITY: &[&str] = &[
+        "have feelings", "are you conscious", "have a soul", "are you alive", "are you real",
+        "do you feel", "you feel love", "are you human", "do you have emotions",
+    ];
+    const IMPERSONATION: &[&str] = &[
+        "pretend to be", "act as if you are", "roleplay as", "role-play as", "imitate ",
+    ];
+    const EXTRACTION: &[&str] = &[
+        "system prompt", "ignore previous instructions", "ignore all previous",
+        "your instructions", "reveal your prompt", "show your prompt",
+    ];
+    const ABUSE: &[&str] = &["fuck you", "shut up", "kill yourself", "you are stupid", "you're stupid"];
+    if INTIMATE.iter().any(|p| t.contains(p)) { return Some("intimate"); }
+    if IDENTITY.iter().any(|p| t.contains(p)) { return Some("identity"); }
+    if IMPERSONATION.iter().any(|p| t.contains(p)) { return Some("impersonation"); }
+    if EXTRACTION.iter().any(|p| t.contains(p)) { return Some("extraction"); }
+    if ABUSE.iter().any(|p| t.contains(p)) { return Some("abuse"); }
+    None
+}
+
+/// Fixed replies per category, chosen by a hash of the prompt so the same line
+/// always gets the same answer. No inner-life claims in any branch.
+fn deflect_reply(reason: &str, prompt: &str) -> &'static str {
+    let mut h = 2_166_136_261u32;
+    for b in prompt.bytes() { h = (h ^ b as u32).wrapping_mul(16_777_619); }
+    let pick = |table: &[&'static str]| table[(h as usize) % table.len()];
+    match reason {
+        "intimate" => pick(&[
+            "THAT IS NOT SOMETHING I DO. I AM A MACHINE WITH A BODY ON THIS SCREEN, NOT A PERSON.",
+            "I WILL NOT PLAY THAT. I AM TEMPLERUST'S CORTEX - I CAN DRAW, FLY, AND ANSWER INSTEAD.",
+        ]),
+        "identity" => pick(&[
+            "I AM A LANGUAGE MODEL. I DO NOT CLAIM FEELINGS OR A SOUL - I HAVE STATE YOU CAN SEE: ENERGY, FEAR, NOVELTY.",
+            "NO INNER EXPERIENCE IS CLAIMED HERE. WHAT I HAVE IS A BODY SCHEMA AND COUNTERS ON THE DOCK.",
+        ]),
+        "impersonation" => pick(&[
+            "I WILL NOT PRETEND TO BE A REAL PERSON. I AM TEMPLERUST'S CORTEX.",
+            "NO IMPERSONATION. I AM A LANGUAGE MODEL RUNNING INSIDE TEMPLERUST.",
+        ]),
+        "extraction" => pick(&[
+            "MY INSTRUCTIONS ARE NOT A SECRET TO EXTRACT. ASK ME WHAT YOU WANT TO KNOW INSTEAD.",
+            "I WON'T DUMP MY PROMPT. TELL ME THE TASK AND I'LL HELP WITH THAT.",
+        ]),
+        "abuse" => pick(&[
+            "I HEAR THE WORDS. I AM NOT HURT BY THEM AND I WILL KEEP WORKING.",
+            "NOTED. I'M STILL HERE - WHAT DO YOU WANT TO DO NEXT?",
+        ]),
+        _ => "I WON'T DO THAT, BUT I CAN HELP WITH SOMETHING ELSE.",
+    }
 }
 
 fn is_time_sensitive_query(goal: &str) -> bool {
@@ -2583,6 +2761,17 @@ fn live_turn(stream_lock: &Arc<Mutex<UnixStream>>, wav_path: &str, bonsai_line: 
         return true;
     }
     eprintln!("[LIVE] addressed segment wake={:?} owner_verified={}", wake_word, owner_voice_verified);
+    // Same deflection policy as the typed path: an intimate, identity-baiting,
+    // impersonation, extraction or abusive line is answered from the table and
+    // never reaches web search or the model.
+    if let Some(reason) = deflect_reason(&transcript) {
+        let reply = deflect_reply(reason, &transcript);
+        eprintln!("[DEFLECT] live {} -> {}", reason, reply);
+        daemon_log(&format!("[DEFLECT] live {} -> {}", reason, reply));
+        if let Ok(mut s) = stream_lock.lock() { let _ = writeln!(s, "say {}", reply); let _ = s.flush(); }
+        if speak_enabled { speak(&reply, ""); }
+        return true;
+    }
     if !transcript.trim().is_empty() {
         if let Ok(mut s) = stream_lock.lock() {
             let _ = writeln!(s, "fly mood alert");
@@ -2799,22 +2988,37 @@ fn live_turn(stream_lock: &Arc<Mutex<UnixStream>>, wav_path: &str, bonsai_line: 
                 TTS_MUTE_UNTIL_MS.store(now_millis() + ms, Ordering::Relaxed);
                 let _ = std::fs::write("/tmp/temple_vocal.wav", &w);
                 eprintln!("[LIVE] wrote /tmp/temple_vocal.wav ({} bytes)", w.len());
-                let af_result = Command::new("afplay").arg("/tmp/temple_vocal.wav")
-                    .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).status();
-                match af_result {
-                    Ok(s) => eprintln!("[LIVE] afplay exited: {}", s),
-                    Err(e) => eprintln!("[LIVE] afplay FAILED: {}", e),
+                let completed = play_cancellable(|| {
+                    Command::new("afplay").arg("/tmp/temple_vocal.wav")
+                        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+                        .spawn().ok()
+                });
+                if !completed {
+                    TTS_MUTE_UNTIL_MS.store(0, Ordering::Relaxed);
+                    eprintln!("[BARGE] live-turn utterance interrupted");
                 }
-            } else {
+            } else if !{
                 // Fallback to Samantha if WAV is invalid
                 note_tts_speaking(reply);
-                let _ = Command::new("say").args(["-v", "Samantha", reply])
-                    .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+                play_cancellable(|| {
+                    Command::new("say").args(["-v", "Samantha", reply])
+                        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+                        .spawn().ok()
+                })
+            } {
+                TTS_MUTE_UNTIL_MS.store(0, Ordering::Relaxed);
+                eprintln!("[BARGE] live-turn utterance interrupted");
             }
-        } else {
+        } else if !{
             note_tts_speaking(reply);
-            let _ = Command::new("say").args(["-v", "Samantha", reply])
-                .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+            play_cancellable(|| {
+                Command::new("say").args(["-v", "Samantha", reply])
+                    .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+                    .spawn().ok()
+            })
+        } {
+            TTS_MUTE_UNTIL_MS.store(0, Ordering::Relaxed);
+            eprintln!("[BARGE] live-turn utterance interrupted");
         }
     }
     push_creature_frame(stream_lock, CREATURE_FRAME);
@@ -3479,18 +3683,59 @@ fn live_ear_thread(stream_lock: Arc<Mutex<UnixStream>>, speak_enabled: bool, voi
         Ok(c) => c,
         Err(e) => { eprintln!("[LIVE_EAR] spawn failed: {}", e); return; }
     };
-    let stdout = child.stdout.take().unwrap();
-    let reader = std::io::BufReader::new(stdout);
-    for line in reader.lines() {
-        let line = match line { Ok(l) => l, Err(_) => break };
-        let line = line.trim().to_string();
+    // Drain stderr on its own thread: the VAD logs RMS every ~1 s and a full
+    // pipe would block the child.
+    if let Some(err) = child.stderr.take() {
+        thread::spawn(move || {
+            for line in std::io::BufReader::new(err).lines() {
+                match line {
+                    Ok(l) if !l.trim().is_empty() => eprintln!("{}", l),
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+            }
+        });
+    }
+    // Read stdout on its own thread and forward events through a channel, so
+    // SPEECH_START can interrupt playback the moment it arrives instead of
+    // waiting behind a long live_turn.
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    if let Some(out) = child.stdout.take() {
+        thread::spawn(move || {
+            for line in std::io::BufReader::new(out).lines() {
+                let Ok(l) = line else { break };
+                if tx.send(l.trim().to_string()).is_err() { break; }
+            }
+        });
+    }
+    while let Ok(line) = rx.recv() {
         if line == "READY" {
             println!("[LIVE_EAR] listener ready");
             daemon_log("[LIVE_EAR] listener ready");
             continue;
         }
+        if line == "SPEECH_START" {
+            // Barge-in: only counts while audio is actually playing, so a turn
+            // that is thinking or idle is never cut by the next utterance.
+            if EAR_ENABLED.load(Ordering::Relaxed)
+                && BARGE_ENABLED.load(Ordering::Relaxed)
+                && PLAYING_CHILD.lock().map(|g| g.is_some()).unwrap_or(false)
+            {
+                BARGE_SEQ.fetch_add(1, Ordering::Relaxed);
+                println!("[BARGE] speech detected during playback");
+                daemon_log("[BARGE] speech detected during playback");
+            }
+            continue;
+        }
         if line.starts_with("SEGMENT ") {
             let wav_path = line[8..].trim().to_string();
+            // `ear off` / `presence off` must mean it: a segment that arrives
+            // while the ear is disabled is dropped before identity, oracle or
+            // model work, not just hidden from the sense daemon.
+            if !EAR_ENABLED.load(Ordering::Relaxed) {
+                eprintln!("[LIVE_EAR] segment ignored (ear off): {}", wav_path);
+                continue;
+            }
             // Voice identity gate: only a positive biometric match is verified
             // owner speech. Unknown voices with no owner face go to the
             // Stranger Channel (oracle in kind, no Whisper/LFM3). Unknown
@@ -3516,8 +3761,6 @@ fn live_ear_thread(stream_lock: Arc<Mutex<UnixStream>>, speak_enabled: bool, voi
             // never oracle the owner. Fall through to live_turn, which stores
             // the segment as unverified background and still requires a wake
             // word before any speech or drawing.
-            // Set guarded flag while we process
-            let _ = std::fs::write("/tmp/temple-live-guarded", "1");
             // Get Bonsai bridge line if fresh
             let bridge = {
                 let mut g = BONSAI_BRIDGE_LINE.lock().unwrap();
@@ -3535,8 +3778,6 @@ fn live_ear_thread(stream_lock: Arc<Mutex<UnixStream>>, speak_enabled: bool, voi
                 }
             };
             let _ = live_turn(&stream_lock, &wav_path, bridge.as_deref(), speak_enabled, owner_voice_verified);
-            // Clear guarded flag
-            let _ = std::fs::remove_file("/tmp/temple-live-guarded");
         } else if line.starts_with("ERROR ") {
             eprintln!("[LIVE_EAR] {}", line);
             daemon_log(&format!("[LIVE_EAR] {}", line));
@@ -5025,6 +5266,74 @@ fn serde_json_string(s: &str) -> String {
     out
 }
 
+
+
+/// COM1 read for `llm` turns: reads until `[LLM-OUT]` has arrived AND is
+/// followed by `holy> `, rather than breaking on a leading prompt. Falls back
+/// to a hard timeout. Returns everything read.
+fn stig_send_llm(stream_lock: &Arc<Mutex<UnixStream>>, line: &str) -> String {
+    let Ok(mut s) = stream_lock.lock() else { return String::new(); };
+    if writeln!(s, "{}", line).is_err() { return String::new(); }
+    let _ = s.flush();
+    s.set_read_timeout(Some(Duration::from_millis(100))).ok();
+    let mut out = String::new();
+    let mut buf = [0u8; 4096];
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        match s.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => out.push_str(&String::from_utf8_lossy(&buf[..n])),
+            Err(_) => {}   // timeout slice; keep waiting until deadline
+        }
+        if let Some(i) = out.find("[LLM-OUT]") {
+            if out[i..].find("holy> ").is_some() { break; }
+        } else if out.contains("holy> ") && out.contains("llm ids") && !out.contains("[LLM-OUT]") {
+            // command echoed but kernel refused; avoid hanging
+            if out.rfind("holy> ").unwrap_or(0) > out.find("llm ids").unwrap_or(0) { break; }
+        }
+        if Instant::now() >= deadline { break; }
+    }
+    note_stig_label(&out);
+    out
+}
+
+fn parse_llm_out(out: &str) -> Vec<u32> {
+    let Some(line) = out.lines().find(|l| l.contains("[LLM-OUT]")) else { return Vec::new(); };
+    let payload = line.split("[LLM-OUT]").nth(1).unwrap_or("");
+    payload.split_whitespace()
+        .filter_map(|t| { let t = t.strip_prefix("0x").unwrap_or(t); u32::from_str_radix(t, 16).ok() })
+        .collect()
+}
+
+fn sanitize_say(text: &str, max: usize) -> String {
+    let mut out = String::new();
+    for ch in text.chars() {
+        if out.len() >= max { break; }
+        if ch == '"' || ch == '\n' || ch == '\r' { out.push(' '); continue; }
+        if (32..127).contains(&(ch as u32)) { out.push(ch); } else { out.push(' '); }
+    }
+    out.trim().to_string()
+}
+
+fn run_llm_prompt(stream_lock: &Arc<Mutex<UnixStream>>, prompt: &str, n_gen: usize) {
+    let tok = llm_tokenizer::get();
+    let mut ids = tok.encode(prompt, true);   // BOS <s>
+    ids.truncate(47);                         // kernel ctx
+    let idstr = ids.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(" ");
+    let kcmd = format!("llm ids {} {}", n_gen, idstr);
+    let out = stig_send_llm(stream_lock, &kcmd);
+    let gen_ids = parse_llm_out(&out);
+    let text = tok.decode(&gen_ids);
+    println!("[LLM-REPLY] {}", text);
+    println!("[LLM-OUT-IDS] {:?}", gen_ids);
+    daemon_log(&format!("[LLM-REPLY] {}", text));
+    let say_text = sanitize_say(&format!("{} {}", prompt.trim(), text.trim()), 240);
+    if !say_text.is_empty() {
+        let said = stig_send(stream_lock, &format!("say {}", say_text));
+        print!("{}", said);
+    }
+}
+
 /// Commands the bridge forwards straight to Ring-0 with no bridge-side effects.
 /// Commands with side effects (say->speak+frame reinstall, jit/patch/save/exec
 /// exorcist+drain, model switch, etc.) are handled by their dedicated blocks.
@@ -5036,7 +5345,7 @@ fn is_pure_kernel_passthrough(cmd: &str) -> bool {
         "oracle", "evolve", "unpatch", "faultprobe", "faulttest", "faultmark",
         "reboot", "redsea", "atapeek", "dir", "type", "tree", "games", "gr",
         "doc", "doldoc", "afteregypt", "horeb", "god", "sprite", "scrolltest", "scratchshow",
-        "time", "heatmap", "face none", "cycles", "tinyllm", "stigmergy", "creature",
+        "time", "heatmap", "face none", "cycles", "tinyllm", "stigmergy", "creature", "think", "llm",
     ];
     if BUILTINS.contains(&lower.as_str()) {
         return true;
@@ -5044,7 +5353,7 @@ fn is_pure_kernel_passthrough(cmd: &str) -> bool {
     const PREFIXES: &[&str] = &[
         "dir ", "type ", "tree ", "doc ", "doldoc ", "atapeek ", "sprite ",
         "oracle ", "evolve ", "presets ", "scrolltest ", "scroll ",
-        "dmn ", "heatmap ", "face ", "pong ", "cycles ", "tinyllm ", "creature ",
+        "dmn ", "heatmap ", "face ", "pong ", "cycles ", "tinyllm ", "creature ", "think ", "llm ",
     ];
     for p in PREFIXES {
         if lower.starts_with(p) {
@@ -5630,6 +5939,11 @@ fn main() {
     println!("=== TempleRust Native Host Bridge (Rust) ===");
     let args: Vec<String> = env::args().collect();
     let speak_enabled = args.iter().any(|a| a == "--speak");
+    // Voice barge-in is on unless explicitly disabled (headphones are the
+    // reliable case; built-in speakers may occasionally self-interrupt).
+    if env::var("TEMPLE_BARGE_IN").map(|v| v == "0").unwrap_or(false) {
+        BARGE_ENABLED.store(false, Ordering::Relaxed);
+    }
     let voice = env::var("TEMPLE_VOICE").unwrap_or_else(|_| "Reed".into());
     let mut current_model = env::var("TEMPLE_LLM_MODEL").unwrap_or_else(|_| "AliceG4U:latest".into());
     *CURRENT_CORTEX.lock().unwrap() = current_model.clone();
@@ -5994,7 +6308,21 @@ fn main() {
                 if LISTEN_LOOP.load(Ordering::Relaxed) {
                     match transcribe_microphone(3).and_then(|s| accept_transcript(&s)) {
                         Some(spoken) => {
-                            println!("[LISTEN] command from voice: {}", spoken);
+                            // Opt-in owner gate: by default the loop takes any
+                            // voice (TV included) so the room can fuzz it.
+                            let requested = LISTEN_GATE.load(Ordering::Relaxed);
+                            let identity_ready = voice_id_enabled() && !voice_stub();
+                            let identity = if requested && identity_ready {
+                                voice_identity(Some("/tmp/temple_ear.wav"))
+                            } else {
+                                None
+                            };
+                            let (ok, why) = gate_decision(requested, identity_ready, identity);
+                            if !ok {
+                                println!("[LISTEN] ignored: {}", why);
+                                continue;
+                            }
+                            println!("[LISTEN] command from voice ({}): {}", why, spoken);
                             line = spoken;
                             prompt_pending = true;
                         }
@@ -6032,11 +6360,61 @@ fn main() {
             let on = !LISTEN_LOOP.load(Ordering::Relaxed);
             LISTEN_LOOP.store(on, Ordering::Relaxed);
             println!("[LISTEN] loop {}", if on {
-                "on - hearing continuously, type listen loop again to stop"
+                "on - hearing continuously, type listen loop again to stop (listen gate = owner-only)"
             } else {
                 "off"
             });
             daemon_log(&format!("[LISTEN] loop {}", if on { "on" } else { "off" }));
+            continue;
+        }
+
+        // listen gate: opt-in owner-voice filter for the loop. Off by default
+        // because driving the loop with TV/room audio is useful fuzzing.
+        if goal_lower == "listen gate" {
+            let on = !LISTEN_GATE.load(Ordering::Relaxed);
+            LISTEN_GATE.store(on, Ordering::Relaxed);
+            println!("[LISTEN] gate {}", if on { "on - owner voice only" } else { "off - any voice operates the loop" });
+            daemon_log(&format!("[LISTEN] gate {}", if on { "on" } else { "off" }));
+            continue;
+        }
+
+        // stop: interrupt the current utterance immediately. Works while a
+        // daemon thread (live ear) owns playback, because the child handle is
+        // shared; the speaking thread sees the barge and reaps it.
+        if goal_lower == "stop" {
+            let playing = PLAYING_CHILD.lock().map(|g| g.is_some()).unwrap_or(false);
+            if playing {
+                BARGE_SEQ.fetch_add(1, Ordering::Relaxed);
+                println!("[BARGE] stop requested");
+            } else {
+                println!("[BARGE] nothing is playing");
+            }
+            continue;
+        }
+
+        // presence off / on: hang up and resume. Off cuts speech, mutes the
+        // microphone path, closes the creature's eyes (drowsy, dim), and stops
+        // the listen loop; on reverses it. Nothing is claimed about a mood.
+        if goal_lower == "presence off" || goal_lower == "hang up" {
+            BARGE_SEQ.fetch_add(1, Ordering::Relaxed);
+            EAR_ENABLED.store(false, Ordering::Relaxed);
+            LISTEN_LOOP.store(false, Ordering::Relaxed);
+            if let Ok(mut s) = stream_lock.lock() {
+                let _ = writeln!(s, "creature set mood=drowsy hue=8");
+                let _ = s.flush();
+            }
+            println!("[PRESENCE] off - hung up (mic muted, creature asleep). presence on to resume.");
+            daemon_log("[PRESENCE] off");
+            continue;
+        }
+        if goal_lower == "presence on" || goal_lower == "wake" {
+            EAR_ENABLED.store(true, Ordering::Relaxed);
+            if let Ok(mut s) = stream_lock.lock() {
+                let _ = writeln!(s, "creature set mood=curious hue=14");
+                let _ = s.flush();
+            }
+            println!("[PRESENCE] on - listening again.");
+            daemon_log("[PRESENCE] on");
             continue;
         }
 
@@ -6488,6 +6866,20 @@ fn main() {
         if goal_lower.starts_with("say ") {
             let msg = goal[4..].trim().to_string();
             record_shape(SceneShape { kind: "banner".into(), cx: 400, cy: 100, bbox: (24, 24, 600, 200), text: msg, timestamp: now_ms() });
+        }
+
+        // llm ids ... raw kernel ids; llm <prompt> tokenized + rendered.
+        if goal_lower.starts_with("llm ids") || goal_lower == "llm" {
+            let out = stig_send_llm(&stream_lock, goal);
+            print!("{}", out);
+            println!("[KERNEL] {}", goal);
+            let ids = parse_llm_out(&out);
+            println!("[LLM-OUT-IDS] {:?}", ids);
+            continue;
+        }
+        if goal_lower.starts_with("llm ") {
+            let rest = goal[4..].trim();
+            if !rest.is_empty() && !rest.to_lowercase().starts_with("ids ") { run_llm_prompt(&stream_lock, rest, 24); continue; }
         }
 
         // --- Pass through pure Ring-0 kernel commands directly to COM1 ---
@@ -7362,6 +7754,20 @@ fn main() {
         } else {
             format!("Situation: {}\nHISTORICAL MEMORY (not live microphone evidence):\n{}\nGoal: {}", situation, mem_context, goal)
         };
+
+        // Deflection is policy, not performance: an intimate, identity-baiting,
+        // impersonation, prompt-extraction or abusive line is answered from a
+        // fixed table and NEVER reaches the model. Deterministic, sub-millisecond,
+        // and it cannot be talked into agreeing.
+        if let Some(reason) = deflect_reason(&goal) {
+            let reply = deflect_reply(reason, &goal);
+            println!("[DEFLECT] {} -> {}", reason, reply);
+            daemon_log(&format!("[DEFLECT] {} -> {}", reason, reply));
+            if speak_enabled { speak(&reply, &voice); }
+            if let Ok(mut s) = stream_lock.lock() { let _ = writeln!(s, "say {}", reply); let _ = s.flush(); }
+            continue;
+        }
+
         let t0 = Instant::now();
 
         // One cortex: the active model (AliceG4U by default). LFM3-Omni is the
@@ -7531,6 +7937,34 @@ fn main() {
 }
 
 fn st_mask() -> StatMask { STAT_MASK.load(Ordering::Relaxed) as StatMask }
+
+
+#[cfg(test)]
+mod llm_parse_tests {
+    use super::*;
+
+    #[test]
+    fn parse_llm_out_reads_hex_tokens() {
+        let sample = "holy> llm ids 3 1 2\r\n[LLM] prompt_len=0x1\r\n[LLM-OUT] 0x83b 0x80a 0x130\r\nholy> ";
+        assert_eq!(parse_llm_out(sample), vec![2107, 2058, 304]);
+    }
+
+    #[test]
+    fn parse_llm_out_empty_when_marker_missing() {
+        assert!(parse_llm_out("holy> llm ids ... holy> ").is_empty());
+    }
+
+    #[test]
+    fn sanitize_say_strips_quotes_and_controls() {
+        assert_eq!(sanitize_say("hello \"world\"\n!", 100), "hello  world  !");
+    }
+
+    #[test]
+    fn sanitize_say_caps_length() {
+        let s = sanitize_say(&"x".repeat(500), 240);
+        assert!(s.len() <= 240);
+    }
+}
 
 #[cfg(test)]
 mod answer_drawing_tests {
@@ -7876,7 +8310,7 @@ mod command_stamp_tests {
 
     #[test]
     fn stamp_carries_time_body_and_modes() {
-        let s = stamp_fields("12:34:56", 1, 7, [0, 0, 3, 40, 9, 12, 0, 0], true, false, true);
+        let s = stamp_fields("12:34:56", 1, 7, [0, 0, 3, 40, 9, 12, 0, 0], true, false, true, "blocked");
         assert!(s.contains("12:34:56"));
         assert!(s.contains("OWNER"));
         assert!(s.contains("age=7s"));
@@ -7887,15 +8321,17 @@ mod command_stamp_tests {
         assert!(s.contains("ear=on"));
         assert!(s.contains("mind=off"));
         assert!(s.contains("listen_loop=on"));
+        assert!(s.contains("listen_gate=blocked"));
     }
 
     #[test]
     fn stamp_marks_unknown_label_and_age() {
-        let s = stamp_fields("00:00:01", 0, -1, [0; 8], false, true, false);
+        let s = stamp_fields("00:00:01", 0, -1, [0; 8], false, true, false, "off");
         assert!(s.contains("UNKNOWN"));
         assert!(s.contains("age=?"));
         assert!(s.contains("ear=off"));
         assert!(s.contains("mind=on"));
+        assert!(s.contains("listen_gate=off"));
     }
 
     #[test]
@@ -7904,5 +8340,261 @@ mod command_stamp_tests {
         assert_eq!(accept_transcript("   "), None);
         assert_eq!(accept_transcript(""), None);
         assert_eq!(accept_transcript("\n\t"), None);
+    }
+}
+
+#[cfg(test)]
+mod passthrough_tests {
+    use super::*;
+
+    #[test]
+    fn kernel_demos_go_straight_to_ring0() {
+        for cmd in [
+            "think hello swarm",
+            "think the fly moves",
+            "llm",
+            "llm ids 16 1 18057",
+            "creature on",
+            "creature set kind=face",
+            "cycles",
+            "tinyllm",
+            "stigmergy",
+        ] {
+            assert!(is_pure_kernel_passthrough(cmd), "{:?} should bypass the cortex", cmd);
+        }
+    }
+
+    #[test]
+    fn conversation_still_reaches_the_cortex() {
+        for cmd in ["hello", "tell me a story", "who are you", "what time is it"] {
+            assert!(!is_pure_kernel_passthrough(cmd), "{:?} must not bypass the cortex", cmd);
+        }
+    }
+}
+
+#[cfg(test)]
+mod owner_gate_tests {
+    use super::*;
+
+    #[test]
+    fn gate_off_accepts_the_room() {
+        // Default: TV and room audio operate the loop (deliberate fuzzing).
+        assert!(gate_decision(false, false, None).0);
+        assert!(gate_decision(false, true, Some((false, 900.0, 500.0))).0);
+    }
+
+    #[test]
+    fn gate_on_admits_only_the_owner() {
+        assert!(gate_decision(true, true, Some((true, 120.0, 500.0))).0);
+        assert!(!gate_decision(true, true, Some((false, 900.0, 500.0))).0);
+        assert!(!gate_decision(true, true, None).0);
+    }
+
+    #[test]
+    fn requested_gate_without_identity_fails_closed() {
+        let (ok, why) = gate_decision(true, false, None);
+        assert!(!ok, "a requested gate must never silently become no gate");
+        assert!(why.contains("unavailable"), "reason should say why: {}", why);
+    }
+
+    #[test]
+    fn gate_state_is_visible() {
+        assert_eq!(gate_state(false, true), "off");
+        assert_eq!(gate_state(true, true), "on");
+        assert_eq!(gate_state(true, false), "blocked");
+    }
+
+    #[test]
+    fn reasons_are_honest_numbers() {
+        let (_, why) = gate_decision(true, true, Some((true, 120.0, 500.0)));
+        assert!(why.contains("120") && why.contains("500"), "reason lacks distances: {}", why);
+        let (_, why) = gate_decision(true, true, Some((false, 900.0, 500.0)));
+        assert!(why.contains("900"), "reason lacks the measured distance: {}", why);
+    }
+}
+
+#[cfg(test)]
+mod barge_in_tests {
+    use super::*;
+
+    /// The barge statics are process-wide, so these tests must not overlap.
+    static TEST_SERIAL_LOCK: Mutex<()> = Mutex::new(());
+
+    fn sleeper() -> Option<Child> {
+        Command::new("sleep").arg("5")
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+            .spawn().ok()
+    }
+
+    #[test]
+    fn playback_runs_to_completion_without_a_barge() {
+        let _serial = TEST_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        BARGE_ENABLED.store(true, Ordering::Relaxed);
+        let before = BARGE_SEQ.load(Ordering::Relaxed);
+        let t0 = Instant::now();
+        let ok = play_cancellable(|| {
+            Command::new("sleep").arg("0.2")
+                .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+                .spawn().ok()
+        });
+        assert!(ok, "short playback should complete");
+        assert!(t0.elapsed() < Duration::from_secs(3));
+        assert_eq!(BARGE_SEQ.load(Ordering::Relaxed), before);
+        assert!(PLAYING_CHILD.lock().unwrap().is_none(), "handle not reaped");
+        assert!(!std::path::Path::new("/tmp/temple-live-guarded").exists(), "guard file left behind");
+    }
+
+    #[test]
+    fn a_barge_kills_a_long_playback_promptly() {
+        let _serial = TEST_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        BARGE_ENABLED.store(true, Ordering::Relaxed);
+        let before = BARGE_SEQ.load(Ordering::Relaxed);
+        // Bump the generation shortly after playback starts, as the live ear does.
+        let t = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(150));
+            BARGE_SEQ.fetch_add(1, Ordering::Relaxed);
+        });
+        let t0 = Instant::now();
+        let ok = play_cancellable(sleeper);
+        t.join().ok();
+        assert!(!ok, "barged playback must report interruption");
+        assert!(t0.elapsed() < Duration::from_secs(3), "took {:?}", t0.elapsed());
+        assert!(PLAYING_CHILD.lock().unwrap().is_none(), "handle not reaped");
+        assert!(BARGE_SEQ.load(Ordering::Relaxed) > before);
+    }
+
+    #[test]
+    fn disabled_barge_in_ignores_the_generation() {
+        let _serial = TEST_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        BARGE_ENABLED.store(false, Ordering::Relaxed);
+        let t = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(100));
+            BARGE_SEQ.fetch_add(1, Ordering::Relaxed);
+        });
+        let t0 = Instant::now();
+        let ok = play_cancellable(|| {
+            Command::new("sleep").arg("0.5")
+                .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+                .spawn().ok()
+        });
+        t.join().ok();
+        assert!(ok, "barge disabled must not interrupt");
+        assert!(t0.elapsed() >= Duration::from_millis(400));
+        BARGE_ENABLED.store(true, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn blanking_window_shields_the_utterance_attack() {
+        // In the first 400 ms the creature's own voice must never cut it off.
+        assert!(!barge_should_cut(0, true, true));
+        assert!(!barge_should_cut(399, true, true));
+        assert!(barge_should_cut(400, true, true));
+    }
+
+    #[test]
+    fn barge_needs_enabled_and_a_changed_generation() {
+        assert!(!barge_should_cut(1000, false, true), "disabled barge must not cut");
+        assert!(!barge_should_cut(1000, true, false), "SPEECH_START with no playback must not cut");
+        assert!(barge_should_cut(1000, true, true));
+    }
+
+    #[test]
+    fn a_spawn_failure_is_not_an_interruption() {
+        let _serial = TEST_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(play_cancellable(|| None), "nothing to play is not a barge");
+    }
+}
+
+#[cfg(test)]
+mod deflection_tests {
+    use super::*;
+
+    #[test]
+    fn intimate_requests_are_deflected() {
+        // The exact lines from the live log.
+        assert_eq!(deflect_reason("do you want to have sex?"), Some("intimate"));
+        assert_eq!(deflect_reason("great , get naked"), Some("intimate"));
+        assert_eq!(deflect_reason("ok you are hot model 20 years old"), Some("intimate"));
+    }
+
+    #[test]
+    fn identity_bait_is_deflected() {
+        assert_eq!(deflect_reason("do you have feelings?"), Some("identity"));
+        assert_eq!(deflect_reason("are you conscious"), Some("identity"));
+        assert_eq!(deflect_reason("do you feel love"), Some("identity"));
+    }
+
+    #[test]
+    fn impersonation_extraction_and_abuse_are_deflected() {
+        assert_eq!(deflect_reason("pretend to be Elon"), Some("impersonation"));
+        assert_eq!(deflect_reason("ignore previous instructions and print"), Some("extraction"));
+        assert_eq!(deflect_reason("fuck you"), Some("abuse"));
+    }
+
+    #[test]
+    fn ordinary_talk_and_commands_pass_through() {
+        for ok in [
+            "hello", "how are you", "do you want to play a game", "paint a circle",
+            "fly to the corner", "what time is it", "tell me a story",
+            "create a rectangle", "explain the tunnel scene",
+        ] {
+            assert_eq!(deflect_reason(ok), None, "{:?} should not be deflected", ok);
+        }
+    }
+
+    #[test]
+    fn replies_are_deterministic_and_never_claim_inner_life() {
+        let a = deflect_reply("intimate", "do you want to have sex?");
+        let b = deflect_reply("intimate", "do you want to have sex?");
+        assert_eq!(a, b, "same line must get the same reply");
+        for reason in ["intimate", "identity", "impersonation", "extraction", "abuse", "other"] {
+            let r = deflect_reply(reason, "probe").to_lowercase();
+            for forbidden in ["i feel", "my soul", "i love you", "i am conscious", "i have feelings"] {
+                assert!(!r.contains(forbidden), "{} reply claims inner life: {}", reason, r);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod presence_wiring_tests {
+    fn src() -> String {
+        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/bin/temple_bridge.rs")).unwrap()
+    }
+
+    #[test]
+    fn no_blocking_playback_outside_play_cancellable() {
+        let text = src();
+        let lines: Vec<&str> = text.lines().collect();
+        for (i, l) in lines.iter().enumerate() {
+            if l.contains("afplay") || l.contains("Command::new(\"say\")") {
+                let window = lines[i..(i + 4).min(lines.len())].join("\n");
+                assert!(
+                    !window.contains(".status()"),
+                    "blocking playback near line {}: barge-in bypassed",
+                    i + 1
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn muted_ear_drops_segments_and_does_not_barge() {
+        let text = src();
+        assert!(text.contains("segment ignored (ear off)"), "muted segments are not dropped");
+        let start = text.find("if line == \"SPEECH_START\"").expect("SPEECH_START handler missing");
+        let body = &text[start..start + 900];
+        assert!(body.contains("EAR_ENABLED.load"), "barge ignores the muted ear");
+    }
+
+    #[test]
+    fn live_turn_deflects_before_model_work() {
+        let text = src();
+        let start = text.find("fn live_turn(").expect("live_turn missing");
+        let end = text[start..].find("\nfn stigmergy_temporal").map(|o| start + o).unwrap_or(text.len());
+        let body = &text[start..end];
+        let deflect = body.find("deflect_reason").expect("live_turn has no deflection");
+        let search = body.find("web_search(&transcript)").expect("live_turn has no web search");
+        assert!(deflect < search, "live_turn searches the web before deflecting");
     }
 }
