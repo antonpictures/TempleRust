@@ -12,7 +12,7 @@
     "LICENSE": "7affbee88b1dddb1a8e59c7638f2b2ae4d020b0aed95b826c509e0ff2d9c18f0",
     "PLAN.md": "9955348825dfb01d293511f6633bc08d38584773d02f5d850832ba478f3dbe71",
     "README.md": "e56af5e1753bcb2b9ff464d69a12094d4685c60bc136ffb98f14e19a94b9fae3",
-    "REPRODUCE.md": "e7416d7b80c4029da0da20a996bd543e36d44b6d22e223cf60570abd479a59b0",
+    "REPRODUCE.md": "0db33ddd5af726126bce8ea13b9cbe420ff2912603537e90e461bc8e2f125fc2",
     "RUST-MAP.md": "1f352206342357cac7bb5d2b7f1a950095aa856209e9976de4fe453178e4e068",
     "SECURITY.md": "9ae2331a5fc359493be3496855ea785d10df76a69dbe4d98b1f08e1f0afc6d7b",
     "docs/ARCHITECTURE.md": "0a0b6485454a6e5fe2e1e716ad40ab9169598ecf8c620ef89df45388ae047b98",
@@ -99,7 +99,7 @@
     "src/bin/retina_face.rs": "affeb34f30b00f87aef2ba148b039a837236492e514e5bef0057312a59271d37",
     "src/bin/run_llm_loop.rs": "41c6e069f77f0dbfc2e77dc812c8d854b9f32ee9cb8e46cebd7850675f0bf427",
     "src/bin/sense_bridge.rs": "9ff5d4cea08355c5ae1bd425e50a38f06c2b4570ae757ac6ad928c0f1f3fddca",
-    "src/bin/temple_bridge.rs": "78f0933424c1d25dcf485e0c0d3a359f1ccc5ad4a6bb1bc8bab1698da955121a",
+    "src/bin/temple_bridge.rs": "f12cae8527cc8d9e542c7b7de175ef656d6944696a49d2d2d0a2a387b48d6ed0",
     "src/bin/test_reflex.rs": "677ab165b134721c7482b58be54302bdebf4c23746744a153775b017f7a5a87e",
     "src/bin/tool_analyze_overnight.rs": "bc0028c160b8aa5350525147e2ac0b073a670fc70d1600c49499c35d96d81806",
     "src/bin/tool_self_improve_tick.rs": "893ed56da6cf6e1cc73cfe44b4e1ae1a8370a57918fe88c672c44e66edb910e1",
@@ -178,5 +178,6 @@
     "tools/vad_segment_gate.rs": "b642fa687e630fdb4d97ab6dad28da853dfc6535da438df35d89690916175999"
   },
   "image_sha256": "2b5eb7b9c31e659bea2437cdd4f57ea9bbcbc2201252c018a6371656a6c56603",
-  "snapshot_sha256": "d380c05b2addd75ad12031fb5a626b8183a7a6e929af8340435bebecd87d77ba"
+  "nightly_packer_toolchain": "rustc 1.102.0-nightly (c82ce1563 2026-11-27)",
+  "snapshot_sha256": "089fc6e6c9840868b20d57a08696f36d04de5e569af0538daa391fa63c1f81d5"
 }

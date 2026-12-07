@@ -182,6 +182,14 @@ The packer runs under nightly because the bootloader build script needs
 nightly-only `-Z` flags for the boot stages; given the same kernel ELF it
 packs deterministically. `cargo kernel` is an alias for the first command.
 
+Nightly drift record: the packer toolchain is floating nightly (no
+date-pinned dist release exists to pin), so record it at every reseal —
+at the `2b5eb7b9…` seal it was `rustc 1.102.0-nightly (c82ce1563 2026-11-27)`
+(`rustc +nightly --version`); the same string is carried in both manifests
+as `nightly_packer_toolchain`. If a rebuild produces a different image,
+check this first: nightly moved → reseal deliberately, don't re-litigate
+determinism.
+
 Expected Milestone 5 release image SHA-256 (JIT-rendered `varoom` + 2 KiB JIT slots + telemetry + games):
 
 ```

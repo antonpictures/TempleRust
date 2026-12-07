@@ -2757,6 +2757,26 @@ fn parrot_overlap(reply: &str, transcript: &str) -> f64 {
     hit as f64 / r.len() as f64
 }
 
+/// Overlap at/above which a reply counts as a near-verbatim echo. 0.70
+/// silenced legitimate answers that merely reused the question's words;
+/// only a near-verbatim echo feeds the loop and gets muted.
+const PARROT_SUPPRESS_OVERLAP: f64 = 0.95;
+
+/// Decide whether a parrot-retry reply may be spoken: non-empty, not a
+/// mutation directive (those are handled silently, never spoken verbatim),
+/// and itself below the echo threshold against the transcript.
+fn clean_retry_reply(text: &str, transcript: &str) -> Option<String> {
+    let t = text.trim();
+    if t.is_empty()
+        || t.starts_with("MUTATE:")
+        || t.starts_with("mutate:")
+        || parrot_overlap(t, transcript) >= PARROT_SUPPRESS_OVERLAP
+    {
+        return None;
+    }
+    Some(t.to_string())
+}
+
 /// Live turn: send a captured utterance WAV to LFM3-Omni (audio in) and speak
 /// the reply (audio out, female voice). Returns true if a reply was spoken.
 fn live_turn(stream_lock: &Arc<Mutex<UnixStream>>, wav_path: &str, bonsai_line: Option<&str>, speak_enabled: bool, owner_voice_verified: bool) -> bool {
@@ -2876,16 +2896,33 @@ fn live_turn(stream_lock: &Arc<Mutex<UnixStream>>, wav_path: &str, bonsai_line: 
         eprintln!("[LIVE] MUTATE intent handled; no speech");
     }
     // Anti-parrot guard: if most of the reply is copied from the transcript,
-    // stay silent (the draw thread may still paint). Speaking the user's/TV's
-    // own words back sounds like agreement and feeds the echo loop.
+    // speaking the user's/TV's own words back sounds like agreement and
+    // feeds the echo loop. One retry with an explicit fresh-words
+    // instruction converts most dead turns into answers; if the retry also
+    // echoes (or fails), stay silent. The guard itself is never weakened.
     if !spoken.is_empty() && !transcript.is_empty() {
         let ov = parrot_overlap(&spoken, &transcript);
-        // 0.70 silenced legitimate answers that merely reused the question's
-        // words. Only a near-verbatim echo feeds the loop and gets muted.
-        if ov >= 0.95 {
-            eprintln!("[LIVE] parrot guard: reply overlaps transcript {:.2}; suppressing speech (draw only)", ov);
-            daemon_log(&format!("[LIVE] parrot guard overlap={:.2}; speech suppressed", ov));
-            spoken = String::new();
+        if ov >= PARROT_SUPPRESS_OVERLAP {
+            eprintln!("[LIVE] parrot guard: reply overlaps transcript {:.2}; retrying once without reusing its words", ov);
+            daemon_log(&format!("[LIVE] parrot guard overlap={:.2}; retrying once", ov));
+            let retry_prompt = format!(
+                "{}\nHeard (Whisper transcript): {}\nYour previous reply merely repeated the person in the room. Answer them fresh, in your own words, without reusing their phrasing.",
+                state, transcript
+            );
+            spoken = match ask_ollama_turn(&cortex, &retry_prompt, &system, turn_tokens, turn_timeout)
+                .and_then(|t| clean_retry_reply(&t, &transcript))
+            {
+                Some(fresh) => {
+                    eprintln!("[LIVE] parrot retry: fresh reply accepted");
+                    daemon_log("[LIVE] parrot retry accepted");
+                    fresh
+                }
+                None => {
+                    eprintln!("[LIVE] parrot retry: still echoing or no response; suppressing speech (draw only)");
+                    daemon_log("[LIVE] parrot retry suppressed");
+                    String::new()
+                }
+            };
         }
     }
 
@@ -8062,6 +8099,23 @@ mod answer_drawing_tests {
         assert!(parrot_overlap("I am your owner, my name is George", "I am your owner I am your owner my name is George") > 0.9);
         assert!(parrot_overlap("That sounds like a documentary about quantum keys", "standards now the published and") < 0.3);
         assert_eq!(parrot_overlap("", "anything at all"), 0.0);
+    }
+
+    #[test]
+    fn parrot_retry_accepts_only_fresh_non_mutation_replies() {
+        let room = "good afternoon alice and so they were off of their reckoning";
+        // Still echoing the room -> suppressed.
+        assert_eq!(clean_retry_reply("Good afternoon Alice, they were off of their reckoning", room), None);
+        // Mutation directive -> never spoken verbatim.
+        assert_eq!(clean_retry_reply("MUTATE: draw a sun", room), None);
+        assert_eq!(clean_retry_reply("mutate: draw a sun", room), None);
+        // Empty -> nothing to say.
+        assert_eq!(clean_retry_reply("   ", room), None);
+        // Fresh answer in own words -> accepted.
+        assert_eq!(
+            clean_retry_reply("Afternoon. The room sounds like a documentary is running.", room),
+            Some("Afternoon. The room sounds like a documentary is running.".to_string())
+        );
     }
 
     #[test]
