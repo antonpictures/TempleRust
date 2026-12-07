@@ -3167,6 +3167,80 @@ fn retry_as_spoken(cortex: &str, transcript: &str, state: &str) -> Option<String
     clean_spoken_reply(&ans)
 }
 
+/// Last fallback wording spoken, so the ladder never repeats itself twice
+/// in a row (a wall repeated is worse than a wall).
+static LAST_FALLBACK: Mutex<Option<String>> = Mutex::new(None);
+
+/// Filler-only replies ("hmm", "uh-huh", "ok") are failed turns, not
+/// answers: at most two words, every word a filler.
+fn is_filler_reply(text: &str) -> bool {
+    const FILLERS: &[&str] = &["hmm", "hm", "uh", "um", "uhhuh", "mhm", "mm", "eh", "huh", "ok", "okay"];
+    let toks: Vec<String> = text.to_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(|w| w.to_string())
+        .collect();
+    !toks.is_empty() && toks.len() <= 2 && toks.iter().all(|w| FILLERS.contains(&w.as_str()))
+}
+
+/// Clarifying question quoting the first 8 heard words. Never returns the
+/// same wording as `last` when an alternative exists.
+fn clarifying_fallback(transcript: &str, last: Option<&str>) -> String {
+    let words: Vec<&str> = transcript.split_whitespace().take(8).collect();
+    let heard = if words.is_empty() { "...".to_string() } else { words.join(" ") };
+    const FORMS: [fn(&str) -> String; 3] = [
+        |h| format!("I heard: \"{}\". What should I do with it?", h),
+        |h| format!("I heard \"{}\" — tell me what you'd like me to do with that.", h),
+        |h| format!("Heard only this much: \"{}\". Where should I take it?", h),
+    ];
+    for f in FORMS {
+        let q = f(&heard);
+        if last != Some(q.as_str()) { return q; }
+    }
+    FORMS[0](&heard)
+}
+
+/// Is in-kernel model text usable as the spoken answer? Clean of machine
+/// tokens/filler and at least 3 words. For questions it must share a
+/// content word (len>=4) with what was heard — the 13M base model rambles
+/// plausibly off-topic, and the clarifying question is the better move.
+fn kernel_reply_usable(text: &str, transcript: &str) -> Option<String> {
+    let clean = clean_spoken_reply(text)?;
+    if is_filler_reply(&clean) || clean.split_whitespace().count() < 3 { return None; }
+    let t = transcript.to_lowercase();
+    let is_q = t.contains('?')
+        || ["who ", "what ", "where ", "when ", "why ", "how "].iter().any(|w| t.starts_with(w) || t.contains(&format!(" {}", w)));
+    if is_q {
+        let overlap = clean.to_lowercase()
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|w| w.len() >= 4)
+            .any(|w| t.contains(w));
+        if !overlap { return None; }
+    }
+    Some(clean)
+}
+
+/// Recovery ladder replacing the dead-end fallback sentence:
+/// (a) in-kernel model on the transcript if its reply is usable,
+/// (b) a clarifying question quoting what was heard (varied, never
+///     twice the same wording in a row).
+fn recovery_ladder(stream_lock: &Arc<Mutex<UnixStream>>, transcript: &str) -> String {
+    if let Some(text) = kernel_llm_generate(stream_lock, transcript, 24) {
+        if let Some(clean) = kernel_reply_usable(&text, transcript) {
+            eprintln!("[LIVE] recovery ladder: kernel model answer");
+            daemon_log(&format!("[LIVE] recovery ladder kernel answer: {}", clean.chars().take(80).collect::<String>()));
+            if let Ok(mut slot) = LAST_FALLBACK.lock() { *slot = Some(clean.clone()); }
+            return clean;
+        }
+    }
+    let last = LAST_FALLBACK.lock().unwrap().clone();
+    let q = clarifying_fallback(transcript, last.as_deref());
+    if let Ok(mut slot) = LAST_FALLBACK.lock() { *slot = Some(q.clone()); }
+    eprintln!("[LIVE] recovery ladder: clarifying question");
+    daemon_log(&format!("[LIVE] recovery ladder clarifying: {}", q.chars().take(100).collect::<String>()));
+    q
+}
+
 /// Live turn: send a captured utterance WAV to LFM3-Omni (audio in) and speak
 /// the reply (audio out, female voice). Returns true if a reply was spoken.
 fn live_turn(stream_lock: &Arc<Mutex<UnixStream>>, wav_path: &str, bonsai_line: Option<&str>, speak_enabled: bool, owner_voice_verified: bool) -> bool {
@@ -3306,7 +3380,7 @@ fn live_turn(stream_lock: &Arc<Mutex<UnixStream>>, wav_path: &str, bonsai_line: 
                 eprintln!("[LIVE] MUTATE rejected for non-visual line {:?}; retrying as speech", intent);
                 daemon_log(&format!("[LIVE] MUTATE rejected for non-visual line; retrying as speech"));
                 spoken = retry_as_spoken(&cortex, &transcript, &state)
-                    .unwrap_or_else(|| "I heard you, but I don't have an answer yet.".to_string());
+                    .unwrap_or_else(|| recovery_ladder(stream_lock, &transcript));
             }
         } else {
             spoken = speech_owned;
@@ -3350,6 +3424,14 @@ fn live_turn(stream_lock: &Arc<Mutex<UnixStream>>, wav_path: &str, bonsai_line: 
                 }
             };
         }
+    }
+
+    // Filler is a failed turn, not an answer: "hmm" spoken back is a wall
+    // wearing a word. Route it down the recovery ladder instead.
+    if !spoken.is_empty() && is_filler_reply(&spoken) {
+        eprintln!("[LIVE] filler reply suppressed ({:?}); recovery ladder", spoken);
+        daemon_log("[LIVE] filler reply suppressed; recovery ladder");
+        spoken = recovery_ladder(stream_lock, &transcript);
     }
 
     // Bonsai trigger: if LFM3 indicates it lacks facts, trigger Bonsai web search
@@ -3473,7 +3555,7 @@ fn live_turn(stream_lock: &Arc<Mutex<UnixStream>>, wav_path: &str, bonsai_line: 
         let spoken = if is_machine_token_reply(&normalize_spoken_candidate(strip_say_prefix(&spoken))) {
             eprintln!("[LIVE] machine token suppressed before TTS: {:?}", spoken.chars().take(60).collect::<String>());
             daemon_log("[LIVE] machine token suppressed before TTS");
-            "I heard you, but I don't have an answer yet.".to_string()
+            recovery_ladder(stream_lock, &transcript)
         } else {
             spoken.clone()
         };
@@ -5999,7 +6081,10 @@ fn sanitize_say(text: &str, max: usize) -> String {
     out.trim().to_string()
 }
 
-fn run_llm_prompt(stream_lock: &Arc<Mutex<UnixStream>>, prompt: &str, n_gen: usize) {
+/// Generate text from the in-kernel 13M model WITHOUT speaking it.
+/// Shared by run_llm_prompt (which speaks prompt+reply as before) and the
+/// recovery ladder (which decides whether the text is usable first).
+fn kernel_llm_generate(stream_lock: &Arc<Mutex<UnixStream>>, prompt: &str, n_gen: usize) -> Option<String> {
     let tok = llm_tokenizer::get();
     let mut ids = tok.encode(prompt, true);   // BOS <s>
     ids.truncate(47);                         // kernel ctx
@@ -6011,6 +6096,11 @@ fn run_llm_prompt(stream_lock: &Arc<Mutex<UnixStream>>, prompt: &str, n_gen: usi
     println!("[LLM-REPLY] {}", text);
     println!("[LLM-OUT-IDS] {:?}", gen_ids);
     daemon_log(&format!("[LLM-REPLY] {}", text));
+    Some(text)
+}
+
+fn run_llm_prompt(stream_lock: &Arc<Mutex<UnixStream>>, prompt: &str, n_gen: usize) {
+    let text = kernel_llm_generate(stream_lock, prompt, n_gen).unwrap_or_default();
     let say_text = sanitize_say(&format!("{} {}", prompt.trim(), text.trim()), 240);
     if !say_text.is_empty() {
         let said = stig_send(stream_lock, &format!("say {}", say_text));
@@ -8571,7 +8661,7 @@ fn main() {
                         println!("[CORTEX] MUTATE rejected for non-visual typed goal {:?}; retrying as speech", intent);
                         daemon_log(&format!("[CORTEX] MUTATE rejected for non-visual typed goal; retrying as speech"));
                         let spoken_retry = retry_as_spoken(&current_model, &goal, &situation)
-                            .unwrap_or_else(|| "I heard you, but I don't have an answer yet.".to_string());
+                            .unwrap_or_else(|| recovery_ladder(&stream_lock, &goal));
                         clean_cmd = format!("say {}", spoken_retry.replace('\n', " "));
                     }
                 } else {
@@ -8631,10 +8721,15 @@ fn main() {
                     println!("[VOICE-GUARD] unverified hearing claim replaced -> {}", clean_cmd);
                 }
             }
+            // Filler is a failed turn, not an answer (see live_turn).
+            if is_filler_reply(strip_say_prefix(&clean_cmd)) {
+                eprintln!("[CORTEX] filler reply suppressed ({:?}); recovery ladder", clean_cmd.chars().take(60).collect::<String>());
+                clean_cmd = format!("say {}", recovery_ladder(&stream_lock, &goal).replace('\n', " "));
+            }
             // Final guard: intent/machine tokens must never reach TTS.
             if is_machine_token_reply(&normalize_spoken_candidate(strip_say_prefix(&clean_cmd))) {
                 eprintln!("[CORTEX] machine token suppressed before TTS: {:?}", clean_cmd.chars().take(60).collect::<String>());
-                clean_cmd = "say I heard you, but I don't have an answer yet.".to_string();
+                clean_cmd = format!("say {}", recovery_ladder(&stream_lock, &goal).replace('\n', " "));
             }
             println!("[CORTEX] ({:.2}s) -> {}", dt, clean_cmd);
             // Rust-only live pixel diagnostic: push timing/echo state to Ring-0.
@@ -9720,5 +9815,57 @@ mod feedback_loop_tests {
         assert!(ear_input_blocked());
         DICTATING.store(false, Ordering::Relaxed);
         assert!(!ear_input_blocked());
+    }
+}
+
+#[cfg(test)]
+mod recovery_ladder_tests {
+    use super::*;
+
+    #[test]
+    fn filler_only_replies_are_failed_turns() {
+        assert!(is_filler_reply("hmm"));
+        assert!(is_filler_reply("Hmm."));
+        assert!(is_filler_reply("uh-huh"));
+        assert!(is_filler_reply("mm-hm"));
+        assert!(is_filler_reply("ok"));
+        assert!(!is_filler_reply("okay then")); // "then" is not filler vocabulary
+        assert!(!is_filler_reply("yes"));
+        assert!(!is_filler_reply("I heard you"));
+        assert!(!is_filler_reply("hmm, let me think about that"));
+        assert!(!is_filler_reply(""));
+    }
+
+    #[test]
+    fn clarifying_question_quotes_and_varies() {
+        let long = "one two three four five six seven eight nine ten";
+        let q1 = clarifying_fallback(long, None);
+        assert_eq!(q1, "I heard: \"one two three four five six seven eight\". What should I do with it?");
+        // Never the same wording twice in a row.
+        let q2 = clarifying_fallback(long, Some(&q1));
+        assert_ne!(q2, q1);
+        let q3 = clarifying_fallback(long, Some(&q2));
+        assert_ne!(q3, q2); // never twice in a row (may revisit form 1 later)
+        assert_eq!(clarifying_fallback("", None), "I heard: \"...\". What should I do with it?");
+    }
+
+    #[test]
+    fn kernel_reply_usability_gate() {
+        // Off-topic ramble on a question -> clarifying wins (ladder step b).
+        assert_eq!(kernel_reply_usable("the cat sat on the mat", "who are you"), None);
+        // On-topic kernel text on a question -> usable.
+        assert_eq!(
+            kernel_reply_usable("my name is Alice the friendly ghost", "what is your name"),
+            Some("my name is Alice the friendly ghost".to_string())
+        );
+        // Non-question: any clean multi-word text is usable.
+        assert_eq!(
+            kernel_reply_usable("good afternoon to you friend", "good afternoon"),
+            Some("good afternoon to you friend".to_string())
+        );
+        // Filler / too-short / machine tokens are never usable.
+        assert_eq!(kernel_reply_usable("hmm", "good afternoon"), None);
+        assert_eq!(kernel_reply_usable("I see", "good afternoon"), None);
+        assert_eq!(kernel_reply_usable("fly_circle_once", "good afternoon"), None);
     }
 }

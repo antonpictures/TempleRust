@@ -250,15 +250,14 @@ pub fn draw_dock() {
         draw_text(8, top, line, LIGHT_GRAY);
     }
 
-    // Label 2 reads LISTENING on the body, not STRANGER: an unrecognised
-    // face is someone the body is paying attention to, not an alarm. The
-    // kernel serial protocol still says label=STRANGER (host parsers and
-    // presence_metrics key on it); this is display text only.
+    // Presence, not identity, on the dock: any recognised face (owner,
+    // stranger, friend) reads HUMAN; nobody reads ---. The identity label
+    // stays internal — the kernel serial protocol still emits it
+    // (host parsers and presence_metrics key on it), and match thresholds
+    // are unchanged. This is display text only.
     let label = match crate::stigmergy::label() {
-        1 => if crate::stigmergy::owner_locked() { "OWNER*" } else { "OWNER" },
-        2 => "LISTENING",
-        3 => "FRIEND",
-        _ => "UNKNOWN",
+        1 | 2 | 3 => "HUMAN",
+        _ => "---",
     };
     let mut label_buf = [b' '; 16];
     let lb = label.as_bytes();
