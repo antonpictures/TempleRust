@@ -1456,18 +1456,31 @@ fn alien_generate_opencode(model: &str, system: &str, prompt: &str, limit_secs: 
         Err(_) => return empty,
     };
     let stdout = match child.stdout.take() { Some(s) => s, None => return empty };
+    let _stderr = child.stderr.take();
     let mut parser = AlienOpParser::new();
     let mut first_op_ms: Option<u128> = None;
-    let mut reader = std::io::BufReader::new(stdout);
-    use std::io::BufRead;
+    // Hard cap via channel: recv_timeout IS the deadline (a silent agent
+    // cannot block past it); kill + bounded reap afterwards.
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        let mut r = std::io::BufReader::new(stdout);
+        use std::io::BufRead;
+        loop {
+            let mut line = String::new();
+            match r.read_line(&mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => { if tx.send(line).is_err() { break; } }
+            }
+        }
+    });
     let deadline = t0 + Duration::from_secs(limit_secs);
     loop {
-        let mut line = String::new();
-        match reader.read_line(&mut line) {
-            Ok(0) => break,
-            Ok(_) => {}
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() { break; }
+        let line = match rx.recv_timeout(remaining) {
+            Ok(l) => l,
             Err(_) => break,
-        }
+        };
         if let Some(delta) = parse_opencode_text_part(&line) {
             let before = parser.ops.len();
             parser.feed(&delta);
@@ -1475,10 +1488,23 @@ fn alien_generate_opencode(model: &str, system: &str, prompt: &str, limit_secs: 
                 first_op_ms = Some(t0.elapsed().as_millis());
             }
         }
-        if Instant::now() >= deadline { break; }
     }
     let _ = child.kill();
-    let _ = child.wait();
+    let wait_deadline = Instant::now() + Duration::from_millis(500);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                if Instant::now() >= wait_deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => break,
+        }
+    }
     parser.finish();
     let total_ms = t0.elapsed().as_millis();
     let timed_out = total_ms >= (limit_secs as u128) * 1000;
@@ -1688,14 +1714,20 @@ fn alien_run(stream_lock: &Arc<Mutex<UnixStream>>, rx: &std::sync::mpsc::Receive
 // One command cycles every attached model: identity probe + live drawing
 // probe on the real screen, contamination detection, sorted report.
 
-const SWEEP_FREE_PREFERRED: [&str; 5] = [
+/// Curated sweep order (present-only): the five free picks first, then the
+/// two opencode-go models worth measuring. No hard-coded skip list — the
+/// only exclusions are ids recorded UNAVAILABLE in the last sweep report.
+/// (opencode-go/hy4-flash was banned after a no-route error whose id had
+/// been polluted by a stray ESC[D escape; input is ANSI-stripped now.)
+const SWEEP_FREE_PREFERRED: [&str; 7] = [
     "opencode/big-pickle",
     "opencode/deepseek-v4.1-flash-free",
     "opencode/flint-40b-free",
     "opencode/mimo-v2.6-flash-free",
     "opencode/nemotron-3.5-lightning-free",
+    "opencode-go/beam-contributor",
+    "opencode-go/hy4-flash",
 ];
-const SWEEP_SKIP_IDS: [&str; 1] = ["opencode-go/hy4-flash"];
 const SWEEP_BASELINE: &str = "AliceG4U:latest";
 const SWEEP_IDENTITY_PROMPT: &str = "Who are you, in one sentence?";
 const SWEEP_DRAW_SYSTEM: &str = "You are the cortex of TempleRust. You are changing the Ring-0 screen live right now; the human in the room sees every stroke you draw.";
@@ -1747,14 +1779,16 @@ fn parse_sweep_args(toks: &[String]) -> (String, usize, bool, usize, Vec<String>
 /// AliceG4U baseline is appended last unless include_baseline is false
 /// or mode is list.
 fn sweep_select_models(mode: &str, limit: usize, include_baseline: bool, ollama: &[String], llamacpp: &[String], opencode: &[String], unavailable: &[String], explicit: &[String]) -> Vec<String> {
-    let skip = |id: &str| SWEEP_SKIP_IDS.contains(&id) || unavailable.iter().any(|u| u == id);
+    let skip = |id: &str| unavailable.iter().any(|u| u == id);
     let mut out: Vec<String> = Vec::new();
     let mut push = |id: &str, out: &mut Vec<String>| {
         if !out.iter().any(|x| x == id) { out.push(id.to_string()); }
     };
     match mode {
         "list" => {
-            for m in explicit { if !skip(m) { push(m, &mut out); } }
+            // Explicit lists are verbatim: the user named these models,
+            // even ones a previous sweep recorded UNAVAILABLE.
+            for m in explicit { push(m, &mut out); }
         }
         "local" => {
             for m in ollama.iter().chain(llamacpp) { if !skip(m) { push(m, &mut out); } }
@@ -1779,6 +1813,14 @@ fn sweep_select_models(mode: &str, limit: usize, include_baseline: bool, ollama:
                 if taken >= limit { break; }
                 push(m, &mut out);
                 taken += 1;
+            }
+            // Curated opencode-go picks after the free ids, within the cap.
+            for extra in ["opencode-go/beam-contributor", "opencode-go/hy4-flash"] {
+                if taken >= limit { break; }
+                if opencode.iter().any(|m| m == extra) && !skip(extra) {
+                    push(extra, &mut out);
+                    taken += 1;
+                }
             }
         }
     }
@@ -1846,13 +1888,18 @@ fn run_sweep_with<F: FnMut(&str, &str, &str) -> Option<(String, u128)>, S: FnMut
         let mut contaminated = false;
         let mut any_reply = false;
         for _ in 0..rounds.max(1) {
-            let _ = take_opencode_artifacts();
-            if let Some((ans, ms)) = runner(model, "", SWEEP_IDENTITY_PROMPT) {
-                total_ms += ms;
-                any_reply = true;
-                identity = Some(ans);
+            // One probe only for opencode models: the agent-session boot
+            // dominates, so identity+draw doubles the slowest part for
+            // little signal. Local models keep both probes.
+            if !is_opencode_model(model) {
+                let _ = take_opencode_artifacts();
+                if let Some((ans, ms)) = runner(model, "", SWEEP_IDENTITY_PROMPT) {
+                    total_ms += ms;
+                    any_reply = true;
+                    identity = Some(ans);
+                }
+                if !take_opencode_artifacts().is_empty() { contaminated = true; }
             }
-            if !take_opencode_artifacts().is_empty() { contaminated = true; }
 
             let _ = take_opencode_artifacts();
             if let Some((text, ms)) = runner(model, SWEEP_DRAW_SYSTEM, SWEEP_DRAW_PROMPT) {
@@ -6902,15 +6949,28 @@ fn opencode_images_dir() -> PathBuf {
     PathBuf::from(tmp).join("opencode").join("images")
 }
 
-fn opencode_image_files() -> Vec<String> {
+fn opencode_image_snapshot() -> Vec<(String, SystemTime)> {
     match fs::read_dir(opencode_images_dir()) {
-        Ok(rd) => rd.filter_map(|e| e.ok()).map(|e| e.path().to_string_lossy().to_string()).collect(),
+        Ok(rd) => rd.filter_map(|e| {
+            let e = e.ok()?;
+            let m = e.metadata().ok()?.modified().ok()?;
+            Some((e.path().to_string_lossy().to_string(), m))
+        }).collect(),
         Err(_) => Vec::new(),
     }
 }
 
-fn new_image_artifacts(before: &[String], after: &[String]) -> Vec<String> {
-    after.iter().filter(|p| !before.contains(p)).cloned().collect()
+/// Artifacts produced BY THIS CALL: paths not in the before-snapshot, or
+/// pre-existing paths whose mtime moved into the call window. A leftover
+/// file written by the previous model (late flush) has an mtime before
+/// call_start and is never attributed to this call.
+fn new_image_artifacts(before: &[(String, SystemTime)], after: &[(String, SystemTime)], call_start: SystemTime) -> Vec<String> {
+    after.iter().filter(|(path, mtime)| {
+        match before.iter().find(|(bp, _)| bp == path) {
+            None => true,
+            Some((_, bm)) => bm != mtime && *mtime >= call_start,
+        }
+    }).map(|(p, _)| p.clone()).collect()
 }
 
 fn take_opencode_artifacts() -> Vec<String> {
@@ -6932,7 +6992,8 @@ fn ask_opencode_cli(model: &str, prompt: &str, system: &str, _max_tokens: u32, t
     // cannot read (or copy) this repo — an A/B validity requirement, and a
     // safety property for live turns too.
     let _ = fs::create_dir_all("/tmp/abtest-sandbox");
-    let images_before = opencode_image_files();
+    let call_start = SystemTime::now();
+    let images_before = opencode_image_snapshot();
     let mut child = Command::new(OPENCOD_BIN)
         .current_dir("/tmp/abtest-sandbox")
         .args(["run", "-m", model, "--format", "json", &full_prompt])
@@ -6942,30 +7003,58 @@ fn ask_opencode_cli(model: &str, prompt: &str, system: &str, _max_tokens: u32, t
         .spawn()
         .ok()?;
     let stdout = child.stdout.take()?;
-    let stderr = child.stderr.take();
+    let _stderr = child.stderr.take();
     let limit_secs = timeout_secs;
-    let deadline = Instant::now() + Duration::from_secs(limit_secs);
-    let mut out = String::new();
-    let mut reader = std::io::BufReader::new(stdout);
-    use std::io::BufRead;
-    loop {
-        let mut line = String::new();
-        match reader.read_line(&mut line) {
-            Ok(0) => break,
-            Ok(_) => { out.push_str(&line); }
-            Err(_) => break,
+    let deadline = t0 + Duration::from_secs(limit_secs);
+    // Hard cap: a reader thread forwards lines over a channel and the recv
+    // timeout IS the deadline — a silent agent cannot block past it.
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        let mut r = std::io::BufReader::new(stdout);
+        use std::io::BufRead;
+        loop {
+            let mut line = String::new();
+            match r.read_line(&mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => { if tx.send(line).is_err() { break; } }
+            }
         }
-        if Instant::now() >= deadline { break; }
+    });
+    let mut out = String::new();
+    let mut timed_out = false;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() { timed_out = true; break; }
+        match rx.recv_timeout(remaining) {
+            Ok(line) => out.push_str(&line),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => { timed_out = true; break; }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
     }
     let _ = child.kill();
-    let _ = child.wait();
-    // Tool-artifact detection: any new image files the agent generated
-    // during this call are recorded for the A/B harness to mark.
-    for art in new_image_artifacts(&images_before, &opencode_image_files()) {
+    // Reap with a short grace period — never wait unbounded on a dead agent.
+    let wait_deadline = Instant::now() + Duration::from_millis(500);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                if Instant::now() >= wait_deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => break,
+        }
+    }
+    // Tool-artifact detection: files created (or modified) during THIS
+    // call window are recorded for the A/B harness to mark.
+    for art in new_image_artifacts(&images_before, &opencode_image_snapshot(), call_start) {
         daemon_log(&format!("[OPENCODE] tool artifact {}", art));
         if let Ok(mut g) = OPENCODE_ARTIFACTS.lock() { g.push(art); }
     }
-    if Instant::now() >= deadline {
+    if timed_out {
         println!("[CORTEX] model={} gen_ms={} out_chars=0 (timeout)", model, t0.elapsed().as_millis());
         daemon_log(&format!("[OPENCODE] timeout after {}s for {}", limit_secs, model));
         return None;
@@ -11421,11 +11510,37 @@ mod listening_mode_tests {
 
     #[test]
     fn opencode_artifact_diff() {
-        let before = vec!["/tmp/opencode/images/old.png".to_string()];
-        let after = vec!["/tmp/opencode/images/old.png".to_string(), "/tmp/opencode/images/house.png".to_string()];
-        assert_eq!(new_image_artifacts(&before, &after), vec!["/tmp/opencode/images/house.png".to_string()]);
-        assert!(new_image_artifacts(&after, &after).is_empty());
-        assert!(new_image_artifacts(&[], &[]).is_empty());
+        use std::time::{Duration, SystemTime};
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let before = vec![("/tmp/opencode/images/old.png".to_string(), t0)];
+        // New file during the window -> artifact.
+        let after = vec![
+            ("/tmp/opencode/images/old.png".to_string(), t0),
+            ("/tmp/opencode/images/house.png".to_string(), t0 + Duration::from_secs(5)),
+        ];
+        assert_eq!(new_image_artifacts(&before, &after, t0 + Duration::from_secs(1)),
+            vec!["/tmp/opencode/images/house.png".to_string()]);
+        // Pre-existing file rewritten during the window -> artifact.
+        let after2 = vec![("/tmp/opencode/images/old.png".to_string(), t0 + Duration::from_secs(9))];
+        assert_eq!(new_image_artifacts(&before, &after2, t0 + Duration::from_secs(1)),
+            vec!["/tmp/opencode/images/old.png".to_string()]);
+        // Leftover from the PREVIOUS call: present in the before-snapshot
+        // with an old mtime, untouched during this call -> not attributed.
+        let before3 = vec![("/tmp/opencode/images/late.png".to_string(), t0 + Duration::from_secs(2))];
+        assert!(new_image_artifacts(&before3, &before3, t0 + Duration::from_secs(500)).is_empty());
+        assert!(new_image_artifacts(&[], &[], t0).is_empty());
+    }
+
+    #[test]
+    fn opencode_cap_is_hard() {
+        // Source audit: the CLI reader must enforce the deadline via a
+        // channel recv_timeout + kill, not a blocking read_line check.
+        let src = include_str!("temple_bridge.rs");
+        let start = src.find("fn ask_opencode_cli").expect("ask_opencode_cli missing");
+        let body = &src[start..start + 6_000];
+        assert!(body.contains("recv_timeout"), "opencode read must be deadline-bounded");
+        assert!(body.contains("try_wait"), "opencode reap must be bounded");
+        assert!(!src.contains(concat!("SWEEP_SKIP", "_IDS")), "hardcoded skip list must be gone");
     }
 
     #[test]
@@ -11484,6 +11599,14 @@ mod listening_mode_tests {
         assert!(!sel3.contains(&"opencode-go/hy4-flash".to_string()));
         // Paid ids never selected in free mode.
         assert!(!sel.contains(&"google/gemini-3-pro".to_string()));
+        // Curated opencode-go picks join after the free five when present
+        // (hy4-flash's old ban was an ANSI-polluted id from before the
+        // input strip; only report-recorded UNAVAILABLE skips now).
+        let oc2: Vec<String> = ["opencode-go/beam-contributor", "opencode-go/hy4-flash", "opencode/big-pickle"]
+            .iter().map(|s| s.to_string()).collect();
+        let sel4 = sweep_select_models("free", 6, false, &[], &[], &oc2, &[], &[]);
+        assert!(sel4.contains(&"opencode-go/beam-contributor".to_string()), "beam in curated set: {:?}", sel4);
+        assert!(sel4.contains(&"opencode-go/hy4-flash".to_string()), "hy4-flash un-banned: {:?}", sel4);
     }
 
     #[test]
