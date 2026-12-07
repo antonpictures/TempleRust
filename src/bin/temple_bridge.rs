@@ -2892,163 +2892,6 @@ fn omni_reflex_turn(
     false
 }
 
-/// Stranger-channel features: duration/peak/RMS/ZCR plus an FNV hash of
-/// duration, peak, 8 RMS buckets, ZCR, time-of-day and face label. The same
-/// phrase tends to yield the same 32 bits, so a recurring TV voice gets a
-/// stable oracular identity instead of fresh noise every segment.
-fn stranger_features(samples: &[f32], face_label: u8, now_ms: i64) -> (u32, f64, f64, f32, f32) {
-    let n = samples.len().max(1);
-    let duration_s = samples.len() as f64 / crate::engine_voiceprint::SR as f64;
-    let mut peak = 0.0f32;
-    let mut sum_sq = 0.0f64;
-    let mut crossings = 0u32;
-    let mut bucket_sq = [0.0f64; 8];
-    let mut bucket_n = [0usize; 8];
-    for (i, &s) in samples.iter().enumerate() {
-        peak = peak.max(s.abs());
-        sum_sq += (s as f64) * (s as f64);
-        let b = (i * 8 / n).min(7);
-        bucket_sq[b] += (s as f64) * (s as f64);
-        bucket_n[b] += 1;
-        if i > 0 && ((samples[i - 1] < 0.0 && s >= 0.0) || (samples[i - 1] >= 0.0 && s < 0.0)) {
-            crossings += 1;
-        }
-    }
-    let rms = (sum_sq / n as f64).sqrt() as f32;
-    let zcr = crossings as f64 / (2.0 * n as f64);
-    let mut h: u32 = 2_166_136_261;
-    let mut mix = |v: u32| {
-        for byte in v.to_le_bytes() {
-            h ^= byte as u32;
-            h = h.wrapping_mul(16_777_619);
-        }
-    };
-    mix((duration_s * 1000.0) as u32);
-    mix((peak * 1000.0) as u32);
-    for b in 0..8 {
-        let brms = if bucket_n[b] > 0 { (bucket_sq[b] / bucket_n[b] as f64).sqrt() } else { 0.0 };
-        mix((brms * 1000.0) as u32);
-    }
-    mix((zcr * 1000.0) as u32);
-    // Quantize time-of-day to 10-minute buckets: the same phrase inside one
-    // bucket keeps a stable identity, while the oracle still drifts slowly.
-    mix((((now_ms / 1000).rem_euclid(86_400)) / 600) as u32);
-    mix(face_label as u32);
-    h ^= h >> 16;
-    h = h.wrapping_mul(0x7feb_352d);
-    h ^= h >> 15;
-    (h, duration_s, zcr, peak, rms)
-}
-
-fn classify_stranger(duration_s: f64, zcr: f64) -> &'static str {
-    if zcr > 0.28 {
-        "doodle"
-    } else if duration_s < 1.2 {
-        "word"
-    } else {
-        "passage"
-    }
-}
-
-fn send_shell_cmd(lock: &Arc<Mutex<UnixStream>>, cmd: &str) -> String {
-    let Ok(mut s) = lock.lock() else { return String::new() };
-    if writeln!(s, "{}", cmd).is_err() {
-        return String::new();
-    }
-    let _ = s.flush();
-    std::thread::sleep(Duration::from_millis(250));
-    drain_socket(&mut s)
-}
-
-fn receipt_value(out: &str, marker: &str) -> String {
-    // Values may contain spaces ("I AM", "PSALM 46:10"): take to end of line.
-    out.split(marker)
-        .nth(1)
-        .map(|r| r.lines().next().unwrap_or("").trim().to_string())
-        .unwrap_or_default()
-}
-
-/// The Stranger Channel: unknown audio gets an oracular answer in kind —
-/// word for a short burst, passage for sustained speech, doodle for noise —
-/// without Whisper/LFM3/Alice ever seeing it. Speech is budgeted to at most
-/// one line per 45 s and only when `bits % 3 == 0`.
-fn stranger_oracle(
-    stream_lock: &Arc<Mutex<UnixStream>>,
-    wav_path: &str,
-    speak_enabled: bool,
-    voice: &str,
-) -> bool {
-    use std::sync::atomic::{AtomicI64, Ordering};
-    static LAST_RENDER_MS: AtomicI64 = AtomicI64::new(0);
-    static LAST_SPEAK_MS: AtomicI64 = AtomicI64::new(0);
-    const BANK: [&str; 6] = [
-        "A VOICE I DO NOT KNOW",
-        "SOMEONE ELSE IS SPEAKING",
-        "I HEAR A STRANGER",
-        "THE VOICE IS NOT ENROLLED",
-        "NOT MY OWNER",
-        "I AM LISTENING TO A STRANGER",
-    ];
-
-    let Ok(samples) = engine_voiceprint::load_wav_16k(std::path::Path::new(wav_path)) else {
-        return false;
-    };
-    if samples.len() < 1600 {
-        return false;
-    }
-    let now = now_millis();
-    if LOOP_ACTIVE.load(Ordering::Relaxed) {
-        return true; // /loop owns the screen; stranger rendering stays silent
-    }
-    if now - LAST_RENDER_MS.load(Ordering::Relaxed) < 3_000 {
-        eprintln!("[STRANGER] render suppressed (3s cooldown)");
-        return true;
-    }
-    LAST_RENDER_MS.store(now, Ordering::Relaxed);
-
-    let face = debounced_stig_label();
-    let (bits, duration_s, zcr, peak, rms) = stranger_features(&samples, face, now);
-    let kind = classify_stranger(duration_s, zcr);
-
-    let _ = send_shell_cmd(stream_lock, &format!("god ins {:08x}", bits));
-    let out = send_shell_cmd(stream_lock, &format!("god {}", kind));
-
-    let spoken_line: String = match kind {
-        "word" => {
-            let w = receipt_value(&out, "word=");
-            if w.is_empty() { BANK[(bits % 6) as usize].to_string() } else { format!("I hear: {}", w) }
-        }
-        "passage" => {
-            let r = receipt_value(&out, "ref=");
-            if r.is_empty() { BANK[(bits % 6) as usize].to_string() } else { r }
-        }
-        _ => BANK[(bits % 6) as usize].to_string(),
-    };
-
-    let mut spoken = false;
-    if speak_enabled
-        && !is_tts_muted()
-        && !CORTEX_BUSY.load(Ordering::Relaxed)
-        && bits % 3 == 0
-        && now - LAST_SPEAK_MS.load(Ordering::Relaxed) >= 45_000
-    {
-        let _ = std::fs::write("/tmp/temple-live-guarded", "1");
-        speak(&spoken_line, voice);
-        let _ = std::fs::remove_file("/tmp/temple-live-guarded");
-        LAST_SPEAK_MS.store(now, Ordering::Relaxed);
-        spoken = true;
-    }
-    eprintln!(
-        "[STRANGER] kind={} bits={:08x} dur={:.2}s zcr={:.3} peak={:.3} rms={:.4} spoken={} line={:?}",
-        kind, bits, duration_s, zcr, peak, rms, spoken, spoken_line
-    );
-    daemon_log(&format!(
-        "[STRANGER] kind={} bits={:08x} dur={:.2} zcr={:.3} spoken={}",
-        kind, bits, duration_s, zcr, spoken
-    ));
-    true
-}
-
 /// AliceG4U compiles LFM3-Omni's mutation intent into one validated HolyRust
 /// command. LFM3 supplies intent (what); Alice supplies code (how); Ring-0
 /// executes it. No decorative drawing is involved.
@@ -4446,8 +4289,8 @@ fn live_ear_thread(stream_lock: Arc<Mutex<UnixStream>>, speak_enabled: bool, _vo
             bc_echo = false;
             let wav_path = line[8..].trim().to_string();
             // `ear off` / `presence off` must mean it: a segment that arrives
-            // while the ear is disabled is dropped before identity, oracle or
-            // model work, not just hidden from the sense daemon.
+            // while the ear is disabled is dropped before identity or model
+            // work, not just hidden from the sense daemon.
             if !EAR_ENABLED.load(Ordering::Relaxed) {
                 eprintln!("[LIVE_EAR] segment ignored (ear off): {}", wav_path);
                 continue;
@@ -4460,21 +4303,19 @@ fn live_ear_thread(stream_lock: Arc<Mutex<UnixStream>>, speak_enabled: bool, _vo
                 continue;
             }
             // Voice identity gate: only a positive biometric match is verified
-            // owner speech. Unknown voices with no owner face go to the
-            // Stranger Channel (oracle in kind, no Whisper/LFM3). Unknown
-            // voices while the owner is in frame fall through to live_turn,
-            // which stores them as background and still requires a wake word.
+            // owner speech. Unverified voices fall through to live_turn,
+            // which answers them under listen-open or stores them silent
+            // behind the wake-word gate.
             let mut owner_voice_verified = false;
             if voice_id_enabled() {
                 if let Some((matches, dist, thr)) = voice_identity(Some(&wav_path)) {
                     if !matches {
                         eprintln!("[LIVE] voice mismatch (dist={:.3} thr={:.3}) — unverified, not ignored", dist, thr);
                         daemon_log(&format!("[LIVE] voice mismatch dist={:.3} thr={:.3}", dist, thr));
-                        // Keep the segment: live_turn still requires a wake word
-                        // for unverified audio, so the owner can be heard while
-                        // a stale voiceprint is recalibrated. The stranger
-                        // oracle is no longer fired automatically here - it
-                        // spoke religious passages over TV audio, unasked.
+                        // Keep the segment: a stale voiceprint must not silence
+                        // the owner while it is recalibrated. (The old Stranger
+                        // oracle was deleted: zero call sites, and it spoke
+                        // passages over TV audio, unasked.)
                     } else {
                         owner_voice_verified = true;
                         eprintln!("[LIVE] voice match (dist={:.3} thr={:.3})", dist, thr);
@@ -4482,9 +4323,8 @@ fn live_ear_thread(stream_lock: Arc<Mutex<UnixStream>>, speak_enabled: bool, _vo
                 }
             }
             // No profile / identity check unavailable (voice_identity -> None):
-            // never oracle the owner. Fall through to live_turn, which stores
-            // the segment as unverified background and still requires a wake
-            // word before any speech or drawing.
+            // fall through to live_turn with provenance unverified (the wake
+            // gate applies there unless listen-open is on).
             // Get Bonsai bridge line if fresh
             let bridge = {
                 let mut g = BONSAI_BRIDGE_LINE.lock().unwrap();
@@ -8998,31 +8838,6 @@ mod answer_drawing_tests {
         );
     }
 
-    #[test]
-    fn stranger_classifies_by_shape() {
-        assert_eq!(classify_stranger(0.5, 0.10), "word");
-        assert_eq!(classify_stranger(3.0, 0.10), "passage");
-        assert_eq!(classify_stranger(0.5, 0.40), "doodle");
-        assert_eq!(classify_stranger(3.0, 0.40), "doodle");
-    }
-
-    #[test]
-    fn stranger_bits_are_stable_for_same_sound() {
-        let samples: Vec<f32> = (0..16_000)
-            .map(|i| 0.2 * ((i as f64 * 0.01).sin()) as f32)
-            .collect();
-        let a = stranger_features(&samples, 0, 1_700_000_000_000);
-        // One minute later, same 10-minute bucket: identity must not drift.
-        let b = stranger_features(&samples, 0, 1_700_000_060_000);
-        assert_eq!(a.0, b.0);
-        assert!((a.1 - 1.0).abs() < 0.01);
-    }
-
-    #[test]
-    fn receipt_values_keep_spaces() {
-        assert_eq!(receipt_value("[GOD] word=I AM\r\nholy> ", "word="), "I AM");
-        assert_eq!(receipt_value("[GOD] passage ref=PSALM 46:10\r\nholy> ", "ref="), "PSALM 46:10");
-    }
 }
 
 
