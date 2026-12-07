@@ -235,6 +235,39 @@ static REBOOT_SEEN: AtomicBool = AtomicBool::new(false);
 static LAST_SENT: Mutex<Option<[i64; 8]>> = Mutex::new(None);
 static LAST_SCRATCH: Mutex<[i64; 8]> = Mutex::new([0; 8]);
 static TTS_MUTE_UNTIL_MS: AtomicI64 = AtomicI64::new(0);
+/// When the last playback (any play_cancellable call) actually ended.
+/// Echo-tail detection: segments arriving during playback or within
+/// 600 ms after this are her own voice until proven otherwise.
+static LAST_TTS_END_MS: AtomicI64 = AtomicI64::new(0);
+/// True while `calibrate face` owns the room: ear segments/cues dropped,
+/// no ear-originated TTS. The measurement must be exclusive.
+static CALIBRATING: AtomicBool = AtomicBool::new(false);
+/// True while `dictate` records: the live ear's segments/cues are dropped
+/// so two consumers never fight over the same mic turn.
+static DICTATING: AtomicBool = AtomicBool::new(false);
+
+/// Ear input is suppressed wholesale while calibrating or dictating.
+fn ear_input_blocked() -> bool {
+    CALIBRATING.load(Ordering::Relaxed) || DICTATING.load(Ordering::Relaxed)
+}
+
+/// Playback truth: a child is registered in PLAYING_CHILD right now.
+/// (is_tts_muted is a timer estimate; this is the actual state.)
+fn tts_playing_now() -> bool {
+    PLAYING_CHILD.lock().map(|g| g.is_some()).unwrap_or(false)
+}
+
+/// Echo decision: a segment is her own voice if it arrived during playback
+/// or within the 600 ms tail after playback ended.
+fn is_echo_segment(playing: bool, last_end_ms: i64, now_ms: i64) -> bool {
+    playing || (last_end_ms > 0 && now_ms - last_end_ms <= 600)
+}
+
+/// Drop echo segments unless a real human claim overrides: verified owner
+/// voice (real barge-in) or a wake word in the transcript (listen-gate mode).
+fn should_drop_echo_segment(echo: bool, owner_voice_verified: bool, wake_word_present: bool) -> bool {
+    echo && !owner_voice_verified && !wake_word_present
+}
 // Serialize ALL speech output: speak() and the live-turn playback write the
 // same /tmp/temple_vocal.wav and spawn afplay/say; without a lock, concurrent
 // novelty/cortex/live threads garble and overlap each other's audio.
@@ -547,19 +580,6 @@ fn is_tts_muted() -> bool {
     now_millis() < TTS_MUTE_UNTIL_MS.load(Ordering::Relaxed)
 }
 
-/// Turn-taking: while she is speaking (plus the echo tail), hold the next
-/// segment instead of dropping it or talking over her. Returns true once
-/// unmuted, false if the cap elapsed (caller proceeds; live_turn re-checks
-/// and drops with its own log line). Polls the existing mute window — no
-/// new state.
-fn wait_until_unmuted(max_ms: u64) -> bool {
-    let deadline = Instant::now() + Duration::from_millis(max_ms);
-    while is_tts_muted() && Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(100));
-    }
-    !is_tts_muted()
-}
-
 fn note_tts_speaking(text: &str) {
     let words = text.split_whitespace().count().max(1);
     let duration_ms = (words as i64 * 380 + 1200) + 800;
@@ -853,6 +873,7 @@ fn play_cancellable(spawn: impl FnOnce() -> Option<Child>) -> bool {
         thread::sleep(Duration::from_millis(15));
     }
     let _ = fs::remove_file("/tmp/temple-live-guarded");
+    LAST_TTS_END_MS.store(now_millis(), Ordering::Relaxed);
     completed
 }
 
@@ -2550,6 +2571,12 @@ fn collect_face_window(want_label: u8, secs: u64) -> Vec<i64> {
 /// and a recommendation. Changes no constant; appends the run (samples
 /// included) to ~/.sifta-logs/face-calibration.txt for the record.
 fn calibrate_face() {
+    // Exclusive measurement: ear segments, back-channels and ear-originated
+    // TTS are suspended so the conversation cannot pollute either window
+    // (her own voice in window 2 would become fake "stranger" audio).
+    CALIBRATING.store(true, Ordering::Relaxed);
+    println!("[CALIBRATE] ear suspended (calibration exclusive)");
+    daemon_log("[CALIBRATE] ear suspended");
     println!("[CALIBRATE] face calibration — window 1/2: look at the camera for 20s…");
     daemon_log("[CALIBRATE] face window 1/2 owner");
     let owner = collect_face_window(1, 20);
@@ -2572,7 +2599,9 @@ fn calibrate_face() {
             "no recommendation (insufficient samples); keeping FACE_THRESHOLD=2200".to_string()
         }
     };
-    daemon_log(&format!("[CALIBRATE] owner n={} stranger n={} -> {}", owner.len(), stranger.len(), rec_line));
+    CALIBRATING.store(false, Ordering::Relaxed);
+    println!("[CALIBRATE] ear resumed");
+    daemon_log(&format!("[CALIBRATE] owner n={} stranger n={} -> {}; ear resumed", owner.len(), stranger.len(), rec_line));
 
     let path = sifta_log_dir().join("face-calibration.txt");
     if let Some(parent) = path.parent() { let _ = fs::create_dir_all(parent); }
@@ -3022,19 +3051,45 @@ fn parrot_overlap(reply: &str, transcript: &str) -> f64 {
 /// only a near-verbatim echo feeds the loop and gets muted.
 const PARROT_SUPPRESS_OVERLAP: f64 = 0.95;
 
-/// Decide whether a parrot-retry reply may be spoken: non-empty, not a
-/// mutation directive (those are handled silently, never spoken verbatim),
-/// and itself below the echo threshold against the transcript.
-fn clean_retry_reply(text: &str, transcript: &str) -> Option<String> {
-    let t = text.trim();
-    if t.is_empty()
-        || t.starts_with("MUTATE:")
-        || t.starts_with("mutate:")
-        || parrot_overlap(t, transcript) >= PARROT_SUPPRESS_OVERLAP
-    {
+/// Trim wrapper noise a model likes to add around a reply: quotes,
+/// backticks, asterisks, surrounding punctuation/whitespace.
+fn normalize_spoken_candidate(s: &str) -> String {
+    s.trim()
+        .trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | '*' | '.' | ',' | ';' | ':' | '!' | '?' | ' ' | '\t' | '\r' | '\n'))
+        .to_string()
+}
+
+/// True for machine tokens that must never be spoken: anything containing
+/// `mutate:` anywhere (a quote/markdown prefix must not defeat the check),
+/// a single alphanumeric/underscore token (`fly_circle_once`), or any
+/// underscore-joined string with no spaces. The cost is accepted: genuine
+/// one-word replies fall back to the honest sentence instead.
+fn is_machine_token_reply(clean: &str) -> bool {
+    if clean.to_lowercase().contains("mutate:") { return true; }
+    let t = clean.trim();
+    if !t.is_empty() && t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') { return true; }
+    if t.contains('_') && !t.contains(' ') { return true; }
+    false
+}
+
+/// Normalize a retry reply and reject machine tokens / draw commands.
+/// Shared by the parrot retry and the MUTATE-retry paths.
+fn clean_spoken_reply(ans: &str) -> Option<String> {
+    let clean = normalize_spoken_candidate(strip_say_prefix(ans));
+    if clean.is_empty() || is_machine_token_reply(&clean) || clean.to_lowercase().contains("draw ") {
         return None;
     }
-    Some(t.to_string())
+    Some(clean)
+}
+
+/// Decide whether a parrot-retry reply may be spoken: passes the spoken
+/// cleanliness check and is itself below the echo threshold.
+fn clean_retry_reply(text: &str, transcript: &str) -> Option<String> {
+    let t = clean_spoken_reply(text)?;
+    if parrot_overlap(&t, transcript) >= PARROT_SUPPRESS_OVERLAP {
+        return None;
+    }
+    Some(t)
 }
 
 /// True when the room's words ask for something visual, the only case where
@@ -3073,10 +3128,7 @@ fn retry_as_spoken(cortex: &str, transcript: &str, state: &str) -> Option<String
                   Do not repeat the room's words verbatim.";
     let prompt = format!("{}\nThe person just said: {}", state, transcript);
     let ans = ask_ollama_turn(cortex, &prompt, system, 48, 25)?;
-    let clean = strip_say_prefix(&ans).trim().to_string();
-    let lower = clean.to_lowercase();
-    if clean.is_empty() || lower.starts_with("mutate:") || lower.contains("draw ") { return None; }
-    Some(clean)
+    clean_spoken_reply(&ans)
 }
 
 /// Live turn: send a captured utterance WAV to LFM3-Omni (audio in) and speak
@@ -4105,7 +4157,6 @@ fn live_ear_thread(stream_lock: Arc<Mutex<UnixStream>>, speak_enabled: bool, _vo
     }
     let mut bc_played: u32 = 0;
     let mut bc_last_elapsed: Option<u64> = None;
-    let mut bc_utterance: u32 = 0;
     while let Ok(line) = rx.recv() {
         if line == "READY" {
             println!("[LIVE_EAR] listener ready");
@@ -4115,7 +4166,7 @@ fn live_ear_thread(stream_lock: Arc<Mutex<UnixStream>>, speak_enabled: bool, _vo
         if line == "SPEECH_START" {
             bc_played = 0;
             bc_last_elapsed = None;
-            bc_utterance += 1;
+            if ear_input_blocked() { continue; }
             // Barge-in: only counts while audio is actually playing, so a turn
             // that is thinking or idle is never cut by the next utterance.
             if EAR_ENABLED.load(Ordering::Relaxed)
@@ -4134,10 +4185,12 @@ fn live_ear_thread(stream_lock: Arc<Mutex<UnixStream>>, speak_enabled: bool, _vo
             // at segment end), never over TTS, max 2 per utterance.
             if let Ok(elapsed) = ms_s.trim().parse::<u64>() {
                 let owner_face = debounced_stig_label() == 1;
-                if speak_enabled && backchannel_due(elapsed, bc_played, bc_last_elapsed, owner_face, is_tts_muted()) {
+                // Playback truth is PLAYING_CHILD, not the mute timer.
+                if speak_enabled && !ear_input_blocked() && backchannel_due(elapsed, bc_played, bc_last_elapsed, owner_face, tts_playing_now()) {
                     bc_played += 1;
                     bc_last_elapsed = Some(elapsed);
-                    let n = ((bc_utterance + bc_played - 1) % 3 + 1) as u32;
+                    // Per-utterance rotation: first cue is always cue 1.
+                    let n = bc_played;
                     let path = backchannel_path(n);
                     if std::path::Path::new(&path).exists() {
                         println!("[BACKCHANNEL] cue {} at {}ms speech", n, elapsed);
@@ -4157,6 +4210,13 @@ fn live_ear_thread(stream_lock: Arc<Mutex<UnixStream>>, speak_enabled: bool, _vo
             // model work, not just hidden from the sense daemon.
             if !EAR_ENABLED.load(Ordering::Relaxed) {
                 eprintln!("[LIVE_EAR] segment ignored (ear off): {}", wav_path);
+                continue;
+            }
+            // Calibration/dictation own the room and the mic exclusively:
+            // no segment gets identity, cortex or TTS work meanwhile.
+            if ear_input_blocked() {
+                eprintln!("[LIVE_EAR] segment dropped (calibration/dictation exclusive): {}", wav_path);
+                daemon_log("[LIVE_EAR] segment dropped (exclusive mode)");
                 continue;
             }
             // Voice identity gate: only a positive biometric match is verified
@@ -4201,17 +4261,22 @@ fn live_ear_thread(stream_lock: Arc<Mutex<UnixStream>>, speak_enabled: bool, _vo
                     None
                 }
             };
-            // Turn-taking: if she is still speaking (or in the echo tail),
-            // hold this segment until she finishes instead of dropping it
-            // or starting a second voice over hers. Capped at 20 s;
-            // live_turn re-checks the mute window itself.
-            if is_tts_muted() {
-                eprintln!("[LIVE_EAR] she is speaking — holding segment (turn-taking): {}", wav_path);
-                if wait_until_unmuted(20_000) {
-                    eprintln!("[LIVE_EAR] speech finished — processing held segment");
-                } else {
-                    eprintln!("[LIVE_EAR] still muted after 20s hold — proceeding, live_turn will decide");
+            // Echo guard: a segment captured while she was speaking (or
+            // within 600 ms after playback ended) is her own voice until
+            // proven otherwise. Holding and processing it was the self-talk
+            // loop; drop it unless a verified owner barge or a wake word in
+            // the transcript claims it for a human.
+            if is_echo_segment(tts_playing_now(), LAST_TTS_END_MS.load(Ordering::Relaxed), now_millis()) {
+                let wake = !owner_voice_verified
+                    && whisper_transcribe(&wav_path)
+                        .map(|t| ear_gate_check(Some(&t)).0)
+                        .unwrap_or(false);
+                if should_drop_echo_segment(true, owner_voice_verified, wake) {
+                    eprintln!("[LIVE_EAR] echo-tail segment discarded: {}", wav_path);
+                    daemon_log("[LIVE_EAR] echo-tail segment discarded");
+                    continue;
                 }
+                eprintln!("[LIVE_EAR] echo-window segment kept (owner-verified or wake word): {}", wav_path);
             }
             let _ = live_turn(&stream_lock, &wav_path, bridge.as_deref(), speak_enabled, owner_voice_verified);
         } else if line.starts_with("ERROR ") {
@@ -4904,6 +4969,7 @@ fn stigmergy_daemon(stream_lock: Arc<Mutex<UnixStream>>, speak_enabled: bool, vo
             let now_ms = now_millis();
             if speak_enabled
                 && EAR_ENABLED.load(Ordering::Relaxed)
+                && !ear_input_blocked()
                 && !LOOP_ACTIVE.load(Ordering::Relaxed)
                 && !is_tts_muted()
                 && should_acknowledge_new_face(prev_label, now_label, LAST_FACE_ACK_MS.load(Ordering::Relaxed), now_ms)
@@ -7430,7 +7496,17 @@ fn main() {
         // goal just like `listen` (which is dictate 3 on the fixed timer).
         if goal_lower == "dictate" || goal_lower.starts_with("dictate ") {
             let secs = parse_dictate_secs(&goal_string["dictate".len()..]);
-            if let Some(spoken) = transcribe_microphone(secs) {
+            // Dictate owns the mic for the record window: the live ear's
+            // segments/cues are dropped meanwhile instead of two processes
+            // producing garbage audio for each other.
+            DICTATING.store(true, Ordering::Relaxed);
+            println!("[DICTATE] ear paused ({}s record)", secs);
+            daemon_log("[DICTATE] ear paused");
+            let heard = transcribe_microphone(secs);
+            DICTATING.store(false, Ordering::Relaxed);
+            println!("[DICTATE] ear resumed");
+            daemon_log("[DICTATE] ear resumed");
+            if let Some(spoken) = heard {
                 goal_string = spoken;
             } else {
                 continue;
@@ -8536,10 +8612,10 @@ mod answer_drawing_tests {
         assert_eq!(clean_retry_reply("mutate: draw a sun", room), None);
         // Empty -> nothing to say.
         assert_eq!(clean_retry_reply("   ", room), None);
-        // Fresh answer in own words -> accepted.
+        // Fresh answer in own words -> accepted (wrapper punctuation trimmed).
         assert_eq!(
             clean_retry_reply("Afternoon. The room sounds like a documentary is running.", room),
-            Some("Afternoon. The room sounds like a documentary is running.".to_string())
+            Some("Afternoon. The room sounds like a documentary is running".to_string())
         );
     }
 
@@ -9011,6 +9087,22 @@ mod barge_in_tests {
     }
 
     #[test]
+    fn backchannel_blocked_while_playing_child_present() {
+        let _serial = TEST_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // Playback truth is the registered child, not the mute timer.
+        assert!(!tts_playing_now());
+        assert!(backchannel_due(5_000, 0, None, true, tts_playing_now()));
+        let child = sleeper().expect("sleep spawns");
+        if let Ok(mut g) = PLAYING_CHILD.lock() { *g = Some(child); }
+        assert!(tts_playing_now());
+        assert!(!backchannel_due(5_000, 0, None, true, tts_playing_now()), "cue fired over playback");
+        if let Ok(mut g) = PLAYING_CHILD.lock() {
+            if let Some(mut c) = g.take() { let _ = c.kill(); let _ = c.wait(); }
+        }
+        assert!(!tts_playing_now());
+    }
+
+    #[test]
     fn a_barge_kills_a_long_playback_promptly() {
         let _serial = TEST_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         BARGE_ENABLED.store(true, Ordering::Relaxed);
@@ -9353,5 +9445,54 @@ mod duplex_tests {
         assert_eq!(creature_mood_for_turn(0, 90), "curious");
         assert_eq!(creature_mood_for_turn(2, 40), "calm");
         assert_eq!(creature_mood_for_turn(0, 0), "calm");
+    }
+}
+
+#[cfg(test)]
+mod feedback_loop_tests {
+    use super::*;
+
+    #[test]
+    fn echo_tail_window() {
+        // During playback, and for 600 ms after it ended: echo.
+        assert!(is_echo_segment(true, 0, 10_000));
+        assert!(is_echo_segment(false, 10_000, 10_600));
+        assert!(is_echo_segment(false, 10_000, 10_000));
+        // Past the tail, or never played: not echo.
+        assert!(!is_echo_segment(false, 10_000, 10_601));
+        assert!(!is_echo_segment(false, 0, 10_000));
+    }
+
+    #[test]
+    fn echo_drop_exceptions() {
+        assert!(should_drop_echo_segment(true, false, false));
+        assert!(!should_drop_echo_segment(true, true, false)); // verified owner barge
+        assert!(!should_drop_echo_segment(true, false, true)); // wake word present
+        assert!(!should_drop_echo_segment(false, false, false));
+    }
+
+    #[test]
+    fn machine_tokens_never_spoken() {
+        assert_eq!(clean_spoken_reply("MUTATE: x_y"), None);
+        assert_eq!(clean_spoken_reply("**MUTATE:** x_y"), None);
+        assert_eq!(clean_spoken_reply("`MUTATE: slight_tilt_head`"), None);
+        assert_eq!(clean_spoken_reply("fly_circle_once"), None);
+        assert_eq!(clean_spoken_reply("say fly_circle_once"), None);
+        assert_eq!(clean_spoken_reply("draw a circle"), None);
+        assert_eq!(clean_spoken_reply("I can see you."), Some("I can see you".to_string()));
+        assert_eq!(clean_spoken_reply("\"Good afternoon.\""), Some("Good afternoon".to_string()));
+    }
+
+    #[test]
+    fn exclusive_modes_block_ear_input() {
+        assert!(!ear_input_blocked());
+        CALIBRATING.store(true, Ordering::Relaxed);
+        assert!(ear_input_blocked());
+        CALIBRATING.store(false, Ordering::Relaxed);
+        assert!(!ear_input_blocked());
+        DICTATING.store(true, Ordering::Relaxed);
+        assert!(ear_input_blocked());
+        DICTATING.store(false, Ordering::Relaxed);
+        assert!(!ear_input_blocked());
     }
 }

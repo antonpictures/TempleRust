@@ -99,7 +99,7 @@
     "src/bin/retina_face.rs": "affeb34f30b00f87aef2ba148b039a837236492e514e5bef0057312a59271d37",
     "src/bin/run_llm_loop.rs": "41c6e069f77f0dbfc2e77dc812c8d854b9f32ee9cb8e46cebd7850675f0bf427",
     "src/bin/sense_bridge.rs": "9ff5d4cea08355c5ae1bd425e50a38f06c2b4570ae757ac6ad928c0f1f3fddca",
-    "src/bin/temple_bridge.rs": "2a979876689c42f7d6153dfabf672028892229aa22aca3b0a148c4acef674234",
+    "src/bin/temple_bridge.rs": "1dd04c115af5280c7ab635b2fa8e66a2136d919d3912eff2aa83d929b430dd47",
     "src/bin/test_reflex.rs": "677ab165b134721c7482b58be54302bdebf4c23746744a153775b017f7a5a87e",
     "src/bin/tool_analyze_overnight.rs": "bc0028c160b8aa5350525147e2ac0b073a670fc70d1600c49499c35d96d81806",
     "src/bin/tool_self_improve_tick.rs": "893ed56da6cf6e1cc73cfe44b4e1ae1a8370a57918fe88c672c44e66edb910e1",
@@ -179,5 +179,5 @@
   },
   "image_sha256": "063a6db77ce8efae19aacc91438f18367b10de1907695ddc32d23694dc11469a",
   "nightly_packer_toolchain": "rustc 1.102.0-nightly (c82ce1563 2026-11-27)",
-  "snapshot_sha256": "44b5477183fa401e58e3daf36395c4afec0a3acd95975b2431a0e7cfb64d24ca"
+  "snapshot_sha256": "0c76f08424a408494420e46d59788eab9eb85ce1e86cc09aacc5e81b4245209d"
 }
