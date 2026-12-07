@@ -1268,6 +1268,373 @@ fn take_fresh_pending_research() -> String {
     }
 }
 
+// ---- alien: drawing-only first-contact game -------------------------------
+// The model may only communicate by drawing. Ops stream in, parse as they
+// arrive (first_op_ms), then the whole round ships to Ring-0 in ONE batched
+// COM1 exchange — no per-op 250 ms sleeps. draw text is always dropped.
+
+const ALIEN_CONCEPTS: [&str; 8] = ["APPLE", "WATER", "FIRE", "HOUSE", "DANGER", "FRIEND", "BIRD", "LADDER"];
+const ALIEN_SYSTEM: &str = "You are an alien whose only channel is drawing on a 1264x684 16-colour screen.";
+
+fn alien_round_prompt(concept: &str) -> String {
+    format!("Draw `{}` so a human can guess it. Output ONLY draw commands, max 6, no text and no `draw text`.", concept)
+}
+
+fn alien_feedback_prompt(guess: &str, concept: &str) -> String {
+    format!("The human guessed `{}`. If it means `{}`, draw a large green circle. Otherwise draw a red X and 2 more detail strokes for `{}`. Output ONLY draw commands, no text.", guess.trim(), concept, concept)
+}
+
+/// Guess normalization: lowercase, trim punctuation, strip leading articles.
+fn normalize_guess(raw: &str) -> String {
+    let lower = raw.trim().to_lowercase();
+    let trimmed = lower.trim_matches(|c: char| matches!(c, '.' | ',' | '!' | '?' | '"' | '\'' | '`'));
+    let mut words: Vec<&str> = trimmed.split_whitespace().collect();
+    while matches!(words.first(), Some(&"a") | Some(&"an") | Some(&"the")) {
+        words.remove(0);
+    }
+    words.join(" ")
+}
+
+/// Incremental draw-op parser over streamed model text. Buffers partial
+/// lines; drops `draw text` unconditionally (the alien may not write).
+struct AlienOpParser {
+    buf: String,
+    ops: Vec<String>,
+}
+
+impl AlienOpParser {
+    fn new() -> Self { AlienOpParser { buf: String::new(), ops: Vec::new() } }
+
+    fn consider(&mut self, raw: &str) {
+        if self.ops.len() >= 6 { return; }
+        let line = raw.trim().trim_matches(|c: char| c == '`' || c.is_whitespace());
+        let line = line.trim_start_matches("- ").trim();
+        let line = line.trim_end_matches([',', ';']);
+        if line.starts_with("draw text") { return; }
+        if validate_draw(line) && screen_mind_coords_sane(line) {
+            self.ops.push(line.to_string());
+        }
+    }
+
+    fn feed(&mut self, chunk: &str) {
+        self.buf.push_str(chunk);
+        while let Some(nl) = self.buf.find('\n') {
+            let line = self.buf[..nl].trim().to_string();
+            self.buf.drain(..=nl);
+            if !line.is_empty() { self.consider(&line); }
+        }
+    }
+
+    fn finish(&mut self) {
+        let line = self.buf.trim().to_string();
+        self.buf.clear();
+        if !line.is_empty() { self.consider(&line); }
+    }
+}
+
+/// Extract the text payload from one opencode --format json stream line.
+fn parse_opencode_text_part(line: &str) -> Option<String> {
+    let pos = line.find("\"type\":\"text\"")?;
+    let tpos = line[pos..].find("\"text\":\"")?;
+    let start = pos + tpos + 8;
+    let rest = &line[start..];
+    let mut s = String::new();
+    let mut chars = rest.chars();
+    while let Some(c) = chars.next() {
+        if c == '"' { break; }
+        if c == '\\' {
+            match chars.next() {
+                Some('n') => s.push('\n'),
+                Some('t') => s.push('\t'),
+                Some('r') => s.push('\r'),
+                Some('"') => s.push('"'),
+                Some('\\') => s.push('\\'),
+                Some(o) => { s.push('\\'); s.push(o); }
+                None => {}
+            }
+        } else {
+            s.push(c);
+        }
+    }
+    Some(s)
+}
+
+struct AlienGen {
+    ops: Vec<String>,
+    first_op_ms: u128,
+    total_ms: u128,
+}
+
+/// Streamed generation via Ollama NDJSON (/api/chat) or llama.cpp SSE
+/// (/v1/chat/completions), parsed into draw ops as text arrives.
+fn alien_generate_http(model: &str, system: &str, prompt: &str) -> AlienGen {
+    let t0 = Instant::now();
+    let sensenova = is_sensenova_model(model);
+    let (addr, path) = cortex_endpoint(model);
+    let payload = if sensenova {
+        format!(
+            "{{\"model\": \"{}\", \"messages\": [{{\"role\": \"system\", \"content\": {}}}, {{\"role\": \"user\", \"content\": {}}}], \"stream\": true, \"max_tokens\": 256, \"temperature\": 0.2, \"chat_template_kwargs\": {{\"enable_thinking\": false}}}}",
+            model, serde_json_string(system), serde_json_string(prompt)
+        )
+    } else {
+        format!(
+            "{{\"model\": \"{}\", \"messages\": [{{\"role\": \"system\", \"content\": {}}}, {{\"role\": \"user\", \"content\": {}}}], \"stream\": true, \"think\": false, \"keep_alive\": \"30m\", \"options\": {{\"temperature\": 0.2, \"num_predict\": 256}}}}",
+            model, serde_json_string(system), serde_json_string(prompt)
+        )
+    };
+    let empty = AlienGen { ops: Vec::new(), first_op_ms: 0, total_ms: 0 };
+    let mut stream = match TcpStream::connect(addr) { Ok(s) => s, Err(_) => return empty };
+    stream.set_read_timeout(Some(Duration::from_secs(30))).ok();
+    stream.set_write_timeout(Some(Duration::from_secs(10))).ok();
+    let req = format!(
+        "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+        path, addr, payload.len(), payload
+    );
+    if stream.write_all(req.as_bytes()).is_err() { return empty; }
+    let mut parser = AlienOpParser::new();
+    let mut first_op_ms: Option<u128> = None;
+    let mut reader = std::io::BufReader::new(stream);
+    use std::io::BufRead;
+    loop {
+        let mut line = String::new();
+        match reader.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(_) => break,
+        }
+        let delta = if sensenova {
+            let body = line.trim().strip_prefix("data: ").unwrap_or("");
+            if body == "[DONE]" { break; }
+            body.find("\"content\":\"").and_then(|p| extract_json_string(&body[p + 10..]))
+        } else {
+            line.find("\"content\":\"").and_then(|p| extract_json_string(&line[p + 10..]))
+        };
+        if let Some(d) = delta {
+            let before = parser.ops.len();
+            parser.feed(&d);
+            if before == 0 && !parser.ops.is_empty() && first_op_ms.is_none() {
+                first_op_ms = Some(t0.elapsed().as_millis());
+            }
+        }
+    }
+    parser.finish();
+    let total_ms = t0.elapsed().as_millis();
+    AlienGen { ops: parser.ops, first_op_ms: first_op_ms.unwrap_or(total_ms), total_ms }
+}
+
+/// Streamed generation via `opencode run --format json`: text parts are
+/// fed to the op parser as their lines arrive.
+fn alien_generate_opencode(model: &str, system: &str, prompt: &str) -> AlienGen {
+    let t0 = Instant::now();
+    let _ = fs::create_dir_all("/tmp/abtest-sandbox");
+    let full_prompt = format!(
+        "Your body is the TempleRust screen. When a human is in the room, you communicate with them by drawing on it.\n\n{}\n\n{}",
+        system, prompt
+    );
+    let empty = AlienGen { ops: Vec::new(), first_op_ms: 0, total_ms: 0 };
+    let mut child = match Command::new(OPENCOD_BIN)
+        .current_dir("/tmp/abtest-sandbox")
+        .args(["run", "-m", model, "--format", "json", &full_prompt])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn() {
+        Ok(c) => c,
+        Err(_) => return empty,
+    };
+    let stdout = match child.stdout.take() { Some(s) => s, None => return empty };
+    let mut parser = AlienOpParser::new();
+    let mut first_op_ms: Option<u128> = None;
+    let mut reader = std::io::BufReader::new(stdout);
+    use std::io::BufRead;
+    let deadline = t0 + Duration::from_secs(120);
+    loop {
+        let mut line = String::new();
+        match reader.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(_) => break,
+        }
+        if let Some(delta) = parse_opencode_text_part(&line) {
+            let before = parser.ops.len();
+            parser.feed(&delta);
+            if before == 0 && !parser.ops.is_empty() && first_op_ms.is_none() {
+                first_op_ms = Some(t0.elapsed().as_millis());
+            }
+        }
+        if Instant::now() >= deadline { break; }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    parser.finish();
+    let total_ms = t0.elapsed().as_millis();
+    AlienGen { ops: parser.ops, first_op_ms: first_op_ms.unwrap_or(total_ms), total_ms }
+}
+
+fn alien_generate(model: &str, system: &str, prompt: &str) -> AlienGen {
+    if is_opencode_model(model) {
+        alien_generate_opencode(model, system, prompt)
+    } else {
+        alien_generate_http(model, system, prompt)
+    }
+}
+
+fn alien_batch_payload(ops: &[String]) -> String {
+    ops.join("\n")
+}
+
+/// ONE batched COM1 exchange for a whole round: one write, then read until
+/// `holy> ` with 50 ms inter-chunk timeout. No per-op sleeps.
+fn alien_send_batch(stream_lock: &Arc<Mutex<UnixStream>>, ops: &[String]) -> bool {
+    if ops.is_empty() { return false; }
+    let payload = alien_batch_payload(ops);
+    let Ok(mut s) = stream_lock.lock() else { return false };
+    if writeln!(s, "{}", payload).is_err() { return false; }
+    let _ = s.flush();
+    s.set_read_timeout(Some(Duration::from_millis(50))).ok();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut out = String::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        match s.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                out.push_str(&String::from_utf8_lossy(&buf[..n]));
+                if out.contains("holy> ") { break; }
+            }
+            Err(_) => {}
+        }
+        if Instant::now() >= deadline { break; }
+    }
+    s.set_read_timeout(None).ok();
+    out.contains("holy> ")
+}
+
+fn alien_fallback_feedback(correct: bool, concept: &str) -> Vec<String> {
+    if correct {
+        vec!["draw circle 632 342 140 2".to_string()]
+    } else {
+        let mut v = vec![
+            "draw line 560 270 704 414 4".to_string(),
+            "draw line 704 270 560 414 4".to_string(),
+        ];
+        v.extend(fallback_step(&concept.to_lowercase(), 2));
+        v.into_iter().filter(|l| validate_draw(l)).take(4).collect()
+    }
+}
+
+#[derive(Clone)]
+struct AlienRound {
+    concept: &'static str,
+    guess: String,
+    correct: bool,
+    draw_ops: Vec<String>,
+    feedback_ops: Vec<String>,
+    first_op_ms: u128,
+}
+
+#[derive(Clone)]
+struct AlienReport {
+    score: usize,
+    rounds: Vec<AlienRound>,
+}
+
+fn alien_report_markdown(report: &AlienReport, model: &str, ts_ms: i64) -> String {
+    let mut s = String::new();
+    s.push_str(&format!("# alien {}\n\nmodel: {}\nscore: {}/{}\n\n", ts_ms, model, report.score, report.rounds.len()));
+    s.push_str("| round | concept | guess | correct | first_op_ms |\n|---|---|---|---|---|\n");
+    for (i, r) in report.rounds.iter().enumerate() {
+        s.push_str(&format!("| {} | {} | {} | {} | {} |\n", i + 1, r.concept, r.guess, r.correct, r.first_op_ms));
+    }
+    s.push_str("\n## Rounds\n\n");
+    for (i, r) in report.rounds.iter().enumerate() {
+        s.push_str(&format!("### round {}: {} guess={:?} correct={} first_op_ms={}\n\ndraw ops:\n```\n{}\n```\n\nfeedback ops:\n```\n{}\n```\n\n",
+            i + 1, r.concept, r.guess, r.correct, r.first_op_ms,
+            r.draw_ops.join("\n"), r.feedback_ops.join("\n")));
+    }
+    s
+}
+
+/// Game loop with injected runner/sender/guess-reader (unit tests spawn
+/// nothing and touch no socket). Draw ops are validated in the parser;
+/// feedback is drawn, never spoken.
+fn run_alien_with<F: FnMut(&str, &str, &str) -> AlienGen, S: FnMut(&[String]), G: FnMut() -> String>(
+    rounds: usize,
+    model: &str,
+    mut runner: F,
+    mut sender: S,
+    mut read_guess: G,
+) -> AlienReport {
+    let mut report = AlienReport { score: 0, rounds: Vec::new() };
+    for i in 0..rounds {
+        let concept = ALIEN_CONCEPTS[i % ALIEN_CONCEPTS.len()];
+        let prompt = alien_round_prompt(concept);
+        let mut gen = runner(model, ALIEN_SYSTEM, &prompt);
+        if gen.ops.is_empty() {
+            // One retry with the grammar spelled out; still nothing ->
+            // deterministic fallback drawing so the round never freezes.
+            let retry = format!("{}\nOutput ONLY draw command lines (max 6), no text and no draw text.", prompt);
+            let gen2 = runner(model, ALIEN_SYSTEM, &retry);
+            if !gen2.ops.is_empty() { gen = gen2; }
+        }
+        let draw_ops: Vec<String> = if gen.ops.is_empty() {
+            fallback_step(&concept.to_lowercase(), 1).into_iter().filter(|l| validate_draw(l)).collect()
+        } else {
+            gen.ops.clone()
+        };
+        sender(&draw_ops);
+        print!("[ALIEN] what is it? > ");
+        let _ = std::io::stdout().flush();
+        let guess_raw = read_guess();
+        let guess = normalize_guess(&guess_raw);
+        let correct = guess == concept.to_lowercase();
+        if correct { report.score += 1; }
+
+        let fb_prompt = alien_feedback_prompt(guess_raw.trim(), concept);
+        let fb_gen = runner(model, ALIEN_SYSTEM, &fb_prompt);
+        let feedback_ops: Vec<String> = if fb_gen.ops.is_empty() {
+            alien_fallback_feedback(correct, concept)
+        } else {
+            fb_gen.ops
+        };
+        sender(&feedback_ops);
+        println!("[ALIEN] round {}: concept={} guess={:?} correct={} first_op_ms={}", i + 1, concept, guess, correct, gen.first_op_ms);
+        report.rounds.push(AlienRound {
+            concept,
+            guess,
+            correct,
+            draw_ops,
+            feedback_ops,
+            first_op_ms: gen.first_op_ms,
+        });
+    }
+    report
+}
+
+fn alien_run(stream_lock: &Arc<Mutex<UnixStream>>, rx: &std::sync::mpsc::Receiver<String>, rounds: usize, smart: bool) {
+    let model = if smart {
+        CURRENT_CORTEX.lock().map(|c| c.clone()).unwrap_or_else(|_| "AliceG4U:latest".to_string())
+    } else {
+        "AliceG4U:latest".to_string()
+    };
+    println!("[ALIEN] start: {} rounds, model={} (fast=AliceG4U, smart=current cortex)", rounds, model);
+    daemon_log(&format!("[ALIEN] start rounds={} model={} smart={}", rounds, model, smart));
+    let runner = |m: &str, system: &str, prompt: &str| alien_generate(m, system, prompt);
+    let sender = |ops: &[String]| {
+        let _ = alien_send_batch(stream_lock, ops);
+    };
+    let guess = || rx.recv().unwrap_or_default();
+    let report = run_alien_with(rounds, &model, runner, sender, guess);
+    println!("[ALIEN] score {}/{}", report.score, report.rounds.len());
+    let path = sifta_log_dir().join(format!("alien-{}.md", now_millis()));
+    if let Some(parent) = path.parent() { let _ = fs::create_dir_all(parent); }
+    let md = alien_report_markdown(&report, &model, now_millis());
+    if fs::write(&path, &md).is_ok() {
+        println!("[ALIEN] report: {}", path.display());
+    }
+    daemon_log(&format!("[ALIEN] done score={}/{} -> {}", report.score, report.rounds.len(), path.display()));
+}
+
 fn probe_battery_percent() -> i64 {
     if let Ok(out) = Command::new("pmset").arg("-g").arg("batt").stdin(Stdio::null()).output() {
         let s = String::from_utf8_lossy(&out.stdout);
@@ -6161,7 +6528,10 @@ fn take_opencode_artifacts() -> Vec<String> {
 fn ask_opencode_cli(model: &str, prompt: &str, system: &str, _max_tokens: u32, _timeout_secs: u64) -> Option<String> {
     use std::process::Command;
     let t0 = Instant::now();
-    let full_prompt = format!("{}\n\n{}", system, prompt);
+    let full_prompt = format!(
+        "Your body is the TempleRust screen. When a human is in the room, you communicate with them by drawing on it.\n\n{}\n\n{}",
+        system, prompt
+    );
     // Run in a fresh empty sandbox dir: the agent keeps its tools/auth but
     // cannot read (or copy) this repo — an A/B validity requirement, and a
     // safety property for live turns too.
@@ -8986,6 +9356,22 @@ fn main() {
             for m in &oc { println!("  {}", m); }
             continue;
         }
+        if goal_lower == "alien" || goal_lower.starts_with("alien ") {
+            let mut rounds = 5usize;
+            let mut smart = false;
+            for tok in goal[5..].split_whitespace() {
+                match tok {
+                    "smart" => smart = true,
+                    "fast" => smart = false,
+                    "start" => {}
+                    other => {
+                        if let Ok(n) = other.parse::<usize>() { rounds = n.clamp(1, 16); }
+                    }
+                }
+            }
+            alien_run(&stream_lock, &line_rx, rounds, smart);
+            continue;
+        }
         if goal_lower.starts_with("abtest") {
         let mut identity = "temple".to_string();
         let mut models: Vec<String> = Vec::new();
@@ -10524,6 +10910,87 @@ mod listening_mode_tests {
         assert!(rows.iter().filter(|r| r.idx != 4).all(|r| !r.contaminated));
         assert!(report.contains("CONTAMINATED"));
         assert!(report.contains("[ABTEST] tool artifact") == false || report.contains("tool artifact"));
+    }
+
+    #[test]
+    fn alien_guess_normalization() {
+        assert_eq!(normalize_guess("an apple"), "apple");
+        assert_eq!(normalize_guess("The House!"), "house");
+        assert_eq!(normalize_guess("  BIRD  "), "bird");
+        assert_eq!(normalize_guess("a red bird"), "red bird");
+        assert_eq!(normalize_guess("`fire`."), "fire");
+    }
+
+    #[test]
+    fn alien_parser_drops_draw_text_and_splits_fragments() {
+        let mut p = AlienOpParser::new();
+        p.feed("draw circ");
+        assert!(p.ops.is_empty());
+        p.feed("le 100 100 40 9\ndraw text 1 2 \"hi\" 3\ndraw rect 1 2 3 4 5\n");
+        assert_eq!(p.ops, vec!["draw circle 100 100 40 9".to_string(), "draw rect 1 2 3 4 5".to_string()]);
+        // Unterminated final line flushes on finish.
+        p.feed("draw line 1 2 3 4 5");
+        p.finish();
+        assert_eq!(p.ops.len(), 3);
+        assert!(p.ops.iter().all(|o| !o.starts_with("draw text")));
+    }
+
+    #[test]
+    fn alien_game_end_to_end_fake_runner() {
+        let sent: std::sync::Mutex<Vec<Vec<String>>> = std::sync::Mutex::new(Vec::new());
+        let calls = std::sync::Mutex::new(0usize);
+        let runner = |_model: &str, _system: &str, prompt: &str| -> AlienGen {
+            let mut c = calls.lock().unwrap();
+            *c += 1;
+            if prompt.contains("Draw `APPLE`") {
+                AlienGen { ops: vec!["draw circle 632 342 80 4".into()], first_op_ms: 10, total_ms: 20 }
+            } else if prompt.contains("Draw `WATER`") {
+                AlienGen { ops: vec!["draw line 300 400 900 400 9".into()], first_op_ms: 5, total_ms: 9 }
+            } else if prompt.contains("human guessed") {
+                AlienGen { ops: vec!["draw circle 632 342 140 2".into()], first_op_ms: 3, total_ms: 6 }
+            } else {
+                AlienGen { ops: Vec::new(), first_op_ms: 0, total_ms: 1 }
+            }
+        };
+        let sender = |ops: &[String]| { sent.lock().unwrap().push(ops.to_vec()); };
+        let mut guesses = vec!["an apple".to_string(), "ocean".to_string()].into_iter();
+        let guesser = move || guesses.next().unwrap_or_default();
+        let report = run_alien_with(2, "AliceG4U:latest", runner, sender, guesser);
+        assert_eq!(report.score, 1);
+        assert_eq!(report.rounds.len(), 2);
+        assert!(report.rounds[0].correct);
+        assert!(!report.rounds[1].correct);
+        let sent = sent.lock().unwrap();
+        assert_eq!(sent.len(), 4, "2 rounds x (draw + feedback) batches");
+        assert!(sent.iter().all(|b| !b.is_empty()));
+        assert!(sent.iter().flatten().all(|o| validate_draw(o)));
+    }
+
+    #[test]
+    fn alien_fallback_after_two_empty_generations() {
+        let runner = |_m: &str, _s: &str, _p: &str| AlienGen { ops: Vec::new(), first_op_ms: 0, total_ms: 1 };
+        let sent: std::sync::Mutex<Vec<Vec<String>>> = std::sync::Mutex::new(Vec::new());
+        let sender = |ops: &[String]| { sent.lock().unwrap().push(ops.to_vec()); };
+        let guesser = || "house".to_string();
+        let report = run_alien_with(5, "AliceG4U:latest", runner, sender, guesser);
+        // Round 4 = HOUSE (index 3): fallback_step("house", 1) verbatim.
+        let house = &report.rounds[3];
+        assert_eq!(house.concept, "HOUSE");
+        assert_eq!(house.draw_ops, fallback_step("house", 1));
+        assert!(house.correct);
+        // Feedback for wrong rounds uses the fallback X + detail strokes.
+        assert!(report.rounds[0].feedback_ops.iter().any(|o| o.contains("draw line")));
+    }
+
+    #[test]
+    fn alien_prompts_and_batch() {
+        assert!(alien_round_prompt("FIRE").contains("Draw `FIRE`"));
+        assert!(alien_round_prompt("FIRE").contains("no `draw text`"));
+        let fb = alien_feedback_prompt("ocean", "WATER");
+        assert!(fb.contains("ocean") && fb.contains("WATER") && fb.contains("green circle") && fb.contains("red X"));
+        assert_eq!(alien_batch_payload(&["draw clear".into(), "draw circle 1 2 3 4".into()]), "draw clear\ndraw circle 1 2 3 4");
+        assert_eq!(alien_fallback_feedback(true, "APPLE"), vec!["draw circle 632 342 140 2".to_string()]);
+        assert!(alien_fallback_feedback(false, "APPLE").iter().any(|o| o.starts_with("draw line")));
     }
 }
 
