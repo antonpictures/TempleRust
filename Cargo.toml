@@ -169,6 +169,9 @@ path = "src/bin/live_ear.rs"
 panic = "abort"
 opt-level = 2
 overflow-checks = false
+# Incremental codegen changes the kernel ELF, which changes the sealed
+# image hash. Off everywhere so gate and launcher build identical bytes.
+incremental = false
 
 [profile.release]
 panic = "abort"

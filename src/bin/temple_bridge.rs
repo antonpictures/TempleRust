@@ -1075,6 +1075,28 @@ fn transcribe_microphone(duration_secs: u32) -> Option<String> {
     Some(heard)
 }
 
+/// `dictate [secs]`: seconds to record. Default 3 (like `listen`), clamped
+/// 1..=30 so a typo cannot leave the mic open indefinitely.
+fn parse_dictate_secs(rest: &str) -> u32 {
+    rest.split_whitespace()
+        .next()
+        .and_then(|t| t.parse::<u32>().ok())
+        .map(|s| s.clamp(1, 30))
+        .unwrap_or(3)
+}
+
+/// `transcribe <file>... [say]`: wav paths plus an optional trailing `say`
+/// flag (speak each transcript). Whitespace-split: paths with spaces are
+/// not supported, matching the rest of the bridge command grammar.
+fn parse_transcribe_args(rest: &str) -> (Vec<String>, bool) {
+    let mut toks: Vec<String> = rest.split_whitespace().map(|s| s.to_string()).collect();
+    let say = toks.last().map(|t| t.eq_ignore_ascii_case("say")).unwrap_or(false);
+    if say {
+        toks.pop();
+    }
+    (toks, say)
+}
+
 // ---- Ear Layer 2: owner voiceprint (host-side only) ----
 
 fn voice_id_enabled() -> bool {
@@ -2739,7 +2761,7 @@ fn parrot_overlap(reply: &str, transcript: &str) -> f64 {
 /// the reply (audio out, female voice). Returns true if a reply was spoken.
 fn live_turn(stream_lock: &Arc<Mutex<UnixStream>>, wav_path: &str, bonsai_line: Option<&str>, speak_enabled: bool, owner_voice_verified: bool) -> bool {
     if is_tts_muted() { return false; }
-    let wav = match std::fs::read(wav_path) { Ok(w) => w, Err(_) => return false };
+    let _wav = match std::fs::read(wav_path) { Ok(w) => w, Err(_) => return false };
     let state = format!("label={} see={} hear={} absent={}",
         STIG_LABEL.load(Ordering::Relaxed),
         current_masked_state().see,
@@ -6936,6 +6958,43 @@ fn main() {
             }
             continue;
         }
+        // transcribe <file.wav>... [say]: file(s) -> whisper -> text only.
+        // A tool, not a turn: transcripts are printed (and optionally spoken),
+        // never fed to the cortex.
+        if goal_lower == "transcribe" || goal_lower.starts_with("transcribe ") {
+            let rest = goal_string["transcribe".len()..].trim();
+            let (paths, say_it) = parse_transcribe_args(rest);
+            if paths.is_empty() {
+                println!("usage: transcribe <file.wav> [file.wav ...] [say]");
+            } else {
+                for p in &paths {
+                    match whisper_transcribe(p) {
+                        Some(text) => {
+                            println!("[TRANSCRIBE] {}: \"{}\"", p, text);
+                            daemon_log(&format!("[TRANSCRIBE] {} heard={}", p, text));
+                            if say_it && speak_enabled {
+                                speak(&text, &voice);
+                            }
+                        }
+                        None => {
+                            println!("[TRANSCRIBE] {}: no transcript (silent/non-speech, missing file, or whisper unavailable)", p);
+                            daemon_log(&format!("[TRANSCRIBE] {} no-transcript", p));
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        // dictate [secs]: record N seconds, then the transcript becomes the
+        // goal just like `listen` (which is dictate 3 on the fixed timer).
+        if goal_lower == "dictate" || goal_lower.starts_with("dictate ") {
+            let secs = parse_dictate_secs(&goal_string["dictate".len()..]);
+            if let Some(spoken) = transcribe_microphone(secs) {
+                goal_string = spoken;
+            } else {
+                continue;
+            }
+        }
         if goal_lower == "listen" || goal_lower == "hear" || goal_lower == "mic" || goal_lower == "voice" {
             if let Some(spoken) = transcribe_microphone(3) {
                 goal_string = spoken;
@@ -8638,5 +8697,35 @@ mod open_ear_tests {
     fn open_ear_state_is_a_toggle_with_a_honest_default() {
         // Default is closed: the wake word is required.
         assert!(!LISTEN_OPEN.load(Ordering::Relaxed));
+    }
+}
+
+#[cfg(test)]
+mod transcribe_cmd_tests {
+    use super::*;
+
+    #[test]
+    fn dictate_secs_defaults_and_clamps() {
+        assert_eq!(parse_dictate_secs(""), 3);
+        assert_eq!(parse_dictate_secs("garbage"), 3);
+        assert_eq!(parse_dictate_secs("5"), 5);
+        assert_eq!(parse_dictate_secs("0"), 1);
+        assert_eq!(parse_dictate_secs("999"), 30);
+        assert_eq!(parse_dictate_secs("7 please"), 7);
+    }
+
+    #[test]
+    fn transcribe_args_paths_and_say_flag() {
+        assert_eq!(parse_transcribe_args(""), (vec![], false));
+        assert_eq!(parse_transcribe_args("/tmp/a.wav"), (vec!["/tmp/a.wav".to_string()], false));
+        assert_eq!(
+            parse_transcribe_args("/tmp/a.wav /tmp/b.wav say"),
+            (vec!["/tmp/a.wav".to_string(), "/tmp/b.wav".to_string()], true)
+        );
+        assert_eq!(parse_transcribe_args("SAY"), (vec![], true));
+        assert_eq!(
+            parse_transcribe_args("/tmp/say.wav"),
+            (vec!["/tmp/say.wav".to_string()], false)
+        );
     }
 }

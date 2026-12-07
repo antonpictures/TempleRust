@@ -8,6 +8,6 @@ rustflags = [
 ]
 
 [alias]
-kernel = "build --target x86_64-unknown-none"
+kernel = "build --target x86_64-unknown-none --bin temple-rust"
 image = "run --quiet --bin make_image --features host-tools"
 run-temple = "run --quiet --bin make_image --features host-tools"

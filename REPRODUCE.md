@@ -168,16 +168,24 @@ The desktop launcher resolves the ISO in this order: `$TEMPLE_ISO`,
 
 ## Build
 
+The toolchain is pinned in `rust-toolchain.toml` (exact stable for the
+kernel; `incremental = false` in `Cargo.toml` — incremental codegen changes
+the ELF). One canonical command set everywhere (gate, launcher, here):
+
 ```bash
-cargo kernel
-cargo +nightly image
+cargo build --target x86_64-unknown-none --bin temple-rust
+cargo +nightly run --quiet --bin make_image --features host-tools
 shasum -a 256 target/temple-rust.img
 ```
+
+The packer runs under nightly because the bootloader build script needs
+nightly-only `-Z` flags for the boot stages; given the same kernel ELF it
+packs deterministically. `cargo kernel` is an alias for the first command.
 
 Expected Milestone 5 release image SHA-256 (JIT-rendered `varoom` + 2 KiB JIT slots + telemetry + games):
 
 ```
-9ff51097c5302c1994118f49e1b466b1d955705b7265d8acb5aac635e07b678d  target/temple-rust.img  (r21 follow-up: creature/stigmergy kernel changes enter the image; supersedes the r19c seal 67f43f86…)
+2b5eb7b9c31e659bea2437cdd4f57ea9bbcbc2201252c018a6371656a6c56603  target/temple-rust.img  (pinned-toolchain canonical build; supersedes 9ff51097… and the r19c seal 67f43f86…)
 
 Historical anchors: r18 = 8809678b0416576619b15d50f193c2645dddf0ac49453f2c85359aaace2b4b92,
 r17 = 0b6ed6a735e6d7e2ee9a3b7bbd926ffa63a3be485c8434cd2bfed6fc42f8c75d,

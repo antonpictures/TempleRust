@@ -1,0 +1,7 @@
+# Pinned toolchain for every build in this repo (gate, launcher, CI).
+# The kernel image seal is only reproducible if the compiler is identical
+# everywhere: one toolchain file, one command set. Bump deliberately and
+# reseal (six seal sites + manifests) when this changes.
+[toolchain]
+channel = "1.100.0"
+targets = ["x86_64-unknown-none"]
