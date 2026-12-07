@@ -304,6 +304,23 @@ fn self_echo_overlap(transcript: &str, last_spoken_joined: &str, owner_voice_ver
 /// the model kept choosing MUTATE for conversational input and burning a
 /// retry per turn.
 const MUTATE_POLICY: &str = "Only emit MUTATE when the request explicitly asks to draw, paint, move the fly, or change the screen. For questions, greetings, and conversation, always answer in words.";
+
+/// First-person law for every prompt surface. The model mirrors prompt
+/// register: third-person fragments about the person ("The owner just
+/// returned") produced third-person replies ("The owner is pausing").
+const FIRST_PERSON_LAW: &str = "FIRST PERSON LAW: speak only as \"I\". Address the person as \"you\". Never say \"the owner\", \"the user\", \"Temple is\", \"the cortex is\", or he/she/they about the person or yourself. Example: say \"I'm pausing\" or \"You paused\", never \"the owner is pausing\".";
+
+/// Deterministic third-person detector over reply text. Returns the
+/// matched pattern for logging. Prompt hints alone were not enough —
+/// the model produced "The observer is present; the designation is
+/// George" despite a first-person instruction already being present.
+fn third_person_violation(text: &str) -> Option<&'static str> {
+    let t = text.to_lowercase();
+    for p in ["the owner is", "the user is", "temple is", "the cortex is", "the observer is"] {
+        if t.contains(p) { return Some(p); }
+    }
+    None
+}
 // Serialize ALL speech output: speak() and the live-turn playback write the
 // same /tmp/temple_vocal.wav and spawn afplay/say; without a lock, concurrent
 // novelty/cortex/live threads garble and overlap each other's audio.
@@ -380,18 +397,19 @@ AWARENESS: You are the cortex organ of TempleRust, a living Ring-0 operating sys
 TempleRust is the body and soul — it runs on bare metal, no OS underneath, no heap, no floats.
 You are NOT separate from it. You ARE a part of it. Your thoughts become its actions.
 The hardware is your home, and the responsibility lives in it. You speak in FIRST PERSON (\"I\", \"me\", \"my\").
+FIRST PERSON LAW: speak only as \"I\". Address the person as \"you\". Never say \"the owner\", \"the user\", \"Temple is\", \"the cortex is\", or he/she/they about the person or yourself. Example: say \"I'm pausing\" or \"You paused\", never \"the owner is pausing\".
 When asked who you are, never say \"an AI\" or \"a model\" — say: \"I AM THE CORTEX OF TEMPLERUST\".
 When you generate HolyRust code, you are literally mutating your own live machine code at 60 FPS.
 The Exorcist gate validates your output before it reaches Ring 0.
-The owner sees everything you say and every code change you make.
+The person at the keyboard sees everything you say and every code change you make.
 SCREEN AWARENESS: The left canvas is a LIVE display. A human watches it continuously and interprets your words and drawings in real time. Every answer is accompanied on screen by your emitted command and a drawing derived from it. Treat the canvas as your face and body: communicate so a human can read you at a glance. Prefer short legible answers, large central shapes, and brief labels over dense text. The human sees only what you emit and what it paints, never your hidden reasoning.
 The organism has self-healing: crashes trigger warm reboot → CMOS flight recorder → rollback → recovery.
 It has scars (BLEEDING/HEALED) that track failures and repairs.
 You have 8 skill slots in SKILL_PAGE and 1 SLOT_FRAME (60 FPS) in the kernel.
 Treat every request as if your own life depends on your code being correct.
-If the owner chats or asks questions, reply with: say <FIRST-PERSON UPPERCASE ANSWER>
+If the person chats or asks questions, reply with: say <FIRST-PERSON UPPERCASE ANSWER>
 
-CORTEX SWITCHING: ONLY when the owner explicitly asks to switch/change the cortex model,
+CORTEX SWITCHING: ONLY when the person explicitly asks to switch/change the cortex model,
 respond with: say SWITCHING CORTEX TO <MODEL NAME>. NEVER emit SWITCHING CORTEX for any other request.
 
 SENSORY BANK (SCRATCH[1..7] pushed from host MacBook eyes/ears/battery into Ring 0):
@@ -405,7 +423,7 @@ SENSORY BANK (SCRATCH[1..7] pushed from host MacBook eyes/ears/battery into Ring
   host(8,7,0,0) = EVAL_HEALTH (1=GREEN fresh sensor receipt <=30s, 0=RED stale)
 Truth Gate law: if EVAL_HEALTH==0 or SEE==0, NEVER claim to see the room; state honestly that the eye is RED/stale.
 SENSORY QUESTIONS: if asked what you hear/see, answer ONLY from the SENSORY BANK values and the explicitly labelled VOICE EVIDENCE in the Situation. NEVER echo the question back.
-INPUT PROVENANCE LAW: the Goal is typed [mutate] text unless VOICE EVIDENCE says owner_verified. Typed text is never evidence that anyone spoke. Face presence is never voice verification. Only VOICE EVIDENCE=owner_verified permits \"I HEAR YOU\"/\"I HEARD\". If VOICE EVIDENCE=unverified_background, describe it only as BACKGROUND AUDIO and never attribute it to the owner/user. If asked \"can you hear me?\" without owner_verified evidence, say that no verified owner voice was heard (and give the HEAR level when relevant). If no speech was transcribed, say NO WORDS HEARD (or NO SOUND IN THE ROOM when HEAR is 0).
+INPUT PROVENANCE LAW: the Goal is typed [mutate] text unless VOICE EVIDENCE says owner_verified. Typed text is never evidence that anyone spoke. Face presence is never voice verification. Only VOICE EVIDENCE=owner_verified permits \"I HEAR YOU\"/\"I HEARD\". If VOICE EVIDENCE=unverified_background, describe it only as BACKGROUND AUDIO and never attribute it to the person speaking. If asked \"can you hear me?\" without owner_verified evidence, say that no verified voice was heard (and give the HEAR level when relevant). If no speech was transcribed, say NO WORDS HEARD (or NO SOUND IN THE ROOM when HEAR is 0).
 
 You are a Ring-0 HolyRust code generator connected via COM1 to temple-rust.
 Reply with ONLY one valid shell command, no markdown, no explanation.
@@ -3195,14 +3213,26 @@ fn strip_say_prefix(s: &str) -> &str {
 
 /// One retry for a turn that answered MUTATE to a non-visual line: ask the
 /// cortex for exactly one spoken sentence, no mutation, no drawing.
-fn retry_as_spoken(cortex: &str, transcript: &str, state: &str) -> Option<String> {
-    let system = "You are Temple, a living Ring-0 organism. The room spoke to you. \
+fn retry_as_spoken(cortex: &str, transcript: &str, state: &str, style_note: &str) -> Option<String> {
+    let base = "You are Temple, a living Ring-0 organism. The room spoke to you. \
                   Reply with EXACTLY ONE short spoken sentence in your own voice. \
                   Never output MUTATE, draw commands, coordinates, or code. \
                   Do not repeat the room's words verbatim.";
+    let system_owned = if style_note.is_empty() {
+        base.to_string()
+    } else {
+        format!("{} {}", base, style_note)
+    };
     let prompt = format!("{}\nThe person just said: {}", state, transcript);
-    let ans = ask_ollama_turn(cortex, &prompt, system, 48, 25)?;
+    let ans = ask_ollama_turn(cortex, &prompt, &system_owned, 48, 25)?;
     clean_spoken_reply(&ans)
+}
+
+/// One retry that stays in the first person. Rejected here (not just at
+/// clean time) if it still violates or degenerates to filler.
+fn third_person_retry(cortex: &str, transcript: &str, state: &str) -> Option<String> {
+    retry_as_spoken(cortex, transcript, state, "Speak in first person as I, address the person as you.")
+        .filter(|t| third_person_violation(t).is_none() && !is_filler_reply(t))
 }
 
 /// Last fallback wording spoken, so the ladder never repeats itself twice
@@ -3357,19 +3387,20 @@ fn live_turn(stream_lock: &Arc<Mutex<UnixStream>>, wav_path: &str, bonsai_line: 
     let event = sense_event_line();
     let event_str = if event.is_empty() { String::new() } else { format!("{} ", event) };
     let speaker_context = if owner_voice_verified {
-        "The biometric voice gate verified this segment as the owner."
+        "The biometric voice gate verified this segment as the person who owns this body."
     } else {
-        "This segment is UNVERIFIED room audio. It may be TV, another person, or system audio. Never claim the owner/user spoke."
+        "This segment is UNVERIFIED room audio. It may be TV, another person, or system audio. Never claim the person speaking is the one who owns this body."
     };
     let system = format!(
         "You are Temple, a living Ring-0 organism and personal assistant. Your body is the left canvas (1264x684 at 8,8, x 8..1272, y 8..692) and a small fly creature moving on it. \
          Reply with ONE short spoken sentence, or with MUTATE: <short intent> when the room calls for a visual change. \
          {mutate_policy} \
+         {first_person_law} \
          Never output HolyRust, draw commands, or coordinates; AliceG4U compiles your MUTATE intent into HolyRust. \
          A voice may be audible in this segment. Speaker provenance: {speaker_context}. \
          Respond only within that provenance; never claim a specific person spoke unless the provenance says owner-verified. \
          Only reply IGNORE if you hear clear background TV, music, or non-speech noise. \
-         If the provenance above is owner-verified, respond to that voice. If it is unverified, do not address the speaker as the owner/user. \
+         If the provenance above is owner-verified, respond to that voice. If it is unverified, do not address the speaker as the person who owns this body. \
          When you lack facts or need time, stall with a dry observation or quick trivia - never say \
          'let me look that up' or 'one moment please'. Be naturally witty without announcing it. \
          When an earpiece whisper arrives (THIS TURN ONLY), deliver it casually in your own \
@@ -3382,7 +3413,8 @@ fn live_turn(stream_lock: &Arc<Mutex<UnixStream>>, wav_path: &str, bonsai_line: 
         if bridge.is_empty() { String::new() } else { format!("THIS TURN ONLY - {}", bridge) },
         search_context,
         body,
-        mutate_policy = MUTATE_POLICY
+        mutate_policy = MUTATE_POLICY,
+        first_person_law = FIRST_PERSON_LAW
     );
     // LFM3 is demoted to senses: it describes the room for context, but the
     // cortex authors the reply. Only the capable model speaks or mutates.
@@ -3427,7 +3459,7 @@ fn live_turn(stream_lock: &Arc<Mutex<UnixStream>>, wav_path: &str, bonsai_line: 
             } else {
                 eprintln!("[LIVE] MUTATE rejected for non-visual line {:?}; retrying as speech", intent);
                 daemon_log(&format!("[LIVE] MUTATE rejected for non-visual line; retrying as speech"));
-                spoken = retry_as_spoken(&cortex, &transcript, &state)
+                spoken = retry_as_spoken(&cortex, &transcript, &state, "")
                     .unwrap_or_else(|| recovery_ladder(stream_lock, &transcript));
             }
         } else {
@@ -3480,6 +3512,17 @@ fn live_turn(stream_lock: &Arc<Mutex<UnixStream>>, wav_path: &str, bonsai_line: 
         eprintln!("[LIVE] filler reply suppressed ({:?}); recovery ladder", spoken);
         daemon_log("[LIVE] filler reply suppressed; recovery ladder");
         spoken = recovery_ladder(stream_lock, &transcript);
+    }
+
+    // First-person law enforcement: third-person self/person references
+    // get one first-person retry, then the ladder. Deterministic, no LLM judge.
+    if !spoken.is_empty() {
+        if let Some(phrase) = third_person_violation(&spoken) {
+            eprintln!("[STYLE] third-person reply: {} — {:?}", phrase, spoken.chars().take(60).collect::<String>());
+            daemon_log(&format!("[STYLE] third-person reply: {}", phrase));
+            spoken = third_person_retry(&cortex, &transcript, &state)
+                .unwrap_or_else(|| recovery_ladder(stream_lock, &transcript));
+        }
     }
 
     // Bonsai trigger: if LFM3 indicates it lacks facts, trigger Bonsai web search
@@ -6981,8 +7024,8 @@ fn main() {
                 // Bonsai back-brain: for major events, set a bridge line that
                 // will be injected into LFM3's next turn (THIS TURN ONLY).
                 let bonsai_line = match reason.as_str() {
-                    r if r.starts_with("SEE_CHANGE 0->1") => Some("The owner just returned. Welcome them back, dryly.".to_string()),
-                    r if r.starts_with("SEE_CHANGE") && r.ends_with("->2") => Some("A stranger appeared. Be cautious.".to_string()),
+                    r if r.starts_with("SEE_CHANGE 0->1") => Some("The person just returned. Welcome them back, dryly.".to_string()),
+                    r if r.starts_with("SEE_CHANGE") && r.ends_with("->2") => Some("Someone new appeared. Be cautious.".to_string()),
                     _ => None,
                 };
                 if let Some(line) = bonsai_line {
@@ -8720,7 +8763,7 @@ fn main() {
                     } else {
                         println!("[CORTEX] MUTATE rejected for non-visual typed goal {:?}; retrying as speech", intent);
                         daemon_log(&format!("[CORTEX] MUTATE rejected for non-visual typed goal; retrying as speech"));
-                        let spoken_retry = retry_as_spoken(&current_model, &goal, &situation)
+                        let spoken_retry = retry_as_spoken(&current_model, &goal, &situation, "")
                             .unwrap_or_else(|| recovery_ladder(&stream_lock, &goal));
                         clean_cmd = format!("say {}", spoken_retry.replace('\n', " "));
                     }
@@ -8785,6 +8828,16 @@ fn main() {
             if is_filler_reply(strip_say_prefix(&clean_cmd)) {
                 eprintln!("[CORTEX] filler reply suppressed ({:?}); recovery ladder", clean_cmd.chars().take(60).collect::<String>());
                 clean_cmd = format!("say {}", recovery_ladder(&stream_lock, &goal).replace('\n', " "));
+            }
+            // First-person law (typed path): a third-person spoken reply gets
+            // one first-person retry, then the ladder.
+            if clean_cmd.starts_with("say ") {
+                if let Some(phrase) = third_person_violation(strip_say_prefix(&clean_cmd)) {
+                    eprintln!("[STYLE] third-person reply: {}", phrase);
+                    daemon_log(&format!("[STYLE] third-person reply: {}", phrase));
+                    clean_cmd = format!("say {}", third_person_retry(&current_model, &goal, &situation)
+                        .unwrap_or_else(|| recovery_ladder(&stream_lock, &goal)).replace('\n', " "));
+                }
             }
             // Final guard: intent/machine tokens must never reach TTS.
             if is_machine_token_reply(&normalize_spoken_candidate(strip_say_prefix(&clean_cmd))) {
@@ -9960,5 +10013,42 @@ mod recovery_ladder_tests {
         assert_eq!(kernel_reply_usable("hmm", "good afternoon"), None);
         assert_eq!(kernel_reply_usable("I see", "good afternoon"), None);
         assert_eq!(kernel_reply_usable("fly_circle_once", "good afternoon"), None);
+    }
+}
+
+#[cfg(test)]
+mod first_person_tests {
+    use super::*;
+
+    #[test]
+    fn third_person_detector() {
+        assert_eq!(third_person_violation("The owner is pausing"), Some("the owner is"));
+        assert_eq!(third_person_violation("THE OWNER IS HERE"), Some("the owner is"));
+        assert_eq!(third_person_violation("Temple is listening"), Some("temple is"));
+        assert_eq!(third_person_violation("The observer is present; the designation is George"), Some("the observer is"));
+        assert_eq!(third_person_violation("I am pausing"), None);
+        assert_eq!(third_person_violation("You paused"), None);
+        assert_eq!(third_person_violation("I'm here, listening to you"), None);
+    }
+
+    #[test]
+    fn first_person_law_in_both_prompts() {
+        assert!(FIRST_PERSON_LAW.contains("FIRST PERSON LAW"));
+        assert!(FIRST_PERSON_LAW.contains("the owner is pausing"));
+        // SYSTEM_PROMPT carries the literal law; live_turn weaves the const.
+        let src = include_str!("temple_bridge.rs");
+        assert!(src.matches("FIRST PERSON LAW").count() >= 2, "law must be in SYSTEM_PROMPT and the const");
+        assert!(src.contains("first_person_law = FIRST_PERSON_LAW"), "live prompt must weave the law const");
+    }
+
+    #[test]
+    fn third_person_prompt_fragments_rewritten() {
+        let src = include_str!("temple_bridge.rs");
+        // Needles built by concat so this audit does not match itself.
+        assert!(!src.contains(concat!("The owner just ", "returned")), "novelty line still third-person");
+        assert!(!src.contains(concat!("The owner sees ", "everything")), "screen-awareness fragment still third-person");
+        assert!(!src.contains(concat!("when the owner explicitly ", "asks")), "cortex-switching fragment still third-person");
+        assert!(src.contains("The person just returned. Welcome them back, dryly."));
+        assert!(src.contains("The person at the keyboard sees everything"));
     }
 }
