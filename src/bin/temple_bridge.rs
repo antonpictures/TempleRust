@@ -483,7 +483,8 @@ If asked the time, answer with the EXACT Current time value.
 If asked how long since last message, answer with Elapsed value.
 If asked how long your last answer took, answer with Last reply latency.
 If asked fly age/uptime, answer with Ring-0 uptime value.
-Never echo the question. Always include the number and unit.";
+Never echo the question. Always include the number and unit.
+You are the voice of the table. Report only what BODY says. Never invent cards or outcomes. Translate the owner's words into at most one poker op, then say one short sentence about the result.";
 
 struct SensoryReading {
     scratch: [i64; 8],
@@ -2281,6 +2282,8 @@ struct PokerMirror {
     held: String,
     hand: String,
     rank: String,
+    /// Last revealed gamble card ("KH") or "-".
+    last: String,
 }
 
 static POKER_MIRROR: Mutex<Option<PokerMirror>> = Mutex::new(None);
@@ -2306,6 +2309,7 @@ fn parse_poker_receipt(out: &str) -> Option<PokerMirror> {
         held: receipt_field(line, "held=")?.to_string(),
         hand: receipt_field(line, "hand=")?.to_string(),
         rank: receipt_field(line, "rank=")?.to_string(),
+        last: receipt_field(line, "last=").unwrap_or("-").to_string(),
     })
 }
 
@@ -2402,6 +2406,237 @@ fn apply_fractal_op(op: &str) -> Option<Vec<String>> {
     apply_fractal_op_to(&mut st, op)
 }
 
+// ---- The table speaks through the body -------------------------------------
+// Body owns chance, the LLM owns words: the bridge never mints cards, wins
+// or shuffles - the deck lives in ring-0. The model reads BODY, translates
+// the owner's language into at most one body op, and narrates the result.
+// Truth hierarchy: body state > LLM narrative. If the words name a card the
+// table does not hold, the bridge says what the table actually holds.
+
+const TABLE_POLICY: &str = "You are the voice of the table. Report only what BODY says. Never invent cards or outcomes. Translate the owner's words into at most one poker op, then say one short sentence about the result.";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum TableIntent {
+    Deal, Draw, Hold(Vec<usize>), Cash, Double,
+    GambleRed, GambleBlack, BetUp, BetDown, BetMax,
+}
+
+/// Rank word -> card value (2..=14).
+fn rank_value(name: &str) -> Option<u8> {
+    Some(match name {
+        "ace" | "aces" | "a" => 14,
+        "king" | "kings" | "k" => 13,
+        "queen" | "queens" | "q" => 12,
+        "jack" | "jacks" | "j" => 11,
+        "ten" | "tens" | "t" | "10" => 10,
+        "nine" | "nines" | "9" => 9,
+        "eight" | "eights" | "8" => 8,
+        "seven" | "sevens" | "7" => 7,
+        "six" | "sixes" | "6" => 6,
+        "five" | "fives" | "5" => 5,
+        "four" | "fours" | "4" => 4,
+        "three" | "threes" | "3" => 3,
+        "two" | "twos" | "2" => 2,
+        _ => return None,
+    })
+}
+
+fn card_value_of(rank: u8) -> u8 {
+    match rank {
+        b'A' => 14, b'K' => 13, b'Q' => 12, b'J' => 11, b'T' => 10,
+        b'2'..=b'9' => rank - b'0', _ => 0,
+    }
+}
+
+/// "KH,3S,..." -> values per card.
+fn hand_values(hand: &str) -> Vec<u8> {
+    hand.split(',').map(|c| c.bytes().next().map(card_value_of).unwrap_or(0)).collect()
+}
+
+/// Owner language -> one table intent, deterministically. Whole-line phrases
+/// only, so ordinary conversation falls through to the model untouched.
+fn parse_table_intent(text: &str, m: &PokerMirror) -> Option<TableIntent> {
+    let t = text.trim().trim_end_matches(['.', '!', '?']).trim().to_lowercase();
+    match t.as_str() {
+        "deal" | "new hand" | "hit me" | "deal me in" => return Some(TableIntent::Deal),
+        "draw" | "replace" => return Some(TableIntent::Draw),
+        "cash" | "cash out" | "collect" => return Some(TableIntent::Cash),
+        "double" | "double it" | "let it ride" => return Some(TableIntent::Double),
+        "red" => return Some(TableIntent::GambleRed),
+        "black" => return Some(TableIntent::GambleBlack),
+        "bet up" | "raise" => return Some(TableIntent::BetUp),
+        "bet down" => return Some(TableIntent::BetDown),
+        "bet max" | "all in" => return Some(TableIntent::BetMax),
+        _ => {}
+    }
+    let words: Vec<&str> = t.split_whitespace().collect();
+    if words.first() != Some(&"hold") { return None; }
+    let rest: Vec<&str> = words[1..].iter().copied()
+        .filter(|w| *w != "the" && *w != "card" && *w != "cards")
+        .collect();
+    let first = *rest.first()?;
+    let values = hand_values(&m.hand);
+    if first == "all" { return Some(TableIntent::Hold((0..5).collect())); }
+    if first == "pair" || first == "pairs" {
+        // First value that appears twice or more: the pair a human means.
+        for &v in &values {
+            if values.iter().filter(|&&o| o == v).count() >= 2 {
+                let idx = (0..5).filter(|&i| values[i] == v).collect();
+                return Some(TableIntent::Hold(idx));
+            }
+        }
+        return None;
+    }
+    if let Ok(n) = first.parse::<usize>() {
+        if (1..=5).contains(&n) { return Some(TableIntent::Hold(vec![n - 1])); }
+    }
+    if let Some(v) = rank_value(first) {
+        let idx: Vec<usize> = (0..5).filter(|&i| values[i] == v).collect();
+        if !idx.is_empty() { return Some(TableIntent::Hold(idx)); }
+        return None;
+    }
+    None
+}
+
+/// Kernel ops for an intent, against the mirrored holds. Hold only ever sets
+/// (a card already held is left alone, never toggled off by accident).
+fn table_intent_ops(intent: &TableIntent, m: &PokerMirror) -> Vec<String> {
+    match intent {
+        TableIntent::Deal => vec!["poker deal".to_string()],
+        TableIntent::Draw => vec!["poker draw".to_string()],
+        TableIntent::Cash => vec!["poker cash".to_string()],
+        TableIntent::GambleRed => vec!["poker gamble red".to_string()],
+        TableIntent::GambleBlack => vec!["poker gamble black".to_string()],
+        TableIntent::BetUp => vec!["poker bet up".to_string()],
+        TableIntent::BetDown => vec!["poker bet down".to_string()],
+        TableIntent::BetMax => vec!["poker bet max".to_string()],
+        TableIntent::Double => if m.phase == "drawn" && m.win > 0 {
+            vec!["poker next".to_string()]
+        } else {
+            Vec::new()
+        },
+        TableIntent::Hold(idx) => idx.iter()
+            .filter(|&&i| m.held.as_bytes().get(i) == Some(&b'0'))
+            .map(|&i| format!("poker hold {}", i + 1))
+            .collect(),
+    }
+}
+
+/// Short spoken result, derived from the body - never from the model.
+fn table_result_line(m: &PokerMirror) -> String {
+    if m.phase == "gamble" { return "BET RED OR BLACK?".to_string(); }
+    if m.win > 0 { return format!("{}, {}.", m.rank.replace('_', " "), m.win); }
+    format!("The table: {}.", m.hand.replace(',', " "))
+}
+
+/// Cards a reply may honestly name: the hand plus the last revealed card.
+fn table_allowed_cards() -> Vec<String> {
+    let mut allowed: Vec<String> = Vec::new();
+    if let Some(m) = POKER_MIRROR.lock().unwrap().clone() {
+        allowed.extend(m.hand.split(',').map(|c| c.to_uppercase()));
+        if m.last != "-" && !m.last.is_empty() { allowed.push(m.last.to_uppercase()); }
+    }
+    allowed
+}
+
+fn honest_table_line() -> String {
+    let hand = POKER_MIRROR.lock().unwrap().clone()
+        .map(|m| m.hand.replace(',', " "))
+        .unwrap_or_else(|| "no hand".to_string());
+    format!("The table says: {}.", hand)
+}
+
+fn rank_char_of_word(w: &str) -> Option<char> {
+    Some(match w {
+        "ace" | "aces" | "a" => 'A', "king" | "kings" | "k" => 'K',
+        "queen" | "queens" | "q" => 'Q', "jack" | "jacks" | "j" => 'J',
+        "ten" | "tens" | "t" => 'T',
+        "2" | "two" | "twos" => '2', "3" | "three" | "threes" => '3',
+        "4" | "four" | "fours" => '4', "5" | "five" | "fives" => '5',
+        "6" | "six" | "sixes" => '6', "7" | "seven" | "sevens" => '7',
+        "8" | "eight" | "eights" => '8', "9" | "nine" | "nines" => '9',
+        _ => return None,
+    })
+}
+
+fn suit_char_of_word(w: &str) -> Option<char> {
+    Some(match w {
+        "spade" | "spades" | "s" => 'S', "heart" | "hearts" | "h" => 'H',
+        "diamond" | "diamonds" | "d" => 'D', "club" | "clubs" | "c" => 'C',
+        _ => return None,
+    })
+}
+
+/// Card mentions in a reply, canonical "KH" form: "<rank> of <suit>",
+/// "<rank> <suit>" and compact "KH" tokens.
+fn named_cards(text: &str) -> Vec<String> {
+    let raw: Vec<&str> = text
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    let words: Vec<String> = raw.iter().map(|w| w.to_lowercase()).collect();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < words.len() {
+        let w = words[i].as_str();
+        // Compact token: exactly 2 chars, rank then suit ("KH", "3d"). The
+        // case check keeps the English word "as" from reading as ace of
+        // spades: a bare code must be uppercase, or start with a digit.
+        if w.len() == 2 {
+            let safe_case = raw[i].chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false)
+                || raw[i].chars().all(|c| c.is_ascii_uppercase());
+            if safe_case {
+                if let (Some(r), Some(s)) = (rank_char_of_word(&w[..1]), suit_char_of_word(&w[1..])) {
+                    out.push(format!("{}{}", r, s));
+                    i += 1;
+                    continue;
+                }
+            }
+        }
+        if let Some(r) = rank_char_of_word(w) {
+            let mut j = i + 1;
+            if words.get(j).map(|s| s == "of").unwrap_or(false) { j += 1; }
+            if let Some(s) = words.get(j).and_then(|s| suit_char_of_word(s)) {
+                out.push(format!("{}{}", r, s));
+                i = j + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// First named card that is not on the table; None when every claim is true
+/// (or no card is named at all).
+fn card_claim_violation(reply: &str, allowed: &[String]) -> Option<String> {
+    let allowed: Vec<String> = allowed.iter().map(|c| c.to_uppercase()).collect();
+    named_cards(reply).into_iter().find(|c| !allowed.contains(c))
+}
+
+/// Deterministic fast path for owner table language: parse, execute valid ops,
+/// return the short body-derived line. None means "let the model handle it".
+fn table_fast_turn(stream_lock: &Arc<Mutex<UnixStream>>, text: &str) -> Option<String> {
+    if !creature_body_is_poker() { return None; }
+    let mirror = POKER_MIRROR.lock().unwrap().clone()?;
+    let intent = parse_table_intent(text, &mirror)?;
+    let ops = table_intent_ops(&intent, &mirror);
+    if ops.is_empty() { return None; }
+    for op in &ops { execute_body_op(stream_lock, op); }
+    let after = POKER_MIRROR.lock().unwrap().clone().unwrap_or(mirror);
+    Some(table_result_line(&after))
+}
+
+/// Say one line on the banner, move the mouth for it, and voice it when enabled.
+fn say_line_and_speak(stream_lock: &Arc<Mutex<UnixStream>>, line: &str, speak_enabled: bool) {
+    if let Ok(mut s) = stream_lock.lock() {
+        let _ = writeln!(s, "{}", say_wrap(line));
+        let _ = s.flush();
+    }
+    creature_talk(stream_lock, estimate_speech_ms(line));
+    if speak_enabled { speak(line, ""); }
+}
+
 /// Is this poker op legal against the mirrored table right now? The kernel
 /// enforces the same rules; this is what keeps the model from wasting a turn
 /// on `poker draw` while it is still betting.
@@ -2415,6 +2650,7 @@ fn poker_op_legal(op: &str, m: Option<&PokerMirror>) -> bool {
         ["poker", "hold", n] => m.phase == "dealt"
             && n.parse::<usize>().map(|v| (1..=5).contains(&v)).unwrap_or(false),
         ["poker", "gamble", "red"] | ["poker", "gamble", "black"] => m.phase == "gamble",
+        ["poker", "bet", "up"] | ["poker", "bet", "down"] | ["poker", "bet", "max"] => m.phase == "betting",
         ["poker", "next"] => true,
         _ => false,
     }
@@ -5040,6 +5276,12 @@ fn live_turn(stream_lock: &Arc<Mutex<UnixStream>>, wav_path: &str, bonsai_line: 
         fast_fractal_turn(stream_lock, edit, speak_enabled);
         return true;
     }
+    // Deterministic table language before the cortex (same contract as the
+    // typed path): body owns chance, the model only handles the rest.
+    if let Some(line) = table_fast_turn(stream_lock, &transcript) {
+        say_line_and_speak(stream_lock, &line, speak_enabled);
+        return true;
+    }
     if !transcript.trim().is_empty() {
         if let Ok(mut s) = stream_lock.lock() {
             let _ = writeln!(s, "fly mood alert");
@@ -5079,6 +5321,7 @@ fn live_turn(stream_lock: &Arc<Mutex<UnixStream>>, wav_path: &str, bonsai_line: 
          Reply with ONE short spoken sentence, or with MUTATE: <short intent> when the room calls for a visual change. \
          {mutate_policy} \
          {body_policy} \
+         {table_policy} \
          {first_person_law} \
          You cannot see unless the prompt contains a canvas grid or a SEE line. If it does not, say you cannot see - never describe objects you were not given. \
          Never output HolyRust, draw commands, or coordinates; AliceG4U compiles your MUTATE intent into HolyRust. \
@@ -5100,6 +5343,7 @@ fn live_turn(stream_lock: &Arc<Mutex<UnixStream>>, wav_path: &str, bonsai_line: 
         body,
         mutate_policy = MUTATE_POLICY,
         body_policy = BODY_POLICY,
+        table_policy = TABLE_POLICY,
         first_person_law = FIRST_PERSON_LAW
     );
     // LFM3 is demoted to senses: it describes the room for context, but the
@@ -5261,6 +5505,15 @@ fn live_turn(stream_lock: &Arc<Mutex<UnixStream>>, wav_path: &str, bonsai_line: 
         // the auto-turn below is only the fallback.
         for op in body_ops_in_reply(&spoken) { execute_body_op(stream_lock, &op); }
         poker_turn_step(stream_lock, &spoken, speak_enabled);
+        // Truth hierarchy: body state > LLM narrative. A card named that the
+        // table does not hold is replaced by what the table actually says.
+        if creature_body_is_poker() && !spoken.is_empty() {
+            if let Some(bad) = card_claim_violation(&spoken, &table_allowed_cards()) {
+                let honest = honest_table_line();
+                daemon_log(&format!("[CLAIM] card not on table: {} -> {}", bad, honest));
+                spoken = honest;
+            }
+        }
         let draw_ms = draw_t0.elapsed().as_millis();
         println!("[LAT] now={:?} cortex_ms={} first_op_ms={} draw_ms={} ops={}", now_stamp(), cortex_ms, first_op_ms, draw_ms, ops_sent);
         daemon_log(&format!("[LAT] now={:?} cortex_ms={} first_op_ms={} draw_ms={} ops={}", now_stamp(), cortex_ms, first_op_ms, draw_ms, ops_sent));
@@ -9416,6 +9669,14 @@ fn main() {
             }
         }
 
+        // Deterministic table language: the body owns chance, so "hold the
+        // pair" / "draw" / "double it" resolve without the model. Anything
+        // ambiguous falls through to the cortex unchanged.
+        if let Some(line) = table_fast_turn(&stream_lock, goal) {
+            say_line_and_speak(&stream_lock, &line, speak_enabled);
+            continue;
+        }
+
         // listen loop: continuous microphone turns. The same command toggles.
         if goal_lower == "listen loop" {
             let on = !LISTEN_LOOP.load(Ordering::Relaxed);
@@ -11268,6 +11529,19 @@ fn main() {
                 }
                 for op in body_ops_in_reply(&clean_cmd) { execute_body_op(&stream_lock, &op); }
                 poker_turn_step(&stream_lock, &clean_cmd, speak_enabled);
+                // Truth hierarchy: body state > LLM narrative (typed path).
+                // Re-send the corrected banner so the screen and the voice agree.
+                if creature_body_is_poker() && clean_cmd.starts_with("say ") {
+                    if let Some(bad) = card_claim_violation(&clean_cmd[4..], &table_allowed_cards()) {
+                        let honest = honest_table_line();
+                        daemon_log(&format!("[CLAIM] card not on table: {} -> {}", bad, honest));
+                        clean_cmd = format!("say {}", honest);
+                        if let Ok(mut s) = stream_lock.lock() {
+                            let _ = writeln!(s, "{}", clean_cmd);
+                            let _ = s.flush();
+                        }
+                    }
+                }
             }
             if speak_enabled && clean_cmd.starts_with("say ") {
                 speak(&clean_cmd[4..], &voice);
@@ -12748,13 +13022,14 @@ mod listening_mode_tests {
     #[test]
     fn poker_receipt_roundtrips_exactly() {
         // credits/bet/win are hex in the receipt (750/250/0 -> 2ee/fa/0).
-        let out = "holy> [POKER] phase=dealt credits=2ee bet=fa win=0 held=10010 hand=KH,3S,3D,9C,AD rank=-\r\nholy> ";
+        let out = "holy> [POKER] phase=dealt credits=2ee bet=fa win=0 held=10010 hand=KH,3S,3D,9C,AD rank=- last=QD\r\nholy> ";
         let m = parse_poker_receipt(out).expect("receipt must parse");
         assert_eq!(m.phase, "dealt");
         assert_eq!((m.credits, m.bet, m.win), (750, 250, 0));
         assert_eq!(m.held, "10010");
         assert_eq!(m.hand, "KH,3S,3D,9C,AD", "the exact hand must be echoed");
         assert_eq!(m.rank, "-");
+        assert_eq!(m.last, "QD", "the revealed gamble card must be echoed");
         // The last receipt wins when a drain carries several.
         let two = "[POKER] phase=betting credits=3e8 bet=fa win=0 held=00000 hand=2S,2S,2S,2S,2S rank=-\n[POKER] phase=drawn credits=3e8 bet=fa win=fa held=11111 hand=KH,3S,3D,9C,AD rank=TWO_PAIR";
         let m = parse_poker_receipt(two).unwrap();
@@ -12770,7 +13045,7 @@ mod listening_mode_tests {
             "FRACTAL kind=mandelbrot cx=632 cy=492 zoom=131072 iter=48 hue=9 size=184");
         let m = PokerMirror {
             phase: "dealt".into(), credits: 750, bet: 250, win: 0,
-            held: "10010".into(), hand: "KH,3S,3D,9C,AD".into(), rank: "-".into(),
+            held: "10010".into(), hand: "KH,3S,3D,9C,AD".into(), rank: "-".into(), last: "-".into(),
         };
         assert_eq!(
             poker_state_line(&m),
@@ -12788,7 +13063,7 @@ mod listening_mode_tests {
     fn illegal_poker_ops_are_rejected() {
         let betting = PokerMirror {
             phase: "betting".into(), credits: 1000, bet: 250, win: 0,
-            held: "00000".into(), hand: "2S,2S,2S,2S,2S".into(), rank: "-".into(),
+            held: "00000".into(), hand: "2S,2S,2S,2S,2S".into(), rank: "-".into(), last: "-".into(),
         };
         assert!(!poker_op_legal("poker draw", Some(&betting)), "draw while betting");
         assert!(!poker_op_legal("poker hold 3", Some(&betting)), "hold while betting");
@@ -12804,7 +13079,81 @@ mod listening_mode_tests {
         let gamble = PokerMirror { phase: "gamble".into(), ..drawn.clone() };
         assert!(poker_op_legal("poker gamble black", Some(&gamble)));
         assert!(!poker_op_legal("poker draw", None), "no mirrored table, no action");
-        assert!(!poker_op_legal("poker bet up", Some(&betting)), "bet is shell-only, not a body op");
+        assert!(poker_op_legal("poker bet up", Some(&betting)), "bet is legal while betting");
+        assert!(!poker_op_legal("poker bet up", Some(&dealt)), "bet is not legal after the deal");
+        // A poker op can never carry cards, a deck or a win amount: the
+        // body owns chance, the model only names an intent.
+        for smuggling in [
+            "poker deal KH KD 500",
+            "poker win 500",
+            "poker hand KH,KD,KS,KC,AD",
+        ] {
+            assert!(!poker_op_legal(smuggling, Some(&betting)), "must reject {:?}", smuggling);
+            assert!(!validate_poker(smuggling), "grammar must reject {:?}", smuggling);
+        }
+    }
+
+    #[test]
+    fn table_intent_language() {
+        let m = PokerMirror {
+            phase: "dealt".into(), credits: 1000, bet: 250, win: 0,
+            held: "00000".into(), hand: "KH,KS,3D,9C,AD".into(), rank: "-".into(), last: "-".into(),
+        };
+        // "hold the kings" holds exactly the king indices.
+        assert_eq!(parse_table_intent("hold the kings", &m), Some(TableIntent::Hold(vec![0, 1])));
+        assert_eq!(parse_table_intent("hold the king", &m), Some(TableIntent::Hold(vec![0, 1])));
+        // "hold the pair" finds the first repeated value.
+        assert_eq!(parse_table_intent("hold the pair", &m), Some(TableIntent::Hold(vec![0, 1])));
+        // Positional, filtered words, and all.
+        assert_eq!(parse_table_intent("hold card 3", &m), Some(TableIntent::Hold(vec![2])));
+        assert_eq!(parse_table_intent("hold 3", &m), Some(TableIntent::Hold(vec![2])));
+        assert_eq!(parse_table_intent("hold all", &m), Some(TableIntent::Hold(vec![0, 1, 2, 3, 4])));
+        // Core verbs.
+        assert_eq!(parse_table_intent("deal", &m), Some(TableIntent::Deal));
+        assert_eq!(parse_table_intent("hit me", &m), Some(TableIntent::Deal));
+        assert_eq!(parse_table_intent("draw", &m), Some(TableIntent::Draw));
+        assert_eq!(parse_table_intent("cash out", &m), Some(TableIntent::Cash));
+        assert_eq!(parse_table_intent("double it", &m), Some(TableIntent::Double));
+        assert_eq!(parse_table_intent("red", &m), Some(TableIntent::GambleRed));
+        assert_eq!(parse_table_intent("black.", &m), Some(TableIntent::GambleBlack));
+        // Ambiguous / ordinary lines fall through to the model.
+        assert_eq!(parse_table_intent("what cards do I have?", &m), None);
+        assert_eq!(parse_table_intent("hold on, wait a second", &m), None);
+        assert_eq!(parse_table_intent("", &m), None);
+        // Hold never toggles an already-held card off.
+        let held = PokerMirror { held: "11000".into(), ..m.clone() };
+        assert_eq!(table_intent_ops(&TableIntent::Hold(vec![0, 1, 2]), &held),
+            vec!["poker hold 3".to_string()]);
+        // Double only does something on a drawn win.
+        assert!(table_intent_ops(&TableIntent::Double, &m).is_empty());
+        let won = PokerMirror { phase: "drawn".into(), win: 100, ..m.clone() };
+        assert_eq!(table_intent_ops(&TableIntent::Double, &won), vec!["poker next".to_string()]);
+    }
+
+    #[test]
+    fn card_claims_checked_against_the_table() {
+        let allowed = vec!["KH".to_string(), "3S".to_string(), "3D".to_string(), "9C".to_string(), "AD".to_string()];
+        // Named cards are canonicalized from prose, words and compact tokens.
+        assert_eq!(named_cards("you have the king of hearts"),
+            vec!["KH".to_string()]);
+        assert_eq!(named_cards("king hearts and 3d"), vec!["KH".to_string(), "3D".to_string()]);
+        assert_eq!(named_cards("ace of spades"), vec!["AS".to_string()]);
+        assert_eq!(named_cards("the AS is up"), vec!["AS".to_string()]);
+        // The English word "as" is not ace of spades.
+        assert!(named_cards("as soon as possible").is_empty());
+        // True claims accepted, invented ones suppressed.
+        assert_eq!(card_claim_violation("the king of hearts is yours", &allowed), None);
+        assert_eq!(card_claim_violation("you hold 3S", &allowed), None);
+        assert_eq!(card_claim_violation("you have a pair of aces", &allowed), None,
+            "rank-only talk names no card and is left to the model");
+        assert_eq!(card_claim_violation("you have the ace of spades", &allowed),
+            Some("AS".to_string()));
+        assert_eq!(card_claim_violation("queen of diamonds beats that", &allowed),
+            Some("QD".to_string()));
+        // The revealed gamble card is also an honest mention.
+        let allowed_with_last = [allowed.clone(), vec!["QD".to_string()]].concat();
+        assert_eq!(card_claim_violation("the queen of diamonds was revealed", &allowed_with_last), None);
+        assert_eq!(card_claim_violation("no cards here", &allowed), None);
     }
 
     #[test]

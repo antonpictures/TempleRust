@@ -137,6 +137,15 @@ fn poker_command(rest: &str) {
         for b in p.rank.name().bytes() {
             if let Ok(s) = core::str::from_utf8(&[if b == b' ' { b'_' } else { b }]) { serial::puts(s); }
         }
+        // Last revealed gamble card: the other card a claim may honestly name.
+        serial::puts(" last=");
+        match p.last_revealed {
+            Some(c) => {
+                if let Ok(s) = core::str::from_utf8(&[c.rank_char()]) { serial::puts(s); }
+                if let Ok(s) = core::str::from_utf8(&[c.suit_char()]) { serial::puts(s); }
+            }
+            None => serial::puts("-"),
+        }
         serial::puts("\r\n");
     });
 }
