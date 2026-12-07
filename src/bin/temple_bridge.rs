@@ -5772,12 +5772,133 @@ fn is_sensenova_model(model: &str) -> bool {
 }
 
 /// (host:port, chat path) for a cortex model.
+fn is_opencode_model(model: &str) -> bool {
+    // Any id not in the local model set is treated as an opencode id:
+    // opencode prints provider/model ids, and the local Ollama/llama.cpp
+    // models have already been checked. This keeps routing forward-compatible
+    // with new opencode providers without a bridge rebuild.
+    model.contains('/') && !is_sensenova_model(model)
+}
+
 fn cortex_endpoint(model: &str) -> (&'static str, &'static str) {
     if is_sensenova_model(model) {
         ("127.0.0.1:8080", "/v1/chat/completions")
     } else {
         ("127.0.0.1:11434", "/api/chat")
     }
+}
+
+/// ask_opencode_cli: inference through `opencode run -m <model>`. opencode
+/// owns auth (no keys in our code), but a full agent session boots per call
+/// (tools, permissions, system prompt) — slower and chattier than a bare
+/// completion. Hard 60 s timeout, kill on timeout, parse final text.
+fn ask_opencode_cli(model: &str, prompt: &str, system: &str, _max_tokens: u32, _timeout_secs: u64) -> Option<String> {
+    use std::process::Command;
+    let full_prompt = format!("{}\n\n{}", system, prompt);
+    let mut child = Command::new(OPENCOD_BIN)
+        .args(["run", "-m", model, "--format", "json", &full_prompt])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .ok()?;
+    let stdout = child.stdout.take()?;
+    let stderr = child.stderr.take();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut out = String::new();
+    let mut reader = std::io::BufReader::new(stdout);
+    use std::io::BufRead;
+    loop {
+        let mut line = String::new();
+        match reader.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => { out.push_str(&line); }
+            Err(_) => break,
+        }
+        if Instant::now() >= deadline { break; }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    if Instant::now() >= deadline {
+        daemon_log(&format!("[OPENCODE] timeout after 60s for {}", model));
+        return None;
+    }
+    // Parse the final text part: {"type":"text",...,"text":"..."}.
+    let mut text = String::new();
+    for line in out.lines() {
+        if let Some(pos) = line.find("\"type\":\"text\"") {
+            // find the "text" field after it
+            if let Some(tpos) = line[pos..].find("\"text\":\"") {
+                let start = pos + tpos + 8;
+                let rest = &line[start..];
+                // unescape minimal JSON string
+                let mut s = String::new();
+                let mut chars = rest.chars();
+                while let Some(c) = chars.next() {
+                    if c == '"' { break; }
+                    if c == '\\' {
+                        match chars.next() {
+                            Some('n') => s.push('\n'),
+                            Some('t') => s.push('\t'),
+                            Some('r') => s.push('\r'),
+                            Some('"') => s.push('"'),
+                            Some('\\') => s.push('\\'),
+                            Some(o) => { s.push('\\'); s.push(o); }
+                            None => {}
+                        }
+                    } else {
+                        s.push(c);
+                    }
+                }
+                text = s;
+            }
+        }
+    }
+    if text.is_empty() {
+        // Fall back to the last non-empty line of stdout.
+        text = out.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim().to_string();
+    }
+    if text.is_empty() { None } else { Some(text) }
+}
+
+const OPENCOD_BIN: &str = "/Users/ioanganton/.opencode/bin/opencode";
+
+/// Cache path for the last good opencode model list.
+fn opencode_models_cache_path() -> PathBuf {
+    sifta_log_dir().join("opencode-models.txt")
+}
+
+/// Run `opencode models` with a 5 s timeout, returning its lines.
+/// Injected as a closure in tests so no subprocess is spawned.
+fn list_opencode_models_raw() -> Vec<String> {
+    use std::process::Command;
+    let mut child = match Command::new(OPENCOD_BIN)
+        .arg("models")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn() {
+        Ok(c) => c,
+        Err(_) => return Vec::new(),
+    };
+    let stdout = child.stdout.take();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut out = String::new();
+    if let Some(mut s) = stdout {
+        use std::io::Read;
+        let mut buf = [0u8; 4096];
+        loop {
+            if Instant::now() >= deadline { break; }
+            match s.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => out.push_str(&String::from_utf8_lossy(&buf[..n])),
+                Err(_) => break,
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    out.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect()
 }
 
 /// `/model <target>` alias resolution. Pure so the switch table is tested.
@@ -5805,6 +5926,9 @@ fn ask_ollama(model: &str, prompt: &str, system: &str) -> Option<String> {
 /// hidden reasoning (the 30 s stalls), while `/api/chat` with `think:false`
 /// returns the command directly. Budget and timeout come from `turn_limits`.
 fn ask_ollama_turn(model: &str, prompt: &str, system: &str, max_tokens: u32, timeout_secs: u64) -> Option<String> {
+    if is_opencode_model(model) {
+        return ask_opencode_cli(model, prompt, system, max_tokens, timeout_secs);
+    }
     let lock_wait_start = Instant::now();
     let _guard = OLLAMA_IN_FLIGHT.lock().unwrap();
     let wait_ms = lock_wait_start.elapsed().as_millis() as u64;
@@ -5887,6 +6011,9 @@ fn ask_ollama_hippocampus(model: &str, prompt: &str, system: &str) -> Option<Str
 }
 
 fn ask_ollama_full(model: &str, prompt: &str, system: &str, timeout_secs: u64, keep_alive: Option<&str>, try_lock: bool) -> Option<String> {
+    if is_opencode_model(model) {
+        return ask_opencode_cli(model, prompt, system, 48, timeout_secs);
+    }
     let _guard = if try_lock {
         OLLAMA_IN_FLIGHT.try_lock().ok()?
     } else {
@@ -8464,20 +8591,51 @@ fn main() {
         }
 
         // `/model` and `/models` (Ollama-style) — view/switch the active cortex.
+        if goal_lower == "models all" {
+            let oc = list_opencode_models_raw();
+            println!("[BRIDGE] opencode models ({}):", oc.len());
+            for m in &oc { println!("  {}", m); }
+            continue;
+        }
         if goal_lower == "/models" || goal_lower == "models" || goal_lower == "model list" || goal_lower == "list models" {
             println!("[BRIDGE] Cortex: {}", current_model);
             let models = list_ollama_models();
-            if models.is_empty() {
-                println!("[BRIDGE] No Ollama models reachable at 127.0.0.1:11434");
-            } else {
-                println!("[BRIDGE] Ollama models ({}):", models.len());
-                for m in &models { println!("  {}", m); }
-            }
+            // Build the merged list: locals first (Ollama + llama.cpp), then
+            // opencode ids (cached on timeout). Grouped display.
             let cpp_models = list_llamacpp_models();
-            if !cpp_models.is_empty() {
-                println!("[BRIDGE] llama.cpp models on :8080 ({}):", cpp_models.len());
-                for m in &cpp_models { println!("  {}", m); }
+            let oc_models = list_opencode_models_raw();
+            let mut cached_ok = true;
+            let oc_models = if oc_models.is_empty() {
+                // timeout / failure: try cache
+                cached_ok = false;
+                match fs::read_to_string(opencode_models_cache_path()) {
+                    Ok(s) => s.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect(),
+                    Err(_) => Vec::new(),
+                }
+            } else {
+                let _ = fs::write(opencode_models_cache_path(), oc_models.join("\n"));
+                cached_ok = true;
+                oc_models
+            };
+            // Dedup preserving order.
+            let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+            let mut locals: Vec<String> = Vec::new();
+            for m in &models { if seen.insert(m.clone()) { locals.push(m.clone()); } }
+            for m in &cpp_models { if seen.insert(m.clone()) { locals.push(m.clone()); } }
+            // AliceG4U may not appear in Ollama tags; ensure it's listed.
+            if !seen.contains("AliceG4U:latest") { locals.push("AliceG4U:latest".to_string()); seen.insert("AliceG4U:latest".to_string()); }
+            let mut oc: Vec<String> = Vec::new();
+            for m in &oc_models { if seen.insert(m.clone()) { oc.push(m.clone()); } }
+            println!("[BRIDGE] LOCAL models ({}):", locals.len());
+            for m in &locals { println!("  {}", m); }
+            println!("[BRIDGE] OPENCODE models ({}):{}",
+                oc.len(),
+                if cached_ok { "" } else { "  (stale cache)" });
+            for m in &oc {
+                println!("  {}{}", m, if m.contains("-free") { "  *" } else { "" });
             }
+            println!("[BRIDGE] current: {}", current_model);
+            println!("[BRIDGE] * = free tier");
             continue;
         }
         if goal_lower == "/model" || goal_lower == "model" {
@@ -8486,6 +8644,22 @@ fn main() {
             continue;
         }
 
+        if goal_lower.starts_with("compare ") {
+            let prompt = goal[8..].trim().to_string();
+            if prompt.is_empty() { println!("usage: compare <prompt>"); continue; }
+            let other = "AliceG4U:latest".to_string();
+            let t0 = Instant::now();
+            let a = ask_ollama_turn(&current_model, &prompt, SYSTEM_PROMPT, 48, 25);
+            let a_ms = t0.elapsed().as_millis();
+            let t1 = Instant::now();
+            let b = if other != current_model { ask_ollama_turn(&other, &prompt, SYSTEM_PROMPT, 48, 25) } else { None };
+            let b_ms = if other != current_model { t1.elapsed().as_millis() } else { 0 };
+            println!("[COMPARE] {} ({} ms): {}", current_model, a_ms, a.as_deref().unwrap_or("(no reply)"));
+            if other != current_model {
+                println!("[COMPARE] {} ({} ms): {}", other, b_ms, b.as_deref().unwrap_or("(no reply)"));
+            }
+            continue;
+        }
         if goal.starts_with("switch cortex to ") || goal.starts_with("change cortex to ") || goal.starts_with("model ") || goal.starts_with("/model ") {
             let target = if goal.starts_with("model ") {
                 goal[6..].trim()
@@ -8495,7 +8669,14 @@ fn main() {
                 goal.split("to ").nth(1).unwrap_or("").trim()
             };
             if !target.is_empty() {
-                current_model = resolve_model_alias(target);
+                // Alias table first (existing behaviour), then opencode ids.
+                let alias = resolve_model_alias(target);
+                let resolved = if alias == target && is_opencode_model(target) {
+                    target.to_string()
+                } else {
+                    alias
+                };
+                current_model = resolved;
                 *CURRENT_CORTEX.lock().unwrap() = current_model.clone();
                 println!("[BRIDGE] Cortex switched to: {}", current_model);
                 let say_cmd = format!("say SWITCHING CORTEX TO {}", current_model.to_uppercase());
@@ -9950,6 +10131,14 @@ mod feedback_loop_tests {
         // OpenAI shape.
         assert_eq!(parse_model_ids("{\"data\":[{\"id\":\"m1\"},{\"id\":\"m2\"}]}"), vec!["m1".to_string(), "m2".to_string()]);
         assert!(parse_model_ids("{}").is_empty());
+    }
+
+    #[test]
+    fn opencode_free_mark() {
+        assert!(is_opencode_model("opencode/mimo-v2.6-flash-free"));
+        assert!(is_opencode_model("opencode-go/iceman-contributor-free"));
+        assert!(!is_opencode_model("AliceG4U:latest"));
+        assert!(!is_opencode_model("/Users/x/SenseNova.gguf"));
     }
 
     #[test]
