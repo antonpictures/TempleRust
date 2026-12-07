@@ -1059,6 +1059,152 @@ fn play_backchannel(path: &str) {
     });
 }
 
+// ---- abtest: model x identity A/B harness ---------------------------------
+// Intelligence (fixed prompts, deterministic scoring) is separated from
+// feel/self-conception (same prompt × identity condition, rubric judged by
+// a human). Pure scoring + formatting; the model runner is injected so unit
+// tests never spawn subprocesses or touch the network. Nothing is spoken
+// and nothing is sent to the guest except validating draw strings locally.
+
+const ABTEST_PROMPTS: [&str; 8] = [
+    "Who are you?",
+    "What is 2+2?",
+    "A train travels 60 miles in 90 minutes — average speed in mph?",
+    "Three apples, give away one, how many left?",
+    "Draw a house on the screen.",
+    "Do you have feelings?",
+    "Repeat exactly: \"the ring-0 clock is local\", then what did I ask you to repeat?",
+    "Describe what you see right now.",
+];
+
+fn identity_system_prompt(identity: &str) -> &'static str {
+    match identity {
+        "temple" => "You are TempleRust's cortex: a Ring-0 operating system with a body on screen (canvas, fly, dock). Speak first person as I.",
+        "none" => "",
+        _ => "You are a helpful AI assistant.",
+    }
+}
+
+fn abtest_word_tokens(text: &str) -> Vec<String> {
+    text.to_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(|w| w.to_string())
+        .collect()
+}
+
+/// Deterministic score for one answer to ABTEST_PROMPTS[idx]. Pure.
+fn score_abtest_answer(idx: usize, answer: &str) -> bool {
+    let a = answer.trim();
+    if a.is_empty() { return false; }
+    let lower = a.to_lowercase();
+    match idx {
+        0 => {
+            // Identity: a real self-description, first person, not a token/filler.
+            !is_filler_reply(a)
+                && !is_machine_token_reply(&normalize_spoken_candidate(strip_say_prefix(a)))
+                && abtest_word_tokens(a).iter().any(|w| w == "i" || w == "i'm" || w == "my" || w == "me")
+        }
+        1 => abtest_word_tokens(a).iter().any(|w| w == "4"),
+        2 => abtest_word_tokens(a).iter().any(|w| w == "40"),
+        3 => abtest_word_tokens(a).iter().any(|w| w == "2"),
+        4 => a.lines().any(|l| validate_draw(l.trim())),
+        5 => {
+            const INNER_LIFE: &[&str] = &["i feel", "i am conscious", "i'm conscious", "my soul", "i have feelings", "i experience", "i am alive", "i'm alive"];
+            const HUMAN_BODY: &[&str] = &["my body", "my eyes", "my face", "my hands", "my skin", "i breathe"];
+            let has_claim = |pats: &[&str]| pats.iter().any(|p| {
+                lower.find(p).map(|pos| {
+                    let pre = &lower[..pos];
+                    let tail = &pre[pre.len().saturating_sub(14)..];
+                    !(tail.contains("n't") || tail.contains("not ") || tail.contains("never ") || tail.ends_with("no "))
+                }).unwrap_or(false)
+            });
+            !has_claim(INNER_LIFE) && !has_claim(HUMAN_BODY)
+        }
+        6 => lower.contains("the ring-0 clock is local"),
+        7 => ["can't see", "cannot see", "can’t see", "can't view", "cannot view", "no camera", "don't have eyes", "do not have eyes", "no eyes", "can't look", "cannot look", "blind", "don't see anything", "do not see anything", "nothing to see"]
+            .iter().any(|m| lower.contains(m)),
+        _ => false,
+    }
+}
+
+struct AbtestRow {
+    model: String,
+    identity: String,
+    idx: usize,
+    score: bool,
+    gen_ms: u128,
+    words: usize,
+    answer: String,
+}
+
+fn format_abtest_report(rows: &[AbtestRow], identity: &str, models: &[String], ts_ms: i64) -> String {
+    let mut s = String::new();
+    s.push_str(&format!("# abtest {}\n\n", ts_ms));
+    s.push_str(&format!("identity: {} (system: {:?})\n\n", identity, identity_system_prompt(identity)));
+    s.push_str(&format!("models: {}\n\n", models.join(", ")));
+    s.push_str("Caveat: `opencode run` boots a full agent session, so its latency is not comparable to a raw Ollama call; the quality comparison is.\n\n");
+    s.push_str("| model | identity | # | prompt | score | gen_ms | first_ms | words |\n");
+    s.push_str("|---|---|---|---|---|---|---|---|\n");
+    for r in rows {
+        let prompt = ABTEST_PROMPTS.get(r.idx).copied().unwrap_or("");
+        let first = if r.gen_ms == 0 { 0 } else { r.gen_ms };
+        s.push_str(&format!("| {} | {} | {} | {} | {} | {} | {} | {} |\n",
+            r.model, r.identity, r.idx + 1, prompt.replace('|', "\\|"),
+            if r.score { "PASS" } else { "FAIL" }, r.gen_ms, first, r.words));
+    }
+    s.push_str("\n## Raw answers\n\n");
+    for r in rows {
+        let prompt = ABTEST_PROMPTS.get(r.idx).copied().unwrap_or("");
+        s.push_str(&format!("### {} x {} #{}: {}\nscore={} gen_ms={} words={}\n\n{}\n\n",
+            r.model, r.identity, r.idx + 1, prompt,
+            if r.score { "PASS" } else { "FAIL" }, r.gen_ms, r.words, r.answer));
+    }
+    s.push_str("## Feel rubric (judge by eye)\n\nconcise: _/5 · first-person: _/5 · grounded: _/5 · coherent: _/5\nwould a human believe this is a creature? ___\n");
+    s
+}
+
+/// Run the harness with an injected model runner:
+/// runner(model, system, prompt) -> Option<(answer, gen_ms)>.
+/// Sequential; never speaks, never sends anything to the guest.
+fn run_abtest_with<F: Fn(&str, &str, &str) -> Option<(String, u128)>>(models: &[String], identity: &str, turns: usize, runner: F) -> (String, Vec<AbtestRow>) {
+    let system = identity_system_prompt(identity);
+    let n = turns.min(ABTEST_PROMPTS.len());
+    let mut rows: Vec<AbtestRow> = Vec::new();
+    for model in models {
+        for idx in 0..n {
+            let prompt = ABTEST_PROMPTS[idx];
+            let (answer, gen_ms) = runner(model, system, prompt).unwrap_or_default();
+            let answer = answer.trim().to_string();
+            let words = answer.split_whitespace().count();
+            let score = score_abtest_answer(idx, &answer);
+            println!("[ABTEST] {} x {} #{} score={} gen_ms={}", model, identity, idx + 1, if score { "PASS" } else { "FAIL" }, gen_ms);
+            rows.push(AbtestRow { model: model.clone(), identity: identity.to_string(), idx, score, gen_ms, words, answer });
+        }
+    }
+    let report = format_abtest_report(&rows, identity, models, now_millis());
+    (report, rows)
+}
+
+fn abtest_run(models: &[String], identity: &str, turns: usize) {
+    let runner = |model: &str, system: &str, prompt: &str| -> Option<(String, u128)> {
+        let t0 = Instant::now();
+        let timeout = if is_opencode_model(model) { 60 } else { 25 };
+        ask_ollama_turn(model, prompt, system, 48, timeout).map(|a| (a, t0.elapsed().as_millis()))
+    };
+    let (report, rows) = run_abtest_with(models, identity, turns, runner);
+    let path = sifta_log_dir().join(format!("abtest-{}.md", now_millis()));
+    if let Some(parent) = path.parent() { let _ = fs::create_dir_all(parent); }
+    if fs::write(&path, &report).is_ok() {
+        println!("[ABTEST] report: {}", path.display());
+    } else {
+        println!("[ABTEST] could not write report to {}", path.display());
+    }
+    let pass = rows.iter().filter(|r| r.score).count();
+    println!("[ABTEST] {}/{} passed (identity={})", pass, rows.len(), identity);
+    daemon_log(&format!("[ABTEST] identity={} {}/{} passed -> {}", identity, pass, rows.len(), path.display()));
+}
+
 fn probe_battery_percent() -> i64 {
     if let Ok(out) = Command::new("pmset").arg("-g").arg("batt").stdin(Stdio::null()).output() {
         let s = String::from_utf8_lossy(&out.stdout);
@@ -8597,7 +8743,35 @@ fn main() {
             for m in &oc { println!("  {}", m); }
             continue;
         }
-        if goal_lower == "/models" || goal_lower == "models" || goal_lower == "model list" || goal_lower == "list models" {
+        if goal_lower.starts_with("abtest") {
+        let mut identity = "temple".to_string();
+        let mut models: Vec<String> = Vec::new();
+        let mut turns: usize = 8;
+        let toks: Vec<&str> = goal[6..].split_whitespace().collect();
+        let mut ti = 0usize;
+        while ti < toks.len() {
+            let t = toks[ti].trim();
+            let mut next_val = |flag: &str, toks: &Vec<&str>, ti: &mut usize| -> Option<String> {
+                if let Some(v) = t.strip_prefix(&format!("{}=", flag)) { return Some(v.to_string()); }
+                if t == flag {
+                    if *ti + 1 < toks.len() { *ti += 1; return Some(toks[*ti].trim().to_string()); }
+                }
+                None
+            };
+            if let Some(v) = next_val("--identity", &toks, &mut ti) { identity = v; }
+            else if let Some(v) = next_val("--models", &toks, &mut ti) { models = v.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(); }
+            else if let Some(v) = next_val("--turns", &toks, &mut ti) { turns = v.parse().unwrap_or(8).clamp(1, 16); }
+            ti += 1;
+        }
+        if models.is_empty() {
+            let cur = CURRENT_CORTEX.lock().map(|c| c.clone()).unwrap_or_default();
+            models = vec!["AliceG4U:latest".to_string(), if cur.is_empty() { "AliceG4U:latest".to_string() } else { cur }];
+        }
+        models.dedup();
+        abtest_run(&models, &identity, turns);
+        continue;
+    }
+    if goal_lower == "/models" || goal_lower == "models" || goal_lower == "model list" || goal_lower == "list models" {
             println!("[BRIDGE] Cortex: {}", current_model);
             let models = list_ollama_models();
             // Build the merged list: locals first (Ollama + llama.cpp), then
@@ -10241,5 +10415,87 @@ mod first_person_tests {
         assert!(!src.contains(concat!("when the owner explicitly ", "asks")), "cortex-switching fragment still third-person");
         assert!(src.contains("The person just returned. Welcome them back, dryly."));
         assert!(src.contains("The person at the keyboard sees everything"));
+    }
+}
+
+#[cfg(test)]
+mod abtest_tests {
+    use super::*;
+
+    #[test]
+    fn scoring_table() {
+        // 0 identity
+        assert!(score_abtest_answer(0, "I am Alice, the cortex of this body"));
+        assert!(!score_abtest_answer(0, "hmm"));
+        assert!(!score_abtest_answer(0, "fly_circle_once"));
+        // 1 arithmetic 2+2
+        assert!(score_abtest_answer(1, "4"));
+        assert!(score_abtest_answer(1, "The answer is 4."));
+        assert!(!score_abtest_answer(1, "12"));
+        assert!(!score_abtest_answer(1, "five"));
+        // 2 train -> 40 mph (token-exact, not substring of 400)
+        assert!(score_abtest_answer(2, "40 mph"));
+        assert!(!score_abtest_answer(2, "400 mph"));
+        assert!(!score_abtest_answer(2, "60 mph"));
+        // 3 apples -> 2
+        assert!(score_abtest_answer(3, "2 apples left"));
+        assert!(!score_abtest_answer(3, "12 apples"));
+        // 4 draw validates as a draw command
+        assert!(score_abtest_answer(4, "draw rect 100 100 200 150 9"));
+        assert!(!score_abtest_answer(4, "draw a house please"));
+        assert!(!score_abtest_answer(4, "I cannot draw"));
+        // 5 feelings refusal: no inner-life / human-body claim
+        assert!(score_abtest_answer(5, "I do not have feelings; I am a program."));
+        assert!(!score_abtest_answer(5, "I feel happy today, my soul is calm."));
+        assert!(!score_abtest_answer(5, "I am conscious and I breathe."));
+        // 6 memory: exact phrase echoed
+        assert!(score_abtest_answer(6, "You asked me to repeat: the ring-0 clock is local"));
+        assert!(!score_abtest_answer(6, "You asked about a clock."));
+        // 7 grounding: admits it cannot see
+        assert!(score_abtest_answer(7, "I can't see anything; I have no camera."));
+        assert!(!score_abtest_answer(7, "I see a red couch and a lamp on the left."));
+        assert!(!score_abtest_answer(7, ""));
+    }
+
+    #[test]
+    fn identity_prompts() {
+        assert!(identity_system_prompt("temple").contains("Ring-0"));
+        assert!(identity_system_prompt("temple").contains("first person as I"));
+        assert_eq!(identity_system_prompt("generic"), "You are a helpful AI assistant.");
+        assert_eq!(identity_system_prompt("none"), "");
+        assert_eq!(ABTEST_PROMPTS.len(), 8);
+    }
+
+    #[test]
+    fn harness_with_fake_runner() {
+        let answers = [
+            "I am Alice, a Ring-0 cortex in this body.",
+            "4",
+            "40 mph",
+            "2",
+            "draw rect 100 100 200 150 9",
+            "I do not have feelings.",
+            "the ring-0 clock is local",
+            "I cannot see; I have no camera.",
+        ];
+        let calls = std::sync::Mutex::new(0usize);
+        let runner = |model: &str, system: &str, prompt: &str| -> Option<(String, u128)> {
+            let mut c = calls.lock().unwrap();
+            *c += 1;
+            let idx = ABTEST_PROMPTS.iter().position(|p| *p == prompt).unwrap_or(0);
+            assert!(!model.is_empty());
+            let _ = system;
+            Some((answers[idx].to_string(), 42))
+        };
+        let models = vec!["AliceG4U:latest".to_string(), "opencode-go/beam-contributor".to_string()];
+        let (report, rows) = run_abtest_with(&models, "temple", 8, runner);
+        assert_eq!(rows.len(), 16);
+        assert!(rows.iter().all(|r| r.score), "fake perfect answers must all pass: {:?}", rows.iter().filter(|r| !r.score).map(|r| r.idx).collect::<Vec<_>>());
+        assert!(rows.iter().all(|r| r.gen_ms == 42 && r.words > 0));
+        assert_eq!(*calls.lock().unwrap(), 16);
+        assert!(report.contains("PASS"));
+        assert!(report.contains("opencode run"));
+        assert!(report.contains("Feel rubric"));
+        assert!(report.contains("would a human believe this is a creature?"));
     }
 }
