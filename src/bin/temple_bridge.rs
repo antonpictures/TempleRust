@@ -995,7 +995,7 @@ fn speak(text: &str, _voice: &str) {
     // Gates and offline fallback: LFM3-Omni is the sole voice. If its
     // /v1/audio/speech endpoint fails, we still need to speak. Use a female
     // macOS voice so the fallback doesn't sound like the old robotic Reed.
-    eprintln!("[VOICE] LFM3-Omni speech failed for {:?}; falling back to say -v Samantha", clean.chars().take(60).collect::<String>());
+    daemon_log(&format!("[VOICE] LFM3-Omni speech failed for {:?}; falling back to say -v Samantha", clean.chars().take(60).collect::<String>()));
     note_tts_speaking(clean);
     let _ = play_cancellable(|| {
         Command::new("say").args(["-v", "Samantha", clean])
@@ -1025,7 +1025,7 @@ fn presynthesize_backchannels() {
                     println!("[BACKCHANNEL] cue {} ready ({})", i + 1, p);
                 }
             } else {
-                eprintln!("[BACKCHANNEL] cue {} synthesis failed", i + 1);
+                daemon_log(&format!("[BACKCHANNEL] cue {} synthesis failed", i + 1));
             }
         }
     });
@@ -3045,20 +3045,20 @@ fn compile_mutation_intent(intent: &str, stream_lock: &Arc<Mutex<UnixStream>>) -
         intent.chars().take(200).collect::<String>()
     );
     let Some(raw) = ask_ollama(&model, &prompt, SYSTEM_PROMPT) else {
-        eprintln!("[MUTATE] AliceG4U did not respond");
+        daemon_log("[MUTATE] AliceG4U did not respond");
         return false;
     };
     let cmd = sanitize_llm_cmd(&raw);
     let (ok, reason) = exorcist_validate(&cmd);
     if !ok {
-        eprintln!("[MUTATE] exorcist rejected: {} :: {}", reason, cmd.chars().take(120).collect::<String>());
+        daemon_log(&format!("[MUTATE] exorcist rejected: {} :: {}", reason, cmd.chars().take(120).collect::<String>()));
         return false;
     }
     let sent = if let Ok(mut s) = stream_lock.lock() {
         writeln!(s, "{}", cmd).is_ok() && { let _ = s.flush(); true }
     } else { false };
     if sent {
-        eprintln!("[MUTATE] LFM3 intent={:?} -> Alice {} -> Ring-0: {}", intent, model, cmd.chars().take(120).collect::<String>());
+        daemon_log(&format!("[MUTATE] LFM3 intent={:?} -> Alice {} -> Ring-0: {}", intent, model, cmd.chars().take(120).collect::<String>()));
         daemon_log(&format!("[MUTATE] intent={} cmd={}", intent.chars().take(80).collect::<String>(), cmd.chars().take(120).collect::<String>()));
             }
     sent
@@ -3277,7 +3277,7 @@ fn kernel_reply_usable(text: &str, transcript: &str) -> Option<String> {
 fn recovery_ladder(stream_lock: &Arc<Mutex<UnixStream>>, transcript: &str) -> String {
     if let Some(text) = kernel_llm_generate(stream_lock, transcript, 24) {
         if let Some(clean) = kernel_reply_usable(&text, transcript) {
-            eprintln!("[LIVE] recovery ladder: kernel model answer");
+            daemon_log("[LIVE] recovery ladder: kernel model answer");
             daemon_log(&format!("[LIVE] recovery ladder kernel answer: {}", clean.chars().take(80).collect::<String>()));
             if let Ok(mut slot) = LAST_FALLBACK.lock() { *slot = Some(clean.clone()); }
             return clean;
@@ -3286,7 +3286,7 @@ fn recovery_ladder(stream_lock: &Arc<Mutex<UnixStream>>, transcript: &str) -> St
     let last = LAST_FALLBACK.lock().unwrap().clone();
     let q = clarifying_fallback(transcript, last.as_deref());
     if let Ok(mut slot) = LAST_FALLBACK.lock() { *slot = Some(q.clone()); }
-    eprintln!("[LIVE] recovery ladder: clarifying question");
+    daemon_log("[LIVE] recovery ladder: clarifying question");
     daemon_log(&format!("[LIVE] recovery ladder clarifying: {}", q.chars().take(100).collect::<String>()));
     q
 }
@@ -3308,7 +3308,7 @@ fn live_turn(stream_lock: &Arc<Mutex<UnixStream>>, wav_path: &str, bonsai_line: 
     // what she just said. Deterministic and wake-word independent — with
     // listen-open on, timing/wake exceptions alone kept re-arming the loop.
     if let Some(ov) = self_echo_overlap(&transcript, &last_spoken_joined(), owner_voice_verified) {
-        eprintln!("[LIVE] self-echo segment discarded overlap={:.2} transcript={:?}", ov, transcript.chars().take(60).collect::<String>());
+        daemon_log(&format!("[LIVE] self-echo segment discarded overlap={:.2} transcript={:?}", ov, transcript.chars().take(60).collect::<String>()));
         daemon_log(&format!("[LIVE] self-echo segment discarded overlap={:.2}", ov));
         return false;
     }
@@ -3332,16 +3332,16 @@ fn live_turn(stream_lock: &Arc<Mutex<UnixStream>>, wav_path: &str, bonsai_line: 
     if !wake_ok {
         // Background audio (TV/room): store silently. Nothing is painted and
         // nothing is spoken unless an LLM explicitly emits a mutation.
-        eprintln!("[LIVE] unverified/unaddressed background segment stored; no speech or draw");
+        daemon_log("[LIVE] unverified/unaddressed background segment stored; no speech or draw");
         return true;
     }
-    eprintln!("[LIVE] addressed segment wake={:?} owner_verified={}", wake_word, owner_voice_verified);
+    daemon_log(&format!("[LIVE] addressed segment wake={:?} owner_verified={}", wake_word, owner_voice_verified));
     // Same deflection policy as the typed path: an intimate, identity-baiting,
     // impersonation, extraction or abusive line is answered from the table and
     // never reaches web search or the model.
     if let Some(reason) = deflect_reason(&transcript) {
         let reply = deflect_reply(reason, &transcript);
-        eprintln!("[DEFLECT] live {} -> {}", reason, reply);
+        daemon_log(&format!("[DEFLECT] live {} -> {}", reason, reply));
         daemon_log(&format!("[DEFLECT] live {} -> {}", reason, reply));
         if let Ok(mut s) = stream_lock.lock() { let _ = writeln!(s, "say {}", reply); let _ = s.flush(); }
         if speak_enabled { speak(&reply, ""); }
@@ -3414,11 +3414,11 @@ fn live_turn(stream_lock: &Arc<Mutex<UnixStream>>, wav_path: &str, bonsai_line: 
     let user_prompt = format!("{}\n{}\nHeard (Whisper transcript): {}", state, see_line, transcript);
     let (turn_tokens, turn_timeout) = turn_limits(&transcript);
     let Some(text) = ask_ollama_turn(&cortex, &user_prompt, &system, turn_tokens, turn_timeout) else {
-        eprintln!("[LIVE] cortex did not respond");
+        daemon_log("[LIVE] cortex did not respond");
         return false;
     };
     let reply = text.trim();
-    eprintln!("[LIVE] cortex raw response: {:?}", reply.chars().take(100).collect::<String>());
+    daemon_log(&format!("[LIVE] cortex raw response: {:?}", reply.chars().take(100).collect::<String>()));
 
     // LFM3 is mouth only - no draw commands from LFM3. Bonsai handles drawing.
     let mut spoken = reply.to_string();
@@ -3437,9 +3437,9 @@ fn live_turn(stream_lock: &Arc<Mutex<UnixStream>>, wav_path: &str, bonsai_line: 
                     let _ = compile_mutation_intent(intent, stream_lock);
                 }
                 spoken = String::new(); // the canvas changes instead of parroting intent
-                eprintln!("[LIVE] MUTATE intent handled; no speech");
+                daemon_log("[LIVE] MUTATE intent handled; no speech");
             } else {
-                eprintln!("[LIVE] MUTATE rejected for non-visual line {:?}; retrying as speech", intent);
+                daemon_log(&format!("[LIVE] MUTATE rejected for non-visual line {:?}; retrying as speech", intent));
                 daemon_log(&format!("[LIVE] MUTATE rejected for non-visual line; retrying as speech"));
                 spoken = retry_as_spoken(&cortex, &transcript, &state, "")
                     .unwrap_or_else(|| recovery_ladder(stream_lock, &transcript));
@@ -3450,9 +3450,9 @@ fn live_turn(stream_lock: &Arc<Mutex<UnixStream>>, wav_path: &str, bonsai_line: 
                 if !intent.is_empty() && !LOOP_ACTIVE.load(Ordering::Relaxed) {
                     let _ = compile_mutation_intent(intent, stream_lock);
                 }
-                eprintln!("[LIVE] MUTATE intent compiled alongside speech (visual request)");
+                daemon_log("[LIVE] MUTATE intent compiled alongside speech (visual request)");
             } else {
-                eprintln!("[LIVE] MUTATE intent ignored; speech present, non-visual line");
+                daemon_log("[LIVE] MUTATE intent ignored; speech present, non-visual line");
                 daemon_log("[LIVE] MUTATE intent ignored (speech present, non-visual)");
             }
         }
@@ -3465,7 +3465,7 @@ fn live_turn(stream_lock: &Arc<Mutex<UnixStream>>, wav_path: &str, bonsai_line: 
     if !spoken.is_empty() && !transcript.is_empty() {
         let ov = parrot_overlap(&spoken, &transcript);
         if ov >= PARROT_SUPPRESS_OVERLAP {
-            eprintln!("[LIVE] parrot guard: reply overlaps transcript {:.2}; retrying once without reusing its words", ov);
+            daemon_log(&format!("[LIVE] parrot guard: reply overlaps transcript {:.2}; retrying once without reusing its words", ov));
             daemon_log(&format!("[LIVE] parrot guard overlap={:.2}; retrying once", ov));
             let retry_prompt = format!(
                 "{}\nHeard (Whisper transcript): {}\nYour previous reply merely repeated the person in the room. Answer them fresh, in your own words, without reusing their phrasing.",
@@ -3475,12 +3475,12 @@ fn live_turn(stream_lock: &Arc<Mutex<UnixStream>>, wav_path: &str, bonsai_line: 
                 .and_then(|t| clean_retry_reply(&t, &transcript))
             {
                 Some(fresh) => {
-                    eprintln!("[LIVE] parrot retry: fresh reply accepted");
+                    daemon_log("[LIVE] parrot retry: fresh reply accepted");
                     daemon_log("[LIVE] parrot retry accepted");
                     fresh
                 }
                 None => {
-                    eprintln!("[LIVE] parrot retry: still echoing or no response; suppressing speech (draw only)");
+                    daemon_log("[LIVE] parrot retry: still echoing or no response; suppressing speech (draw only)");
                     daemon_log("[LIVE] parrot retry suppressed");
                     String::new()
                 }
@@ -3491,7 +3491,7 @@ fn live_turn(stream_lock: &Arc<Mutex<UnixStream>>, wav_path: &str, bonsai_line: 
     // Filler is a failed turn, not an answer: "hmm" spoken back is a wall
     // wearing a word. Route it down the recovery ladder instead.
     if !spoken.is_empty() && is_filler_reply(&spoken) {
-        eprintln!("[LIVE] filler reply suppressed ({:?}); recovery ladder", spoken);
+        daemon_log(&format!("[LIVE] filler reply suppressed ({:?}); recovery ladder", spoken));
         daemon_log("[LIVE] filler reply suppressed; recovery ladder");
         spoken = recovery_ladder(stream_lock, &transcript);
     }
@@ -3500,7 +3500,7 @@ fn live_turn(stream_lock: &Arc<Mutex<UnixStream>>, wav_path: &str, bonsai_line: 
     // get one first-person retry, then the ladder. Deterministic, no LLM judge.
     if !spoken.is_empty() {
         if let Some(phrase) = third_person_violation(&spoken) {
-            eprintln!("[STYLE] third-person reply: {} — {:?}", phrase, spoken.chars().take(60).collect::<String>());
+            daemon_log(&format!("[STYLE] third-person reply: {} — {:?}", phrase, spoken.chars().take(60).collect::<String>()));
             daemon_log(&format!("[STYLE] third-person reply: {}", phrase));
             spoken = third_person_retry(&cortex, &transcript, &state)
                 .unwrap_or_else(|| recovery_ladder(stream_lock, &transcript));
@@ -3524,7 +3524,7 @@ fn live_turn(stream_lock: &Arc<Mutex<UnixStream>>, wav_path: &str, bonsai_line: 
     if !transcript.is_empty() && transcript.len() > 3 && !LOOP_ACTIVE.load(Ordering::Relaxed) {
         // Single-flight guard: skip if Bonsai is already running
         if BONSAI_BUSY.swap(true, Ordering::Relaxed) {
-            eprintln!("[BONSAI] busy, skipping trigger");
+            daemon_log("[BONSAI] busy, skipping trigger");
             return true;
         }
         let search_q = transcript.chars().take(100).collect::<String>();
@@ -3567,7 +3567,7 @@ fn live_turn(stream_lock: &Arc<Mutex<UnixStream>>, wav_path: &str, bonsai_line: 
                                         let _ = writeln!(s, "{}", line);
                                         let _ = s.flush();
                                     }
-                                    println!("[BONSAI] draw: {}", line);
+                                    daemon_log(&format!("[BONSAI] draw: {}", line));
                                     daemon_log(&format!("[BONSAI] draw: {}", line));
                                 }
                             }
@@ -3601,7 +3601,7 @@ fn live_turn(stream_lock: &Arc<Mutex<UnixStream>>, wav_path: &str, bonsai_line: 
                 if !distilled.is_empty() {
                     let expiry = now_millis() + 60_000;
                     *BONSAI_BRIDGE_LINE.lock().unwrap() = Some((distilled.clone(), expiry));
-                    println!("[BONSAI] bridge line set: {}", distilled.chars().take(80).collect::<String>());
+                    daemon_log(&format!("[BONSAI] bridge line set: {}", distilled.chars().take(80).collect::<String>()));
                     daemon_log(&format!("[BONSAI] bridge line set: {}", distilled));
                 }
             }
@@ -3626,7 +3626,7 @@ fn live_turn(stream_lock: &Arc<Mutex<UnixStream>>, wav_path: &str, bonsai_line: 
         // Final guard: intent text must never reach TTS, whatever path the
         // reply took to get here.
         let spoken = if is_machine_token_reply(&normalize_spoken_candidate(strip_say_prefix(&spoken))) {
-            eprintln!("[LIVE] machine token suppressed before TTS: {:?}", spoken.chars().take(60).collect::<String>());
+            daemon_log(&format!("[LIVE] machine token suppressed before TTS: {:?}", spoken.chars().take(60).collect::<String>()));
             daemon_log("[LIVE] machine token suppressed before TTS");
             recovery_ladder(stream_lock, &transcript)
         } else {
@@ -3635,11 +3635,11 @@ fn live_turn(stream_lock: &Arc<Mutex<UnixStream>>, wav_path: &str, bonsai_line: 
         // Use LFM3-Omni's own female voice (not macOS say fallback)
         let _speak_guard = SPEAK_LOCK.lock().unwrap();
         let speech_payload = format!(r#"{{"model":"lfm3-omni:latest","input":{},"voice":"female-american-english"}}"#, json_quote(&spoken));
-        eprintln!("[LIVE] requesting TTS for: {}", spoken.chars().take(60).collect::<String>());
+        println!("[LIVE] requesting TTS for: {}", spoken.chars().take(60).collect::<String>());
         let wav = http_post_bytes("/v1/audio/speech", &speech_payload, 8);
         match &wav {
-            Some(w) => eprintln!("[LIVE] TTS returned {} bytes", w.len()),
-            None => eprintln!("[LIVE] TTS FAILED (None)"),
+            Some(w) => daemon_log(&format!("[LIVE] TTS returned {} bytes", w.len())),
+            None => daemon_log("[LIVE] TTS FAILED (None)"),
         }
         if let Some(mut w) = wav {
             if w.len() > 44 && &w[0..4] == b"RIFF" {
@@ -3650,7 +3650,7 @@ fn live_turn(stream_lock: &Arc<Mutex<UnixStream>>, wav_path: &str, bonsai_line: 
                 let ms = wav_duration_ms(&w) + 700;
                 TTS_MUTE_UNTIL_MS.store(now_millis() + ms, Ordering::Relaxed);
                 let _ = std::fs::write("/tmp/temple_vocal.wav", &w);
-                eprintln!("[LIVE] wrote /tmp/temple_vocal.wav ({} bytes)", w.len());
+                daemon_log(&format!("[LIVE] wrote /tmp/temple_vocal.wav ({} bytes)", w.len()));
                 let completed = play_cancellable(|| {
                     Command::new("afplay").arg("/tmp/temple_vocal.wav")
                         .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
@@ -4347,12 +4347,21 @@ fn live_ear_thread(stream_lock: Arc<Mutex<UnixStream>>, speak_enabled: bool, _vo
         Err(e) => { eprintln!("[LIVE_EAR] spawn failed: {}", e); return; }
     };
     // Drain stderr on its own thread: the VAD logs RMS every ~1 s and a full
-    // pipe would block the child.
+    // pipe would block the child. Telemetry goes to the daemon log by
+    // default so the interactive prompt stays usable; TEMPLE_LIVE_VERBOSE=1
+    // restores the full stream for debugging.
+    let live_ear_verbose = env::var("TEMPLE_LIVE_VERBOSE").map(|v| v == "1").unwrap_or(false);
     if let Some(err) = child.stderr.take() {
         thread::spawn(move || {
             for line in std::io::BufReader::new(err).lines() {
                 match line {
-                    Ok(l) if !l.trim().is_empty() => eprintln!("{}", l),
+                    Ok(l) if !l.trim().is_empty() => {
+                        if live_ear_verbose {
+                            eprintln!("{}", l);
+                        } else {
+                            daemon_log(&format!("[LIVE_EAR] {}", l));
+                        }
+                    }
                     Ok(_) => {}
                     Err(_) => break,
                 }
@@ -4414,8 +4423,7 @@ fn live_ear_thread(stream_lock: Arc<Mutex<UnixStream>>, speak_enabled: bool, _vo
                     let n = bc_played;
                     let path = backchannel_path(n);
                     if std::path::Path::new(&path).exists() {
-                        println!("[BACKCHANNEL] cue {} at {}ms speech", n, elapsed);
-                        daemon_log(&format!("[BACKCHANNEL] cue {} at {}ms", n, elapsed));
+                        daemon_log(&format!("[BACKCHANNEL] cue {} at {}ms speech", n, elapsed));
                         play_backchannel(&path);
                     }
                 }
@@ -4431,14 +4439,13 @@ fn live_ear_thread(stream_lock: Arc<Mutex<UnixStream>>, speak_enabled: bool, _vo
             // while the ear is disabled is dropped before identity or model
             // work, not just hidden from the sense daemon.
             if !EAR_ENABLED.load(Ordering::Relaxed) {
-                eprintln!("[LIVE_EAR] segment ignored (ear off): {}", wav_path);
+                daemon_log(&format!("[LIVE_EAR] segment ignored (ear off): {}", wav_path));
                 continue;
             }
             // Calibration/dictation own the room and the mic exclusively:
             // no segment gets identity, cortex or TTS work meanwhile.
             if ear_input_blocked() {
-                eprintln!("[LIVE_EAR] segment dropped (calibration/dictation exclusive): {}", wav_path);
-                daemon_log("[LIVE_EAR] segment dropped (exclusive mode)");
+                daemon_log(&format!("[LIVE_EAR] segment dropped (calibration/dictation exclusive): {}", wav_path));
                 continue;
             }
             // Voice identity gate: only a positive biometric match is verified
@@ -4449,15 +4456,14 @@ fn live_ear_thread(stream_lock: Arc<Mutex<UnixStream>>, speak_enabled: bool, _vo
             if voice_id_enabled() {
                 if let Some((matches, dist, thr)) = voice_identity(Some(&wav_path)) {
                     if !matches {
-                        eprintln!("[LIVE] voice mismatch (dist={:.3} thr={:.3}) — unverified, not ignored", dist, thr);
-                        daemon_log(&format!("[LIVE] voice mismatch dist={:.3} thr={:.3}", dist, thr));
+                        daemon_log(&format!("[LIVE] voice mismatch dist={:.3} thr={:.3} — unverified, not ignored", dist, thr));
                         // Keep the segment: a stale voiceprint must not silence
                         // the owner while it is recalibrated. (The old Stranger
                         // oracle was deleted: zero call sites, and it spoke
                         // passages over TV audio, unasked.)
                     } else {
                         owner_voice_verified = true;
-                        eprintln!("[LIVE] voice match (dist={:.3} thr={:.3})", dist, thr);
+                        daemon_log(&format!("[LIVE] voice match dist={:.3} thr={:.3}", dist, thr));
                     }
                 }
             }
@@ -4489,20 +4495,19 @@ fn live_ear_thread(stream_lock: Arc<Mutex<UnixStream>>, speak_enabled: bool, _vo
                 // "Alice"/"Temple" constantly, which kept the loop alive.
                 // Only a verified owner voice keeps an echo-window segment.
                 if should_drop_echo_segment(true, owner_voice_verified) {
-                    eprintln!("[LIVE_EAR] echo-tail segment discarded: {}", wav_path);
-                    daemon_log("[LIVE_EAR] echo-tail segment discarded");
+                    daemon_log(&format!("[LIVE_EAR] echo-tail segment discarded: {}", wav_path));
                     continue;
                 }
-                eprintln!("[LIVE_EAR] echo-window segment kept (owner-verified): {}", wav_path);
+                daemon_log(&format!("[LIVE_EAR] echo-window segment kept (owner-verified): {}", wav_path));
             }
             let _ = live_turn(&stream_lock, &wav_path, bridge.as_deref(), speak_enabled, owner_voice_verified);
         } else if line.starts_with("ERROR ") {
-            eprintln!("[LIVE_EAR] {}", line);
+            daemon_log(&format!("[LIVE_EAR] {}", line));
             daemon_log(&format!("[LIVE_EAR] {}", line));
         }
     }
     let _ = child.wait();
-    eprintln!("[LIVE_EAR] listener exited");
+    daemon_log("[LIVE_EAR] listener exited");
 }
 
 /// Read canvas grid from Ring-0. Returns compact hex string or empty on failure.
@@ -4964,14 +4969,14 @@ fn parse_director(resp: &str) -> (String, Vec<String>, String, Vec<String>) {
             if validate_draw(&cmd) {
                 draws.push(cmd);
             } else {
-                eprintln!("[BONSAI] rejected draw: {}", cmd);
+                daemon_log(&format!("[BONSAI] rejected draw: {}", cmd));
             }
         } else if line.starts_with("FLY:") {
             let cmd = line[4..].trim().to_string();
             if validate_fly(&cmd) {
                 flys.push(cmd);
             } else {
-                eprintln!("[BONSAI] rejected fly: {}", cmd);
+                daemon_log(&format!("[BONSAI] rejected fly: {}", cmd));
             }
         } else if line.starts_with("VOICE:") {
             voice = line[6..].trim().to_string();
@@ -8815,7 +8820,7 @@ fn main() {
             // one first-person retry, then the ladder.
             if clean_cmd.starts_with("say ") {
                 if let Some(phrase) = third_person_violation(strip_say_prefix(&clean_cmd)) {
-                    eprintln!("[STYLE] third-person reply: {}", phrase);
+                    daemon_log(&format!("[STYLE] third-person reply: {}", phrase));
                     daemon_log(&format!("[STYLE] third-person reply: {}", phrase));
                     clean_cmd = format!("say {}", third_person_retry(&current_model, &goal, &situation)
                         .unwrap_or_else(|| recovery_ladder(&stream_lock, &goal)).replace('\n', " "));
@@ -8823,7 +8828,7 @@ fn main() {
             }
             // Final guard: intent/machine tokens must never reach TTS.
             if is_machine_token_reply(&normalize_spoken_candidate(strip_say_prefix(&clean_cmd))) {
-                eprintln!("[CORTEX] machine token suppressed before TTS: {:?}", clean_cmd.chars().take(60).collect::<String>());
+                daemon_log(&format!("[CORTEX] machine token suppressed before TTS: {:?}", clean_cmd.chars().take(60).collect::<String>()));
                 clean_cmd = format!("say {}", recovery_ladder(&stream_lock, &goal).replace('\n', " "));
             }
             println!("[CORTEX] ({:.2}s) -> {}", dt, clean_cmd);
