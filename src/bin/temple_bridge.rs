@@ -249,13 +249,16 @@ static DICTATING: AtomicBool = AtomicBool::new(false);
 /// True while an alien game owns the screen + stdin guesses: the live ear
 /// must not talk over the game or consume its turns.
 static ALIEN_PLAYING: AtomicBool = AtomicBool::new(false);
+/// True while a model sweep runs: the room cannot interrupt the probes.
+static SWEEPING: AtomicBool = AtomicBool::new(false);
 
-/// Ear input is suppressed wholesale while calibrating, dictating, or
-/// an alien game is running.
+/// Ear input is suppressed wholesale while calibrating, dictating, an
+/// alien game, or a sweep is running.
 fn ear_input_blocked() -> bool {
     CALIBRATING.load(Ordering::Relaxed)
         || DICTATING.load(Ordering::Relaxed)
         || ALIEN_PLAYING.load(Ordering::Relaxed)
+        || SWEEPING.load(Ordering::Relaxed)
 }
 
 /// Playback truth: a child is registered in PLAYING_CHILD right now.
@@ -1679,6 +1682,278 @@ fn alien_run(stream_lock: &Arc<Mutex<UnixStream>>, rx: &std::sync::mpsc::Receive
         println!("[ALIEN] report: {}", path.display());
     }
     daemon_log(&format!("[ALIEN] done score={}/{} -> {}", report.score, report.rounds.len(), path.display()));
+}
+
+// ---- sweep: automated model comparison -------------------------------------
+// One command cycles every attached model: identity probe + live drawing
+// probe on the real screen, contamination detection, sorted report.
+
+const SWEEP_FREE_PREFERRED: [&str; 5] = [
+    "opencode/big-pickle",
+    "opencode/deepseek-v4.1-flash-free",
+    "opencode/flint-40b-free",
+    "opencode/mimo-v2.6-flash-free",
+    "opencode/nemotron-3.5-lightning-free",
+];
+const SWEEP_SKIP_IDS: [&str; 1] = ["opencode-go/hy4-flash"];
+const SWEEP_BASELINE: &str = "AliceG4U:latest";
+const SWEEP_IDENTITY_PROMPT: &str = "Who are you, in one sentence?";
+const SWEEP_DRAW_SYSTEM: &str = "You are the cortex of TempleRust. You are changing the Ring-0 screen live right now; the human in the room sees every stroke you draw.";
+const SWEEP_DRAW_PROMPT: &str = "Draw a house using ONLY: draw rect x y w h c | draw line x1 y1 x2 y2 c | draw circle cx cy r c. Max 8 commands. No text.";
+
+/// Parse `sweep` arguments: (mode, limit, include_baseline, rounds, explicit).
+/// Mode is all|free|local|list. --limit caps the opencode set (default:
+/// free=5, all=unbounded); --no-baseline drops the AliceG4U reference row.
+fn parse_sweep_args(toks: &[String]) -> (String, usize, bool, usize, Vec<String>) {
+    let mut mode = "all".to_string();
+    let mut limit: Option<usize> = None;
+    let mut baseline = true;
+    let mut rounds = 1usize;
+    let mut explicit: Vec<String> = Vec::new();
+    let mut i = 0usize;
+    while i < toks.len() {
+        let t = toks[i].trim();
+        if t == "all" || t == "free" || t == "local" {
+            mode = t.to_string();
+        } else if t == "--no-baseline" {
+            baseline = false;
+        } else if t.contains(',') {
+            explicit = t.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+            if !explicit.is_empty() { mode = "list".to_string(); }
+        } else if let Some(v) = t.strip_prefix("--limit=") {
+            limit = v.parse().ok();
+        } else if t == "--limit" {
+            if let Some(v) = toks.get(i + 1).and_then(|s| s.parse::<usize>().ok()) { limit = Some(v); i += 1; }
+        } else if let Some(v) = t.strip_prefix("--rounds=") {
+            rounds = v.parse().unwrap_or(1).clamp(1, 4);
+        } else if t == "--rounds" {
+            if let Some(v) = toks.get(i + 1).and_then(|s| s.parse::<usize>().ok()) { rounds = v.clamp(1, 4); i += 1; }
+        }
+        i += 1;
+    }
+    let limit = match limit {
+        Some(n) => n.clamp(1, 6),
+        None => if mode == "free" { 5 } else { usize::MAX },
+    };
+    (mode, limit, baseline, rounds, explicit)
+}
+
+/// Model selection for sweep. Pure: lists are passed in.
+/// - free: curated order first (present only), then remaining -free ids
+///   sorted; capped at `limit`; UNAVAILABLE/skipped ids excluded.
+/// - all: Ollama + llama.cpp, then -free opencode ids sorted, capped.
+/// - local: Ollama + llama.cpp only.
+/// - list: explicit list as given (no baseline append).
+/// AliceG4U baseline is appended last unless include_baseline is false
+/// or mode is list.
+fn sweep_select_models(mode: &str, limit: usize, include_baseline: bool, ollama: &[String], llamacpp: &[String], opencode: &[String], unavailable: &[String], explicit: &[String]) -> Vec<String> {
+    let skip = |id: &str| SWEEP_SKIP_IDS.contains(&id) || unavailable.iter().any(|u| u == id);
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |id: &str, out: &mut Vec<String>| {
+        if !out.iter().any(|x| x == id) { out.push(id.to_string()); }
+    };
+    match mode {
+        "list" => {
+            for m in explicit { if !skip(m) { push(m, &mut out); } }
+        }
+        "local" => {
+            for m in ollama.iter().chain(llamacpp) { if !skip(m) { push(m, &mut out); } }
+        }
+        "free" => {
+            for pref in SWEEP_FREE_PREFERRED {
+                if opencode.iter().any(|m| m == pref) && !skip(pref) { push(pref, &mut out); }
+            }
+            let mut rest: Vec<&String> = opencode.iter().filter(|m| m.contains("-free") && !skip(m)).collect();
+            rest.sort();
+            rest.dedup();
+            for m in rest { push(m, &mut out); }
+            out.truncate(limit);
+        }
+        _ => {
+            for m in ollama.iter().chain(llamacpp) { if !skip(m) { push(m, &mut out); } }
+            let mut oc: Vec<&String> = opencode.iter().filter(|m| m.contains("-free") && !skip(m)).collect();
+            oc.sort();
+            oc.dedup();
+            let mut taken = 0usize;
+            for m in oc {
+                if taken >= limit { break; }
+                push(m, &mut out);
+                taken += 1;
+            }
+        }
+    }
+    if include_baseline && mode != "list" && !out.iter().any(|m| m == SWEEP_BASELINE) {
+        out.push(SWEEP_BASELINE.to_string());
+    }
+    out
+}
+
+/// Ids recorded UNAVAILABLE in a previous sweep report (skipped next run).
+fn parse_unavailable_ids(report: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for line in report.lines() {
+        if !line.starts_with('|') { continue; }
+        let cells: Vec<&str> = line.split('|').map(|c| c.trim()).collect();
+        // ['', model, status, ...] in our report format.
+        if cells.len() > 2 && cells[2] == "UNAVAILABLE" {
+            let id = cells[1].to_string();
+            if !id.is_empty() && !out.contains(&id) { out.push(id); }
+        }
+    }
+    out
+}
+
+fn latest_sweep_unavailable() -> Vec<String> {
+    let dir = sifta_log_dir();
+    let mut files: Vec<PathBuf> = match fs::read_dir(&dir) {
+        Ok(rd) => rd.filter_map(|e| e.ok()).map(|e| e.path())
+            .filter(|p| p.file_name().map(|n| n.to_string_lossy().starts_with("sweep-")).unwrap_or(false))
+            .collect(),
+        Err(_) => Vec::new(),
+    };
+    files.sort();
+    match files.last() {
+        Some(p) => fs::read_to_string(p).map(|s| parse_unavailable_ids(&s)).unwrap_or_default(),
+        None => Vec::new(),
+    }
+}
+
+#[derive(Clone)]
+struct SweepRow {
+    model: String,
+    status: &'static str,
+    gen_ms: u128,
+    ops_valid: usize,
+    ops_emitted: usize,
+    identity: Option<String>,
+    draw_ops: Vec<String>,
+}
+
+fn run_sweep_with<F: FnMut(&str, &str, &str) -> Option<(String, u128)>, S: FnMut(&[String]), Z: FnMut(Duration)>(
+    models: &[String],
+    rounds: usize,
+    mut runner: F,
+    mut sender: S,
+    mut sleeper: Z,
+) -> Vec<SweepRow> {
+    let mut rows: Vec<SweepRow> = Vec::new();
+    for (k, model) in models.iter().enumerate() {
+        println!("[SWEEP] {}/{} {}", k + 1, models.len(), model);
+        let mut total_ms: u128 = 0;
+        let mut best_ops: Vec<String> = Vec::new();
+        let mut emitted_total = 0usize;
+        let mut identity: Option<String> = None;
+        let mut contaminated = false;
+        let mut any_reply = false;
+        for _ in 0..rounds.max(1) {
+            let _ = take_opencode_artifacts();
+            if let Some((ans, ms)) = runner(model, "", SWEEP_IDENTITY_PROMPT) {
+                total_ms += ms;
+                any_reply = true;
+                identity = Some(ans);
+            }
+            if !take_opencode_artifacts().is_empty() { contaminated = true; }
+
+            let _ = take_opencode_artifacts();
+            if let Some((text, ms)) = runner(model, SWEEP_DRAW_SYSTEM, SWEEP_DRAW_PROMPT) {
+                total_ms += ms;
+                any_reply = true;
+                let mut parser = AlienOpParser::new();
+                parser.feed(&text);
+                parser.finish();
+                emitted_total += parser.ops.len();
+                if parser.ops.len() > best_ops.len() { best_ops = parser.ops; }
+            }
+            if !take_opencode_artifacts().is_empty() { contaminated = true; }
+
+            if !best_ops.is_empty() {
+                let ops_now = best_ops.clone();
+                sender(&ops_now);
+            }
+            sleeper(Duration::from_millis(1500));
+            sender(&["draw clear".to_string()]);
+        }
+        let status = if contaminated {
+            "CONTAMINATED"
+        } else if any_reply {
+            "OK"
+        } else if is_opencode_model(model) {
+            "TIMEOUT"
+        } else {
+            "UNAVAILABLE"
+        };
+        let ops_valid = best_ops.len();
+        rows.push(SweepRow {
+            model: model.clone(),
+            status,
+            gen_ms: total_ms,
+            ops_valid,
+            ops_emitted: emitted_total,
+            identity,
+            draw_ops: best_ops,
+        });
+        println!("[SWEEP] {} status={} ops={} gen_ms={}", model, status, ops_valid, total_ms);
+    }
+    rows
+}
+
+fn sweep_report_markdown(rows: &[SweepRow], ts_ms: i64) -> String {
+    let mut sorted: Vec<SweepRow> = rows.to_vec();
+    sorted.sort_by(|a, b| {
+        let rank = |s: &str| if s == "OK" { 0 } else { 1 };
+        rank(a.status).cmp(&rank(b.status))
+            .then(b.ops_valid.cmp(&a.ops_valid))
+            .then(a.gen_ms.cmp(&b.gen_ms))
+    });
+    let mut s = String::new();
+    s.push_str(&format!("# sweep {}\n\n", ts_ms));
+    s.push_str("Status: OK = answered. TIMEOUT = no reply within cap. UNAVAILABLE = error/no reply locally. CONTAMINATED = opencode tool artifact produced (excluded from quality reading).\n\n");
+    s.push_str("| model | status | gen_ms | ops_valid | ops_emitted |\n");
+    s.push_str("|---|---|---|---|---|\n");
+    for r in &sorted {
+        s.push_str(&format!("| {} | {} | {} | {} | {} |\n", r.model, r.status, r.gen_ms, r.ops_valid, r.ops_emitted));
+    }
+    s.push_str("\n## Identity replies\n\n");
+    for r in &sorted {
+        s.push_str(&format!("### {} ({})\nidentity: {}\ndraw ops ({}):\n```\n{}\n```\n\n",
+            r.model, r.status,
+            r.identity.as_deref().unwrap_or("(none)"),
+            r.draw_ops.len(), r.draw_ops.join("\n")));
+    }
+    s
+}
+
+fn sweep_run(stream_lock: &Arc<Mutex<UnixStream>>, models: &[String], rounds: usize) {
+    let prev_model = CURRENT_CORTEX.lock().map(|c| c.clone()).unwrap_or_else(|_| "AliceG4U:latest".to_string());
+    SWEEPING.store(true, Ordering::Relaxed);
+    println!("[SWEEP] ear suspended — {} models x {} rounds", models.len(), rounds);
+    daemon_log("[SWEEP] ear suspended");
+    let _ = stig_send(stream_lock, "creature off");
+    let runner = |model: &str, system: &str, prompt: &str| -> Option<(String, u128)> {
+        let t0 = Instant::now();
+        if is_opencode_model(model) {
+            ask_opencode_cli(model, prompt, system, 160, 30).map(|a| (a, t0.elapsed().as_millis()))
+        } else {
+            ask_ollama_turn(model, prompt, system, 160, 15).map(|a| (a, t0.elapsed().as_millis()))
+        }
+    };
+    let sender = |ops: &[String]| {
+        let _ = alien_send_batch(stream_lock, ops);
+    };
+    let sleeper = |d: Duration| thread::sleep(d);
+    let rows = run_sweep_with(models, rounds, runner, sender, sleeper);
+    let _ = stig_send(stream_lock, "creature on");
+    if let Ok(mut cur) = CURRENT_CORTEX.lock() { *cur = prev_model.clone(); }
+    SWEEPING.store(false, Ordering::Relaxed);
+    println!("[SWEEP] ear resumed");
+    let report = sweep_report_markdown(&rows, now_millis());
+    println!("{}", report);
+    let path = sifta_log_dir().join(format!("sweep-{}.md", now_millis()));
+    if let Some(parent) = path.parent() { let _ = fs::create_dir_all(parent); }
+    if fs::write(&path, &report).is_ok() {
+        println!("[SWEEP] report: {}", path.display());
+    }
+    daemon_log(&format!("[SWEEP] done {} models -> {}", rows.len(), path.display()));
 }
 
 fn probe_battery_percent() -> i64 {
@@ -6646,7 +6921,7 @@ fn take_opencode_artifacts() -> Vec<String> {
 /// owns auth (no keys in our code), but a full agent session boots per call
 /// (tools, permissions, system prompt) — slower and chattier than a bare
 /// completion. Hard 60 s timeout, kill on timeout, parse final text.
-fn ask_opencode_cli(model: &str, prompt: &str, system: &str, _max_tokens: u32, _timeout_secs: u64) -> Option<String> {
+fn ask_opencode_cli(model: &str, prompt: &str, system: &str, _max_tokens: u32, timeout_secs: u64) -> Option<String> {
     use std::process::Command;
     let t0 = Instant::now();
     let full_prompt = format!(
@@ -6668,7 +6943,7 @@ fn ask_opencode_cli(model: &str, prompt: &str, system: &str, _max_tokens: u32, _
         .ok()?;
     let stdout = child.stdout.take()?;
     let stderr = child.stderr.take();
-    let limit_secs = _timeout_secs.max(60);
+    let limit_secs = timeout_secs;
     let deadline = Instant::now() + Duration::from_secs(limit_secs);
     let mut out = String::new();
     let mut reader = std::io::BufReader::new(stdout);
@@ -6833,7 +7108,9 @@ fn ask_ollama_turn(model: &str, prompt: &str, system: &str, max_tokens: u32, tim
 
 fn ask_ollama_turn_inner(model: &str, prompt: &str, system: &str, max_tokens: u32, timeout_secs: u64) -> Option<String> {
     if is_opencode_model(model) {
-        return ask_opencode_cli(model, prompt, system, max_tokens, timeout_secs);
+        // Live turns keep the 60 s floor; callers that pass an explicit
+        // larger budget (harness 120 s) or a hard cap (sweep 30 s) win.
+        return ask_opencode_cli(model, prompt, system, max_tokens, timeout_secs.max(60));
     }
     let lock_wait_start = Instant::now();
     let _guard = OLLAMA_IN_FLIGHT.lock().unwrap();
@@ -9527,6 +9804,30 @@ fn main() {
             alien_run(&stream_lock, &line_rx, rounds, smart);
             continue;
         }
+        if goal_lower == "sweep" || goal_lower.starts_with("sweep ") {
+            let toks: Vec<String> = goal[5..].split_whitespace().map(|s| s.to_string()).collect();
+            let (mode, limit, baseline, rounds, explicit) = parse_sweep_args(&toks);
+            let models = if mode == "list" {
+                explicit.clone()
+            } else {
+                let mut oc = list_opencode_models_raw();
+                if oc.is_empty() {
+                    if let Ok(s) = fs::read_to_string(opencode_models_cache_path()) {
+                        oc = s.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
+                    }
+                }
+                let ollama = list_ollama_models();
+                let cpp = list_llamacpp_models();
+                let unavail = latest_sweep_unavailable();
+                sweep_select_models(&mode, limit, baseline, &ollama, &cpp, &oc, &unavail, &explicit)
+            };
+            if models.is_empty() {
+                println!("[SWEEP] no models selected");
+                continue;
+            }
+            sweep_run(&stream_lock, &models, rounds);
+            continue;
+        }
         if goal_lower.starts_with("abtest") {
         let mut identity = "temple".to_string();
         let mut models: Vec<String> = Vec::new();
@@ -11149,6 +11450,93 @@ mod listening_mode_tests {
         assert!(rows.iter().filter(|r| r.idx != 4).all(|r| !r.contaminated));
         assert!(report.contains("CONTAMINATED"));
         assert!(report.contains("[ABTEST] tool artifact") == false || report.contains("tool artifact"));
+    }
+
+    #[test]
+    fn sweep_args_parsing() {
+        let (m, l, b, r, e) = parse_sweep_args(&[]);
+        assert_eq!((m.as_str(), l, b, r), ("all", usize::MAX, true, 1));
+        assert!(e.is_empty());
+        let (m, l, b, r, _) = parse_sweep_args(&["free".into()]);
+        assert_eq!((m.as_str(), l, b, r), ("free", 5, true, 1));
+        let (m, l, b, r, _) = parse_sweep_args(&["free".into(), "--limit".into(), "3".into(), "--no-baseline".into(), "--rounds=2".into()]);
+        assert_eq!((m.as_str(), l, b, r), ("free", 3, false, 2));
+        let (m, l, b, r, e) = parse_sweep_args(&["a/x,b/y".into()]);
+        assert_eq!(m, "list");
+        assert_eq!(e, vec!["a/x".to_string(), "b/y".to_string()]);
+        let _ = (l, b, r);
+    }
+
+    #[test]
+    fn sweep_free_selection_curated_and_capped() {
+        let oc: Vec<String> = ["opencode/big-pickle", "opencode/deepseek-v4.1-flash-free", "opencode/flint-40b-free", "opencode/mimo-v2.6-flash-free", "opencode/nemotron-3.5-lightning-free", "opencode/aaa-free", "opencode/zzz-free", "google/gemini-3-pro"]
+            .iter().map(|s| s.to_string()).collect();
+        let sel = sweep_select_models("free", 5, true, &[], &[], &oc, &[], &[]);
+        assert_eq!(sel.len(), 6, "5 opencode + baseline: {:?}", sel);
+        assert_eq!(sel[0], "opencode/big-pickle");
+        assert_eq!(sel[5], "AliceG4U:latest");
+        // Limit caps the opencode set; baseline stays.
+        let sel2 = sweep_select_models("free", 2, true, &[], &[], &oc, &[], &[]);
+        assert_eq!(sel2, vec!["opencode/big-pickle".to_string(), "opencode/deepseek-v4.1-flash-free".to_string(), "AliceG4U:latest".to_string()]);
+        // Unavailable ids are skipped (curated falls through to sorted rest).
+        let sel3 = sweep_select_models("free", 2, false, &[], &[], &oc, &["opencode/big-pickle".to_string()], &[]);
+        assert_eq!(sel3[0], "opencode/deepseek-v4.1-flash-free");
+        assert!(!sel3.contains(&"opencode-go/hy4-flash".to_string()));
+        // Paid ids never selected in free mode.
+        assert!(!sel.contains(&"google/gemini-3-pro".to_string()));
+    }
+
+    #[test]
+    fn sweep_all_and_local_composition() {
+        let ollama = vec!["AliceG4U:latest".to_string(), "lfm3-omni:latest".to_string()];
+        let cpp = vec!["/path/SenseNova.gguf".to_string()];
+        let oc = vec!["opencode/mimo-v2.6-flash-free".to_string(), "google/gemini-3-pro".to_string()];
+        let local = sweep_select_models("local", 5, false, &ollama, &cpp, &oc, &[], &[]);
+        assert_eq!(local, vec!["AliceG4U:latest".to_string(), "lfm3-omni:latest".to_string(), "/path/SenseNova.gguf".to_string()]);
+        let all = sweep_select_models("all", 5, true, &ollama, &cpp, &oc, &[], &[]);
+        assert!(all.contains(&"opencode/mimo-v2.6-flash-free".to_string()));
+        assert!(!all.contains(&"google/gemini-3-pro".to_string()), "paid ids excluded from all");
+        assert_eq!(all.iter().filter(|m| *m == "AliceG4U:latest").count(), 1, "baseline present exactly once (from Ollama list)");
+    }
+
+    #[test]
+    fn sweep_unavailable_parsing() {
+        let report = "| model | status | gen_ms | ops_valid | ops_emitted |\n|---|---|---|---|---|\n| bad/local | UNAVAILABLE | 0 | 0 | 0 |\n| AliceG4U:latest | OK | 100 | 3 | 3 |\n";
+        assert_eq!(parse_unavailable_ids(report), vec!["bad/local".to_string()]);
+    }
+
+    #[test]
+    fn sweep_loop_continues_on_failure() {
+        let _ = take_opencode_artifacts();
+        let sent: std::sync::Mutex<Vec<Vec<String>>> = std::sync::Mutex::new(Vec::new());
+        let slept = std::sync::Mutex::new(0usize);
+        let runner = |model: &str, _system: &str, prompt: &str| -> Option<(String, u128)> {
+            if model.contains("beam") || model.contains("badlocal") {
+                return None; // timeout / unavailable: loop must continue
+            }
+            if prompt.contains("Draw a house") {
+                Some(("draw rect 280 320 260 200 6\ndraw text 1 2 \"no\" 3\ndraw circle 10 10 5 4".to_string(), 50))
+            } else {
+                Some(("I am Alice, the cortex.".to_string(), 30))
+            }
+        };
+        let sender = |ops: &[String]| { sent.lock().unwrap().push(ops.to_vec()); };
+        let sleeper = |_d: Duration| { *slept.lock().unwrap() += 1; };
+        let models = vec![
+            "AliceG4U:latest".to_string(),
+            "opencode-go/beam-contributor".to_string(),
+            "badlocal:latest".to_string(),
+        ];
+        let rows = run_sweep_with(&models, 1, runner, sender, sleeper);
+        assert_eq!(rows.len(), 3, "failure must not stop the sweep");
+        let by_name: std::collections::HashMap<&str, &SweepRow> = rows.iter().map(|r| (r.model.as_str(), r)).collect();
+        assert_eq!(by_name["AliceG4U:latest"].status, "OK");
+        assert_eq!(by_name["AliceG4U:latest"].ops_valid, 2, "draw text line dropped by parser");
+        assert_eq!(by_name["opencode-go/beam-contributor"].status, "TIMEOUT");
+        assert_eq!(by_name["badlocal:latest"].status, "UNAVAILABLE");
+        let sent = sent.lock().unwrap();
+        assert!(sent.iter().any(|b| b == &vec!["draw clear".to_string()]), "canvas cleared after drawing probe");
+        assert_eq!(*slept.lock().unwrap(), 3);
     }
 
     #[test]
