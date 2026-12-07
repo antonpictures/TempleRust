@@ -230,13 +230,57 @@ fn wandering_face_blit_covers_previous_bounds() {
 
 #[test]
 fn wander_stays_on_screen() {
-    // The face roams via wander(); every sampled phase must keep the
-    // (small) face fully inside the 1264x684 canvas with gaze lean room.
+    // Wander is corner-box drift now: ±20 x / ±10 y around the anchor.
     for phase in (0u16..4000).step_by(37) {
         let (wx, wy) = creature::wander(phase);
-        assert!(wx.abs() <= 120, "wander x {} out of range", wx);
-        assert!(wy.abs() <= 56, "wander y {} out of range", wy);
+        assert!(wx.abs() <= 20, "wander x {} out of range", wx);
+        assert!(wy.abs() <= 10, "wander y {} out of range", wy);
     }
+}
+
+#[test]
+fn anchor_keeps_face_out_of_central_canvas() {
+    // bbox half-extent 62 must never enter the central 60% rect
+    // (x 253..1011, y 137..547) for any anchor at any wander offset.
+    for anchor in 0..=3u8 {
+        for phase in (0u16..4000).step_by(53) {
+            let (wx, wy) = creature::wander(phase);
+            let (cx, cy) = creature::anchor_centre(anchor, wx, wy);
+            let overlaps_x = cx + 62 > 253 && cx - 62 < 1011;
+            let overlaps_y = cy + 62 > 137 && cy - 62 < 547;
+            assert!(!(overlaps_x && overlaps_y),
+                "anchor {} phase {} centre ({},{}) intrudes on central rect", anchor, phase, cx, cy);
+            assert!(cx >= 62 && cx <= 1264 - 62 && cy >= 62 && cy <= 684 - 62);
+        }
+        // Extreme wander corners too.
+        for &(wx, wy) in &[(20, 10), (-20, -10), (20, -10), (-20, 10)] {
+            let (cx, cy) = creature::anchor_centre(anchor, wx, wy);
+            let overlaps_x = cx + 62 > 253 && cx - 62 < 1011;
+            let overlaps_y = cy + 62 > 137 && cy - 62 < 547;
+            assert!(!(overlaps_x && overlaps_y), "anchor {} extreme wander ({},{})", anchor, wx, wy);
+        }
+    }
+}
+
+#[test]
+fn face_colours_stay_in_range() {
+    for hue in 0..=15u8 {
+        for phase in (0u16..2000).step_by(29) {
+            let (l, r, i, m) = creature::face_colours(hue, phase);
+            for c in [l, r, i, m] {
+                assert!((1..=15).contains(&c), "colour {} out of 1..=15 (hue {} phase {})", c, hue, phase);
+            }
+        }
+    }
+}
+
+#[test]
+fn canvas_provenance_and_fill_cap_present() {
+    let shell = include_str!("../../src/shell.rs");
+    assert!(shell.contains("[CANVAS] op="), "draw provenance logging missing");
+    assert!(shell.contains("[FRACTAL] kind="), "fractal params dump missing");
+    let gr = include_str!("../../src/gr/mod.rs");
+    assert!(gr.contains("fill capped area=200000"), "flood fill cap missing");
 }
 
 #[test]

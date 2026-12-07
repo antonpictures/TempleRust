@@ -2024,7 +2024,9 @@ struct FractalState {
 const FRACTAL_KINDS: [&str; 7] = ["mandelbrot", "julia", "fern", "tree", "sierpinski", "koch", "dragon"];
 
 static FRACTAL_STATE: Mutex<FractalState> = Mutex::new(FractalState {
-    kind: 0, cx: 632, cy: 342, scale: 320, iter: 32, hue: 9, seed: 0, turns: 0,
+    // Start big: 3/4 of the short canvas edge (684 * 3/4 = 513); the tiny
+    // anchored creature no longer fights the picture for space.
+    kind: 0, cx: 632, cy: 342, scale: 513, iter: 32, hue: 9, seed: 0, turns: 0,
 });
 
 fn fractal_hash(seed: u32, reply: &str) -> u32 {
@@ -2043,7 +2045,7 @@ fn evolve_fractal(st: &mut FractalState, reply: &str) {
     }
     st.cx = (st.cx + ((st.seed >> 8) % 21) as i32 - 10).clamp(200, 1064);
     st.cy = (st.cy + ((st.seed >> 16) % 13) as i32 - 6).clamp(150, 550);
-    st.scale = (st.scale * 103 / 100).min(960);
+    st.scale = (st.scale * 103 / 100).min(684);
     st.iter = (st.iter + 1).min(64);
     st.hue = 1 + (st.hue + 3) % 15;
 }
@@ -11806,7 +11808,7 @@ mod listening_mode_tests {
             assert!((200..=1064).contains(&st.cx) && (150..=550).contains(&st.cy));
         }
         assert_eq!(st.iter, 64, "iterations cap at 64");
-        assert!(st.scale <= 960, "scale caps at 960");
+        assert!(st.scale <= 684, "scale caps at the short canvas edge (684)");
         assert!(st.turns == 40);
     }
 

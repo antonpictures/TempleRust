@@ -1611,6 +1611,12 @@ fn exec(line: &str) {
         },
         "clear" => { crate::fly::erase_footprint(); crate::stigmergy::set_reply_active(false); crate::stigmergy::clear_field(); console::clear(); }
         cmd if cmd.starts_with("draw ") => {
+            // Provenance: every canvas mutation is logged on serial before
+            // dispatch, so a mystery square can be attributed to its op
+            // (fill vs fractal vs rect) instead of guessed at.
+            serial::puts("[CANVAS] op=");
+            serial::puts(cmd);
+            serial::puts("\n");
             let rest = cmd[5..].trim();
             if rest == "clear" {
                 console::clear_canvas();
@@ -1708,10 +1714,23 @@ fn exec(line: &str) {
                     .clamp(8, crate::console::canvas_width().saturating_sub(8) as i32);
                 let cy = it.next().and_then(|t| t.parse::<i32>().ok()).unwrap_or(342)
                     .clamp(8, crate::console::canvas_bottom_px() as i32);
-                let size = it.next().and_then(|t| t.parse::<i32>().ok()).unwrap_or(320).clamp(16, 1024);
+                let raw_size = it.next().and_then(|t| t.parse::<i32>().ok()).unwrap_or(0);
+                let max_size = (crate::console::canvas_width().min(crate::console::canvas_bottom_px())) as i32;
+                let size = if raw_size == 0 { 512.min(max_size.max(32)) } else { raw_size.clamp(32, max_size.max(32)) };
                 let depth = it.next().and_then(|t| t.parse::<u32>().ok()).unwrap_or(32);
                 let c = it.next().and_then(|t| t.parse::<u8>().ok()).map(|v| v.min(15)).unwrap_or(9);
                 crate::fractal::draw_fractal(kind, cx, cy, size, depth, c);
+                serial::puts("[FRACTAL] kind=");
+                serial::puts(kind);
+                serial::puts(" x=");
+                serial::put_hex(cx as u64);
+                serial::puts(" y=");
+                serial::put_hex(cy as u64);
+                serial::puts(" size=");
+                serial::put_hex(size as u64);
+                serial::puts(" iter=");
+                serial::put_hex(depth as u64);
+                serial::puts("\n");
                 console::puts("draw: fractal ok\n");
             } else if rest.starts_with("fade ") {
                 let steps = rest[5..].trim().parse::<u32>().unwrap_or(1);

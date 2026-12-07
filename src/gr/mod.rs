@@ -376,6 +376,7 @@ pub fn gr_flood_fill(dc:&CDC, x:i32, y:i32, color:u8, border:u8){
     let mut sp = 0usize;
     if border_color == color { return; }
     stack_x[sp] = seed_x; stack_y[sp] = seed_y; sp += 1;
+    let mut filled: usize = 0;
     while sp > 0 {
         sp -= 1;
         let cx = stack_x[sp];
@@ -385,6 +386,14 @@ pub fn gr_flood_fill(dc:&CDC, x:i32, y:i32, color:u8, border:u8){
         if cur == color || cur == border_color { continue; }
         // bounds
         if cx < dc.x0 || cy < dc.y0 || cx >= dc.x0 + dc.width || cy >= dc.y0 + dc.height { continue; }
+        // Area cap: one bad seed must not paint the whole canvas.
+        if filled >= 200_000 {
+            crate::serial::puts("[GR] fill capped area=200000 color=");
+            crate::serial::put_hex(color as u64);
+            crate::serial::puts("\n");
+            return;
+        }
+        filled += 1;
         crate::console::plot(cx as isize, cy as isize, color);
         // 4-neighbor
         if sp < CAP { stack_x[sp]=cx-1; stack_y[sp]=cy; sp+=1; }

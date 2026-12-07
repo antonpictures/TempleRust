@@ -56,6 +56,7 @@ struct Creature {
     motion: i16,
     dirty: [usize; 4],
     has_dirty: bool,
+    anchor: u8, // 0=br 1=bl 2=tr 3=tl (corner the face lives in)
 }
 
 static mut C: Creature = Creature {
@@ -74,6 +75,7 @@ static mut C: Creature = Creature {
     motion: 0,
     dirty: [0; 4],
     has_dirty: false,
+    anchor: 0,
 };
 
 fn reset_bounds() {
@@ -171,22 +173,45 @@ pub fn saccade(phase: u16) -> (i32, i32) {
     (x, y)
 }
 
-/// Slow deterministic drift so the face roams the screen instead of
-/// sitting centred forever. Pure function of phase (~100 s period).
+/// Slow deterministic drift INSIDE the anchor corner box (presence at the
+/// edge, not a portrait in the middle). Pure function of phase.
 pub fn wander(phase: u16) -> (i32, i32) {
-    let wx = (sin_q8((phase / 24) as i32) * 120) >> 8;
-    let wy = (cos_q8((phase / 31) as i32) * 56) >> 8;
+    let wx = (sin_q8((phase / 24) as i32) * 20) >> 8;
+    let wy = (cos_q8((phase / 31) as i32) * 10) >> 8;
     (wx, wy)
+}
+
+/// Face centre for an anchor corner (0=br, 1=bl, 2=tr, 3=tl) plus wander
+/// offset, clamped so the face bbox (half-extent 62) stays in its corner
+/// quadrant and never enters the central 60% of the canvas.
+pub fn anchor_centre(anchor: u8, wx: i32, wy: i32) -> (i32, i32) {
+    let (bx, by): (i32, i32) = match anchor {
+        1 => (84, H as i32 - 84),
+        2 => (W as i32 - 84, 84),
+        3 => (84, 84),
+        _ => (W as i32 - 84, H as i32 - 84),
+    };
+    ((bx + wx).clamp(62, W as i32 - 62), (by + wy).clamp(62, H as i32 - 62))
+}
+
+/// Face colours per part: (left socket, right socket, iris ring, mouth).
+/// Slowly cycling from the creature hue; every index in 1..=15 (never black).
+pub fn face_colours(hue: u8, phase: u16) -> (u8, u8, u8, u8) {
+    let hi = 1 + ((hue as u16 + (phase / 30) as u16) % 15) as u8;
+    let right = 1 + (hi + 5) % 15;
+    let iris = 1 + (hi + 10) % 15;
+    let mouth = 1 + (hi + 8) % 15;
+    (hi, right, iris, mouth)
 }
 
 fn scene_face(phase: u16) {
     let hue = unsafe { C.hue };
-    // Small face, roaming: the creature is a presence on the screen, not
-    // the screen itself. Wander keeps it inside the canvas with margin.
+    let anchor = unsafe { C.anchor };
+    // One-third face, anchored in a corner: a presence at the edge of the
+    // screen, leaving the middle for drawings. Wander stays in the box.
     let (wx, wy) = wander(phase);
-    let cx = (W / 2) as i32 + wx;
-    let cy = (H / 2) as i32 - 40 + wy;
-    let ex = 88i32;
+    let (cx, cy) = anchor_centre(anchor, wx, wy);
+    let ex = 29i32;
     let ey = 0i32;
     let blink = unsafe { C.mood } == 3 || (phase % 180) < 8;
     let gx = unsafe { C.gaze[0] } as i32;
@@ -195,26 +220,29 @@ fn scene_face(phase: u16) {
     // what it is looking at instead of only the pupils sliding.
     let hx = gx / 3;
     let hy = gy / 3;
-    circle(cx - ex + hx, cy + ey + hy, 56, hue);
-    circle(cx + ex + hx, cy + ey + hy, 56, hue);
+    let (left_c, right_c, iris_c, mouth_c) = face_colours(hue, phase);
+    circle(cx - ex + hx, cy + ey + hy, 19, left_c);
+    circle(cx + ex + hx, cy + ey + hy, 19, right_c);
     if blink {
-        line(cx - ex - 52 + hx, cy + ey + hy, cx - ex + 52 + hx, cy + ey + hy, hue);
-        line(cx + ex - 52 + hx, cy + ey + hy, cx + ex + 52 + hx, cy + ey + hy, hue);
+        line(cx - ex - 18 + hx, cy + ey + hy, cx - ex + 18 + hx, cy + ey + hy, left_c);
+        line(cx + ex - 18 + hx, cy + ey + hy, cx + ex + 18 + hx, cy + ey + hy, right_c);
     } else {
         let (sx, sy) = saccade(phase);
-        // Pupil travel scaled to the smaller sockets (r=56, pupil r=20):
-        // full gaze (44) + pupil would spill past the outline.
-        let px = (gx * 2) / 3 + sx;
-        let py = (gy * 2) / 3 + sy;
-        fill_circle(cx - ex + px, cy + ey + py, 20, 15);
-        fill_circle(cx + ex + px, cy + ey + py, 20, 15);
+        // Pupil travel scaled to the tiny sockets (r=19, pupil r=7):
+        // gaze/6 + saccade keeps the pupil inside the outline.
+        let px = gx / 6 + sx;
+        let py = gy / 6 + sy;
+        fill_circle(cx - ex + px, cy + ey + py, 7, iris_c);
+        fill_circle(cx + ex + px, cy + ey + py, 7, iris_c);
+        fill_circle(cx - ex + px, cy + ey + py, 3, 15);
+        fill_circle(cx + ex + px, cy + ey + py, 3, 15);
     }
-    // Mouth width tracks HEAR: louder room, wider mouth. Small face,
-    // small mouth: half-width 44..150 (full width 88..300).
+    // Mouth width tracks HEAR: louder room, wider mouth. Half-width
+    // 15..50 at this scale.
     let hear = unsafe { C.hear }.clamp(0, 100) as i32;
-    let mw = (44 + hear).min(150);
-    let my = cy + 128;
-    rect(cx - mw, my, mw * 2, 20, hue);
+    let mw = (15 + hear * 35 / 100).min(50);
+    let my = cy + 43;
+    rect(cx - mw, my, mw * 2, 7, mouth_c);
 }
 
 fn scene_tunnel(phase: u16) {
@@ -433,6 +461,7 @@ pub fn reset() {
         C.last_mouse = [0; 2];
         C.hear = 0;
         C.motion = 0;
+        C.anchor = 0;
     }
 }
 
@@ -512,12 +541,15 @@ fn print_status() {
     crate::serial::put_hex(phase as u64);
     crate::serial::puts(" hear=");
     crate::serial::put_hex(hear.max(0) as u64);
+    crate::serial::puts(" anchor=");
+    crate::serial::put_hex(unsafe { C.anchor } as u64);
     crate::serial::puts(" motion=");
     crate::serial::put_hex(motion.max(0) as u64);
     crate::serial::puts("\r\n");
 }
 
-/// `creature on|off|status` and `creature set kind=face hue=9 mood=curious ...`
+/// `creature on|off|status|anchor br|bl|tr|tl` and
+/// `creature set kind=face hue=9 mood=curious ...`
 pub fn exec(line: &str) -> bool {
     let line = line.split('#').next().unwrap_or(line).trim();
     let rest = match line.strip_prefix("creature") { Some(r) => r.trim(), None => return false };
@@ -525,6 +557,19 @@ pub fn exec(line: &str) -> bool {
     if rest == "on" { set_on(true); crate::serial::puts("[CREATURE] on\r\n"); return true; }
     if rest == "off" { set_on(false); crate::serial::puts("[CREATURE] off\r\n"); return true; }
     if rest == "reset" { reset(); crate::serial::puts("[CREATURE] reset\r\n"); return true; }
+    if let Some(name) = rest.strip_prefix("anchor ") {
+        let a = match name.trim() {
+            "bl" => 1,
+            "tr" => 2,
+            "tl" => 3,
+            _ => 0,
+        };
+        unsafe { C.anchor = a; }
+        crate::serial::puts("[CREATURE] anchor=");
+        crate::serial::puts(name.trim());
+        crate::serial::puts("\r\n");
+        return true;
+    }
     if let Some(args) = rest.strip_prefix("set") {
         let mut applied = 0u32;
         for tok in args.split_whitespace() {
