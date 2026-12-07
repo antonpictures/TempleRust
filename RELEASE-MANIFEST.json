@@ -67,11 +67,12 @@
     "src/bin/fly_connectome.rs": "d2a225ef54247ea87c79bf97365beb83e5c3052d14d80b2b5b656e1b1c66370d",
     "src/bin/gen_boot_greeting.rs": "92078d3056e8a05599b5b8fb2ec4f9cb45b9fcaf386423d0d554c4ed74c8a98f",
     "src/bin/llm_bridge.rs": "1d157e2e5936365294c5150bb303f058247e35e6111aa63e53aaa4109e8333e7",
+    "src/bin/llm_tokenizer.rs": "72b8beb5af73d29c0eb326963e4068b2a1a085eaeb69853921bedb5fbe1f09e0",
     "src/bin/presence_metrics.rs": "27e01770303e205e3ff102b121364780ab60f199abab5cf92479689c24d4062f",
     "src/bin/retina_face.rs": "affeb34f30b00f87aef2ba148b039a837236492e514e5bef0057312a59271d37",
     "src/bin/run_llm_loop.rs": "41c6e069f77f0dbfc2e77dc812c8d854b9f32ee9cb8e46cebd7850675f0bf427",
     "src/bin/sense_bridge.rs": "9ff5d4cea08355c5ae1bd425e50a38f06c2b4570ae757ac6ad928c0f1f3fddca",
-    "src/bin/temple_bridge.rs": "465b749eae3f70143679c22d10f194992938956c39da32accd631ca539c30e70",
+    "src/bin/temple_bridge.rs": "0be12e7e197294300fac29588902caab6269759ea300d45c716cf147a25808e9",
     "src/bin/test_reflex.rs": "677ab165b134721c7482b58be54302bdebf4c23746744a153775b017f7a5a87e",
     "src/bin/voiceprint_cli.rs": "0e6e717d37b94b06101db7e9e3964372f0adae9e5a493da0fe7ebaf718b60c92",
     "src/bin/web_search.rs": "d3a926e6f074150ddfaf9ae188f6ebea561233620250d88d8399bd750f4772cb",
@@ -128,8 +129,7 @@
     "tools/m5_slice4_gate.rs": "06174a76c037865466d0de287f72f4a6b331ab7922ee4ec949947fb56748edb9",
     "tools/presence_gate.rs": "c0d027dd0b9b8a4de6835de27f2069ea13a9d478d295bfb74c784caa4c1139d9",
     "tools/slice4_integer_gr.HC": "362d79d979ea496b6e9d2693ede228932ddc2641940c52bf35cdebb800f8be26",
-    "tools/vad_segment_gate.rs": "b642fa687e630fdb4d97ab6dad28da853dfc6535da438df35d89690916175999",
-    "src/bin/llm_tokenizer.rs": "72b8beb5af73d29c0eb326963e4068b2a1a085eaeb69853921bedb5fbe1f09e0"
+    "tools/vad_segment_gate.rs": "b642fa687e630fdb4d97ab6dad28da853dfc6535da438df35d89690916175999"
   },
   "image_sha256": "67f43f8639e3818c81cd83ce6d8a873eb91414a599097725d8f96052cf89b87a",
   "prior_doodle_image_sha256": "cca4bbaf82f50f62e76024aabced56269f08090816f56711e2b1591357c60004",
@@ -148,5 +148,5 @@
   "prior_tictactoe_image_sha256": "b28dd337db48ce1bf837ed82379dadc7075f4ad3fee65b1f9170561c34e10c50",
   "prior_varoom_image_sha256": "1ae75b7e4457a0bd13bcc3c76701b86c549c3bde0d9b5688f1bf50616ceda9df",
   "schema": "templerust.release/v8.8",
-  "snapshot_sha256": "bb8330551d70209c6496b6a508755b0b5f7c0e7d9c1d5c3f9f8548943cc58238"
+  "snapshot_sha256": "5a77e8a1c9b933cfdd258b4c651bb94f5b4d20279592dc528171314355d04b53"
 }

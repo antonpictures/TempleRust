@@ -8564,8 +8564,11 @@ mod presence_wiring_tests {
 
     #[test]
     fn no_blocking_playback_outside_play_cancellable() {
+        // Scan production code only: the assertion text below itself mentions
+        // `.status()`, so including the test module would match its own words.
         let text = src();
-        let lines: Vec<&str> = text.lines().collect();
+        let test_mod = text.find("mod presence_wiring_tests").unwrap_or(text.len());
+        let lines: Vec<&str> = text[..test_mod].lines().collect();
         for (i, l) in lines.iter().enumerate() {
             if l.contains("afplay") || l.contains("Command::new(\"say\")") {
                 let window = lines[i..(i + 4).min(lines.len())].join("\n");
