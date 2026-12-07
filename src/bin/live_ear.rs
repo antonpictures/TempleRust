@@ -5,6 +5,8 @@
 //!   live_ear [--input RAW_F32] [--frames N] [--gain G] [--guarded]
 //!       Continuous listener. stdout line protocol (the one temple_bridge reads):
 //!         READY
+//!         SPEECH_START
+//!         SPEECH_ACTIVE <elapsed_ms>   (once per second while in speech)
 //!         SEGMENT /tmp/temple-live-utterance-N.wav
 //!         ERROR <msg>
 //!       stderr carries `[LIVE_EAR]` diagnostics.
@@ -390,6 +392,7 @@ fn live(source: &mut FrameSource, frames: Option<usize>, gain: f64, guarded_at_s
     seg.guarded = guarded_at_start;
     let mut conditioner = Conditioner::new();
     let mut in_speech = false;
+    let mut speech_frames = 0usize;
     let mut windowed = vec![0.0f32; WINDOW];
     let mut seg_counter = 0usize;
     let mut rms_counter = 0usize;
@@ -432,16 +435,19 @@ fn live(source: &mut FrameSource, frames: Option<usize>, gain: f64, guarded_at_s
         match seg.push(&audio, prob) {
             Some(vad_segment::VadEvent::Start) => {
                 in_speech = true;
+                speech_frames = 0;
                 eprintln!("[LIVE_EAR] speech start");
                 println!("SPEECH_START");
                 let _ = std::io::stdout().flush();
             }
             Some(vad_segment::VadEvent::Misfire) => {
                 in_speech = false;
+                speech_frames = 0;
                 eprintln!("[LIVE_EAR] misfire (too short)");
             }
             Some(vad_segment::VadEvent::End { samples }) => {
                 in_speech = false;
+                speech_frames = 0;
                 seg_counter += 1;
                 let path = format!("/tmp/temple-live-utterance-{}.wav", seg_counter);
                 match write_wav(&path, &samples, SR) {
@@ -458,6 +464,17 @@ fn live(source: &mut FrameSource, frames: Option<usize>, gain: f64, guarded_at_s
                 }
             }
             None => {}
+        }
+
+        // Mid-speech heartbeat for the bridge's back-channel policy:
+        // SPEECH_ACTIVE <elapsed_ms> once per second of continuous speech
+        // (31 frames x 32 ms). The bridge decides what to do with it.
+        if in_speech {
+            speech_frames += 1;
+            if speech_frames % 31 == 0 {
+                println!("SPEECH_ACTIVE {}", speech_frames * 32);
+                let _ = std::io::stdout().flush();
+            }
         }
     }
 }

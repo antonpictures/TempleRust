@@ -90,7 +90,7 @@
     "src/bin/fly_tools.rs": "087ac0a504937e0a253cad25d0454107855089d801b7027ded50ec6e25c0af6a",
     "src/bin/gen_boot_greeting.rs": "92078d3056e8a05599b5b8fb2ec4f9cb45b9fcaf386423d0d554c4ed74c8a98f",
     "src/bin/hippocampus_worker.rs": "9f593401192bd0e2b5f1c803071d877ee904daec2f050c6fa3d02286bcfbc667",
-    "src/bin/live_ear.rs": "af24d641a0c6e8c1219ca09faea372f1d4f48de56546fd75ef174d2abcfeb361",
+    "src/bin/live_ear.rs": "d0f210150635991573103397cdd0d7d6cb812380dac975556996b0ae265a1fdc",
     "src/bin/llm_bridge.rs": "1d157e2e5936365294c5150bb303f058247e35e6111aa63e53aaa4109e8333e7",
     "src/bin/llm_tokenizer.rs": "72b8beb5af73d29c0eb326963e4068b2a1a085eaeb69853921bedb5fbe1f09e0",
     "src/bin/make_image.rs": "819bfcd69d2e1a13e60397b608a9321ad2862e63797b03f27d56acb6b66f5613",
@@ -99,7 +99,7 @@
     "src/bin/retina_face.rs": "affeb34f30b00f87aef2ba148b039a837236492e514e5bef0057312a59271d37",
     "src/bin/run_llm_loop.rs": "41c6e069f77f0dbfc2e77dc812c8d854b9f32ee9cb8e46cebd7850675f0bf427",
     "src/bin/sense_bridge.rs": "9ff5d4cea08355c5ae1bd425e50a38f06c2b4570ae757ac6ad928c0f1f3fddca",
-    "src/bin/temple_bridge.rs": "7df25a903df0ec6bd0d4b108f5547e613b0c8af4d2ea7a672fe970e7b3a89db3",
+    "src/bin/temple_bridge.rs": "2a979876689c42f7d6153dfabf672028892229aa22aca3b0a148c4acef674234",
     "src/bin/test_reflex.rs": "677ab165b134721c7482b58be54302bdebf4c23746744a153775b017f7a5a87e",
     "src/bin/tool_analyze_overnight.rs": "bc0028c160b8aa5350525147e2ac0b073a670fc70d1600c49499c35d96d81806",
     "src/bin/tool_self_improve_tick.rs": "893ed56da6cf6e1cc73cfe44b4e1ae1a8370a57918fe88c672c44e66edb910e1",
@@ -179,5 +179,5 @@
   },
   "image_sha256": "063a6db77ce8efae19aacc91438f18367b10de1907695ddc32d23694dc11469a",
   "nightly_packer_toolchain": "rustc 1.102.0-nightly (c82ce1563 2026-11-27)",
-  "snapshot_sha256": "578fc85459580521f0a9e4e426cf74cab9b83abba2ab37858656e8b8563ede8c"
+  "snapshot_sha256": "44b5477183fa401e58e3daf36395c4afec0a3acd95975b2431a0e7cfb64d24ca"
 }

@@ -869,6 +869,24 @@ fn wav_duration_ms(wav: &[u8]) -> i64 {
     (data * 1000) / (sr * ch * bits)
 }
 
+/// Synthesize one utterance via LFM3-Omni TTS and return the
+/// header-patched wav (Ollama streams placeholder 0xFFFFFFFF sizes;
+/// afplay needs exact u32s). None in test mode / on endpoint failure /
+/// invalid wav — callers fall back. Shared by speak() and the
+/// pre-synthesized back-channel cues.
+fn synth_speech_wav(text: &str) -> Option<Vec<u8>> {
+    if env::var("TEMPLE_TEST_MODE").map(|v| v == "1").unwrap_or(false) { return None; }
+    let spoken = naturalize(text);
+    let payload = format!(r#"{{"model":"lfm3-omni:latest","input":{},"voice":"female-american-english"}}"#, json_quote(&spoken));
+    let mut wav = http_post_bytes("/v1/audio/speech", &payload, 8)?;
+    if wav.len() <= 44 || &wav[0..4] != b"RIFF" { return None; }
+    let riff = ((wav.len() - 8) as u32).to_le_bytes();
+    let data = ((wav.len() - 44) as u32).to_le_bytes();
+    wav[4..8].copy_from_slice(&riff);
+    wav[40..44].copy_from_slice(&data);
+    Some(wav)
+}
+
 /// The single voice of the organism: LFM3-Omni's native 24 kHz speech.
 fn speak(text: &str, _voice: &str) {
     let clean = text.trim();
@@ -878,35 +896,23 @@ fn speak(text: &str, _voice: &str) {
     let _ = fs::write("/tmp/temple_subtitle.tmp", clean);
     let _ = fs::rename("/tmp/temple_subtitle.tmp", "/tmp/temple_subtitle.txt");
 
-    let test_mode = env::var("TEMPLE_TEST_MODE").map(|v| v == "1").unwrap_or(false);
-    let spoken = naturalize(clean);
-    let payload = format!(r#"{{"model":"lfm3-omni:latest","input":{},"voice":"female-american-english"}}"#, json_quote(&spoken));
-    let wav = if !test_mode { http_post_bytes("/v1/audio/speech", &payload, 8) } else { None };
-
-    if let Some(mut wav) = wav {
-        if wav.len() > 44 && &wav[0..4] == b"RIFF" {
-            // Ollama streams placeholder 0xFFFFFFFF sizes; afplay needs exact u32s.
-            let riff = ((wav.len() - 8) as u32).to_le_bytes();
-            let data = ((wav.len() - 44) as u32).to_le_bytes();
-            wav[4..8].copy_from_slice(&riff);
-            wav[40..44].copy_from_slice(&data);
-            // Header-derived duration plus an echo tail: the mic hears the
-            // speakers after playback ends, and that tail was being captured.
-            let ms = wav_duration_ms(&wav) + 700;
-            TTS_MUTE_UNTIL_MS.store(now_millis() + ms, Ordering::Relaxed);
-            let _ = fs::write("/tmp/temple_vocal.wav", &wav);
-            let completed = play_cancellable(|| {
-                Command::new("afplay").arg("/tmp/temple_vocal.wav")
-                    .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
-                    .spawn().ok()
-            });
-            if !completed {
-                TTS_MUTE_UNTIL_MS.store(0, Ordering::Relaxed);
-                println!("[BARGE] utterance interrupted");
-                daemon_log("[BARGE] utterance interrupted");
-            }
-            return;
+    if let Some(wav) = synth_speech_wav(clean) {
+        // Header-derived duration plus an echo tail: the mic hears the
+        // speakers after playback ends, and that tail was being captured.
+        let ms = wav_duration_ms(&wav) + 700;
+        TTS_MUTE_UNTIL_MS.store(now_millis() + ms, Ordering::Relaxed);
+        let _ = fs::write("/tmp/temple_vocal.wav", &wav);
+        let completed = play_cancellable(|| {
+            Command::new("afplay").arg("/tmp/temple_vocal.wav")
+                .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+                .spawn().ok()
+        });
+        if !completed {
+            TTS_MUTE_UNTIL_MS.store(0, Ordering::Relaxed);
+            println!("[BARGE] utterance interrupted");
+            daemon_log("[BARGE] utterance interrupted");
         }
+        return;
     }
     // Gates and offline fallback: LFM3-Omni is the sole voice. If its
     // /v1/audio/speech endpoint fails, we still need to speak. Use a female
@@ -917,6 +923,61 @@ fn speak(text: &str, _voice: &str) {
         Command::new("say").args(["-v", "Samantha", clean])
             .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
             .spawn().ok()
+    });
+}
+
+// ---- Back-channel (podcast listening cues) ---------------------------------
+// TTS synthesis takes seconds, so cues are pre-synthesized at startup into
+// /tmp/temple-bc-{1,2,3}.wav and played instantly when live_ear reports
+// sustained speech. Never generated mid-sentence, never played over TTS.
+
+const BACKCHANNEL_CUES: [&str; 3] = ["mm-hm", "uh-huh", "right"];
+static BC_PLAYING: AtomicBool = AtomicBool::new(false);
+
+fn backchannel_path(n: u32) -> String {
+    format!("/tmp/temple-bc-{}.wav", n)
+}
+
+fn presynthesize_backchannels() {
+    thread::spawn(move || {
+        for (i, cue) in BACKCHANNEL_CUES.iter().enumerate() {
+            if let Some(wav) = synth_speech_wav(cue) {
+                let p = backchannel_path(i as u32 + 1);
+                if fs::write(&p, &wav).is_ok() {
+                    println!("[BACKCHANNEL] cue {} ready ({})", i + 1, p);
+                }
+            } else {
+                eprintln!("[BACKCHANNEL] cue {} synthesis failed", i + 1);
+            }
+        }
+    });
+}
+
+/// Pure policy: due a back-channel cue at this speech elapsed time?
+/// First cue at >=2 s, second at >=4 s, at least 2.5 s apart, max 2 per
+/// utterance, only with the owner gate open (OWNER face — voice identity
+/// is only known after the segment ends), and never over TTS.
+fn backchannel_due(elapsed_ms: u64, cues_played: u32, last_cue_elapsed_ms: Option<u64>, owner_gate_ok: bool, tts_active: bool) -> bool {
+    if !owner_gate_ok || tts_active || cues_played >= 2 { return false; }
+    if let Some(last) = last_cue_elapsed_ms {
+        if elapsed_ms < last + 2_500 { return false; }
+    }
+    let threshold = if cues_played == 0 { 2_000 } else { 4_000 };
+    elapsed_ms >= threshold
+}
+
+fn play_backchannel(path: &str) {
+    if BC_PLAYING.swap(true, Ordering::Relaxed) { return; }
+    let p = path.to_string();
+    thread::spawn(move || {
+        let _ = fs::write("/tmp/temple-live-guarded", "1");
+        let _ = play_cancellable(|| {
+            Command::new("afplay").arg(&p)
+                .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+                .spawn().ok()
+        });
+        let _ = fs::remove_file("/tmp/temple-live-guarded");
+        BC_PLAYING.store(false, Ordering::Relaxed);
     });
 }
 
@@ -1818,6 +1879,9 @@ static LAST_FACE_GEN: AtomicI64 = AtomicI64::new(0);
 /// dist=d1, d2, lock, ts_ms). Updated by log_face_dist on every reply;
 /// `calibrate face` taps this instead of generating its own camera traffic.
 static LAST_FACE_SAMPLE: Mutex<Option<(u8, i32, i32, i32, i64)>> = Mutex::new(None);
+/// Latest retina face centre (x in 0..160, y in 0..120) from the host
+/// capture, for the SEE: line in live turns.
+static LAST_FACE_XY: Mutex<Option<(i32, i32)>> = Mutex::new(None);
 /// Last spoken new-face acknowledgement (ms), for the 30 s cooldown.
 static LAST_FACE_ACK_MS: AtomicI64 = AtomicI64::new(0);
 
@@ -2396,6 +2460,35 @@ fn face_stats(samples: &[i64]) -> Option<FaceStats> {
         p95: percentile_nearest_rank(&s, 95.0),
         max: s[s.len() - 1],
     })
+}
+
+/// Retina position word for a face centre (retina coords 0..160 x 0..120,
+/// centre 80,60), with a 10px deadzone around centre.
+fn face_direction(x: i32, y: i32) -> &'static str {
+    let dx = x - 80;
+    let dy = y - 60;
+    if dx.abs() >= dy.abs() && dx.abs() >= 10 {
+        if dx < 0 { "left" } else { "right" }
+    } else if dy.abs() >= 10 {
+        if dy < 0 { "up" } else { "down" }
+    } else {
+        "centre"
+    }
+}
+
+/// One-line camera awareness for live-turn prompts: label/position/distance
+/// from the cached retina stream plus masked motion/light/hue. Numbers,
+/// not adjectives, so the cortex cannot inflate them.
+fn format_see_line(label: u8, xy: Option<(i32, i32)>, dist: i64, motion: i64, light: i64, hue: i64) -> String {
+    let lab = match label { 1 => "OWNER", 2 => "STRANGER", 3 => "FRIEND", _ => "NONE" };
+    let pos = xy.map(|(x, y)| face_direction(x, y)).unwrap_or("unknown");
+    format!("SEE: label={} pos={} dist={} motion={} light={} hue={}", lab, pos, dist, motion, light, hue)
+}
+
+/// Creature mood for a live turn: alert when the owner's face is present,
+/// curious in a loud room, calm otherwise.
+fn creature_mood_for_turn(label: u8, hear: i64) -> &'static str {
+    if label == 1 { "alert" } else if hear > 40 { "curious" } else { "calm" }
 }
 
 /// Midpoint of the owner/stranger overlap zone, clamped to a sane band.
@@ -3084,7 +3177,17 @@ fn live_turn(stream_lock: &Arc<Mutex<UnixStream>>, wav_path: &str, bonsai_line: 
     // LFM3 is demoted to senses: it describes the room for context, but the
     // cortex authors the reply. Only the capable model speaks or mutates.
     let cortex = CURRENT_CORTEX.lock().map(|c| c.clone()).unwrap_or_default();
-    let user_prompt = format!("{}\nHeard (Whisper transcript): {}", state, transcript);
+    // Camera awareness + creature mood for this turn (numbers, not vibes).
+    let masked = current_masked_state();
+    let see_line = format_see_line(
+        STIG_LABEL.load(Ordering::Relaxed),
+        *LAST_FACE_XY.lock().unwrap(),
+        LAST_FACE_SAMPLE.lock().unwrap().map(|s| s.1 as i64).unwrap_or(-1),
+        masked.motion, masked.light, masked.hue,
+    );
+    let mood = creature_mood_for_turn(STIG_LABEL.load(Ordering::Relaxed), masked.hear);
+    let _ = stig_send(stream_lock, &format!("creature set mood={}", mood));
+    let user_prompt = format!("{}\n{}\nHeard (Whisper transcript): {}", state, see_line, transcript);
     let (turn_tokens, turn_timeout) = turn_limits(&transcript);
     let Some(text) = ask_ollama_turn(&cortex, &user_prompt, &system, turn_tokens, turn_timeout) else {
         eprintln!("[LIVE] cortex did not respond");
@@ -4000,6 +4103,9 @@ fn live_ear_thread(stream_lock: Arc<Mutex<UnixStream>>, speak_enabled: bool, _vo
             }
         });
     }
+    let mut bc_played: u32 = 0;
+    let mut bc_last_elapsed: Option<u64> = None;
+    let mut bc_utterance: u32 = 0;
     while let Ok(line) = rx.recv() {
         if line == "READY" {
             println!("[LIVE_EAR] listener ready");
@@ -4007,6 +4113,9 @@ fn live_ear_thread(stream_lock: Arc<Mutex<UnixStream>>, speak_enabled: bool, _vo
             continue;
         }
         if line == "SPEECH_START" {
+            bc_played = 0;
+            bc_last_elapsed = None;
+            bc_utterance += 1;
             // Barge-in: only counts while audio is actually playing, so a turn
             // that is thinking or idle is never cut by the next utterance.
             if EAR_ENABLED.load(Ordering::Relaxed)
@@ -4019,7 +4128,29 @@ fn live_ear_thread(stream_lock: Arc<Mutex<UnixStream>>, speak_enabled: bool, _vo
             }
             continue;
         }
+        if let Some(ms_s) = line.strip_prefix("SPEECH_ACTIVE ") {
+            // Back-channel: pre-synthesized listening cues while the room
+            // keeps talking. Owner-face gated (voice identity is only known
+            // at segment end), never over TTS, max 2 per utterance.
+            if let Ok(elapsed) = ms_s.trim().parse::<u64>() {
+                let owner_face = debounced_stig_label() == 1;
+                if speak_enabled && backchannel_due(elapsed, bc_played, bc_last_elapsed, owner_face, is_tts_muted()) {
+                    bc_played += 1;
+                    bc_last_elapsed = Some(elapsed);
+                    let n = ((bc_utterance + bc_played - 1) % 3 + 1) as u32;
+                    let path = backchannel_path(n);
+                    if std::path::Path::new(&path).exists() {
+                        println!("[BACKCHANNEL] cue {} at {}ms speech", n, elapsed);
+                        daemon_log(&format!("[BACKCHANNEL] cue {} at {}ms", n, elapsed));
+                        play_backchannel(&path);
+                    }
+                }
+            }
+            continue;
+        }
         if line.starts_with("SEGMENT ") {
+            bc_played = 0;
+            bc_last_elapsed = None;
             let wav_path = line[8..].trim().to_string();
             // `ear off` / `presence off` must mean it: a segment that arrives
             // while the ear is disabled is dropped before identity, oracle or
@@ -4759,6 +4890,7 @@ fn stigmergy_daemon(stream_lock: Arc<Mutex<UnixStream>>, speak_enabled: bool, vo
             let jitter = prev.map(|p| p.iter().zip(vec.iter()).map(|(a, b)| (a - b).abs()).sum::<i32>() / 32)
                 .unwrap_or(8);
             *LAST_FACE_VEC.lock().unwrap() = Some(vec.clone());
+            if let Ok(mut slot) = LAST_FACE_XY.lock() { *slot = Some((x, y)); }
             LAST_FACE_GEN.fetch_add(1, Ordering::Relaxed);
             let prev_label = STIG_LABEL.load(Ordering::Relaxed);
             let out = stig_face_seen(&stream_lock, x, y, jitter, &vec);
@@ -6580,6 +6712,9 @@ fn main() {
         let live_voice = voice.clone();
         println!("[LIVE_EAR] continuous listener STARTED (VAD + LFM3 audio)");
         thread::spawn(move || live_ear_thread(live_stream, live_speak, live_voice));
+        // Pre-synthesize listening cues now (TTS latency is seconds; cues
+        // must be instant mid-conversation). Background thread, no boot stall.
+        if speak_enabled { presynthesize_backchannels(); }
         let mood_stream = Arc::clone(&stream_lock);
         println!("[MOOD] lfm3 subconscious loop STARTED (2s calm breath)");
         thread::spawn(move || mood_loop(mood_stream));
@@ -9167,5 +9302,56 @@ mod listening_mode_tests {
         // Owner/unknown transitions are not new-face events.
         assert!(!should_acknowledge_new_face(0, 1, 0, 100_000));
         assert!(!should_acknowledge_new_face(2, 0, 0, 100_000));
+    }
+}
+
+#[cfg(test)]
+mod duplex_tests {
+    use super::*;
+
+    #[test]
+    fn backchannel_policy_table() {
+        // First cue at >=2s, owner gate open, nothing playing.
+        assert!(!backchannel_due(1_992, 0, None, true, false));
+        assert!(backchannel_due(2_000, 0, None, true, false));
+        // Second cue: >=4s elapsed AND >=2.5s after the first.
+        assert!(!backchannel_due(4_000, 1, Some(2_000), true, false)); // only 2.0s apart
+        assert!(backchannel_due(4_500, 1, Some(2_000), true, false));
+        assert!(!backchannel_due(3_999, 1, None, true, false)); // second waits for 4s mark
+        // Max 2 per utterance.
+        assert!(!backchannel_due(9_000, 2, Some(4_500), true, false));
+        // Never over TTS, never without the owner gate.
+        assert!(!backchannel_due(5_000, 0, None, true, true));
+        assert!(!backchannel_due(5_000, 0, None, false, false));
+    }
+
+    #[test]
+    fn see_line_formatting() {
+        assert_eq!(
+            format_see_line(1, Some((80, 60)), 900, 12, 40, 7),
+            "SEE: label=OWNER pos=centre dist=900 motion=12 light=40 hue=7"
+        );
+        assert_eq!(
+            format_see_line(2, Some((20, 60)), -1, 0, 0, 0),
+            "SEE: label=STRANGER pos=left dist=-1 motion=0 light=0 hue=0"
+        );
+        assert_eq!(
+            format_see_line(0, None, -1, 3, 4, 5),
+            "SEE: label=NONE pos=unknown dist=-1 motion=3 light=4 hue=5"
+        );
+        assert_eq!(face_direction(150, 60), "right");
+        assert_eq!(face_direction(80, 10), "up");
+        assert_eq!(face_direction(80, 115), "down");
+        assert_eq!(face_direction(85, 65), "centre");
+    }
+
+    #[test]
+    fn creature_mood_per_turn() {
+        assert_eq!(creature_mood_for_turn(1, 0), "alert");
+        assert_eq!(creature_mood_for_turn(1, 90), "alert");
+        assert_eq!(creature_mood_for_turn(2, 41), "curious");
+        assert_eq!(creature_mood_for_turn(0, 90), "curious");
+        assert_eq!(creature_mood_for_turn(2, 40), "calm");
+        assert_eq!(creature_mood_for_turn(0, 0), "calm");
     }
 }
