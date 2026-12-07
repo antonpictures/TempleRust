@@ -5600,6 +5600,42 @@ fn turn_limits(goal: &str) -> (u32, u64) {
     (CORTEX_TURN_MAX_TOKENS, CORTEX_TURN_TIMEOUT_SECS)
 }
 
+/// SenseNova Loop 9B, served by a standalone llama.cpp server on :8080
+/// (OpenAI-compatible), NOT via Ollama. The model id is the gguf path,
+/// which is what that server reports in /v1/models. Kept in the cortex
+/// list next to AliceG4U for later A/B testing; selecting it routes
+/// cortex calls to :8080 (see cortex_endpoint).
+const SENSENOVA_MODEL_ID: &str = "/Users/ioanganton/Music/sifta-models/sensenova-loop-9b/SenseNova-Loop-9B-Uncensored-Q4_K_M.gguf";
+
+fn is_sensenova_model(model: &str) -> bool {
+    model.to_lowercase().contains("sensenova")
+}
+
+/// (host:port, chat path) for a cortex model.
+fn cortex_endpoint(model: &str) -> (&'static str, &'static str) {
+    if is_sensenova_model(model) {
+        ("127.0.0.1:8080", "/v1/chat/completions")
+    } else {
+        ("127.0.0.1:11434", "/api/chat")
+    }
+}
+
+/// `/model <target>` alias resolution. Pure so the switch table is tested.
+fn resolve_model_alias(target: &str) -> String {
+    let t = target.to_lowercase();
+    if t.contains("sensenova") || t.contains("sense-nova") {
+        SENSENOVA_MODEL_ID.into()
+    } else if t.contains("lfm") || t.contains("omni") {
+        "lfm3-omni:latest".into()
+    } else if t.contains("huihui") || t.contains("27b") {
+        "huihui-qwen-27b:latest".into()
+    } else if t.contains("bonsai") {
+        "AliceG4U:latest".into()
+    } else {
+        target.into()
+    }
+}
+
 fn ask_ollama(model: &str, prompt: &str, system: &str) -> Option<String> {
     ask_ollama_full(model, prompt, system, 120, None, false)
 }
@@ -5624,16 +5660,30 @@ fn ask_ollama_turn(model: &str, prompt: &str, system: &str, max_tokens: u32, tim
         ));
     }
     msgs.push_str(&format!(",{{\"role\": \"user\", \"content\": {}}}", serde_json_string(prompt)));
-    let payload = format!(
-        "{{\"model\": \"{}\", \"messages\": [{}], \"stream\": false, \"think\": false, \"keep_alive\": \"30m\", \"options\": {{\"temperature\": 0.2, \"num_predict\": {}}}}}",
-        model, msgs, max_tokens
-    );
+    // SenseNova is served by llama.cpp (:8080, OpenAI shape); everything
+    // else stays on Ollama /api/chat (think:false semantics documented above).
+    let (addr, path) = cortex_endpoint(model);
+    let payload = if is_sensenova_model(model) {
+        // Reasoning model: without enable_thinking=false a chat-sized budget
+        // is spent entirely in reasoning_content and content comes back empty.
+        format!(
+            "{{\"model\": \"{}\", \"messages\": [{}], \"stream\": false, \"max_tokens\": {}, \"temperature\": 0.2, \"chat_template_kwargs\": {{\"enable_thinking\": false}}}}",
+            model, msgs, max_tokens
+        )
+    } else {
+        format!(
+            "{{\"model\": \"{}\", \"messages\": [{}], \"stream\": false, \"think\": false, \"keep_alive\": \"30m\", \"options\": {{\"temperature\": 0.2, \"num_predict\": {}}}}}",
+            model, msgs, max_tokens
+        )
+    };
 
-    let mut stream = TcpStream::connect("127.0.0.1:11434").ok()?;
+    let mut stream = TcpStream::connect(addr).ok()?;
     stream.set_read_timeout(Some(Duration::from_secs(timeout_secs))).ok();
     stream.set_write_timeout(Some(Duration::from_secs(10))).ok();
     let req = format!(
-        "POST /api/chat HTTP/1.1\r\nHost: localhost:11434\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        path,
+        addr,
         payload.len(),
         payload
     );
@@ -5694,7 +5744,13 @@ fn ask_ollama_full(model: &str, prompt: &str, system: &str, timeout_secs: u64, k
     }
     msgs.push_str(&format!(",{{\"role\": \"user\", \"content\": {}}}", serde_json_string(prompt)));
 
-    let payload = if let Some(ka) = keep_alive {
+    let (addr, path) = cortex_endpoint(model);
+    let payload = if is_sensenova_model(model) {
+        format!(
+            "{{\"model\": \"{}\", \"messages\": [{}], \"temperature\": 0.2, \"stream\": false, \"max_tokens\": 512, \"chat_template_kwargs\": {{\"enable_thinking\": false}}}}",
+            model, msgs
+        )
+    } else if let Some(ka) = keep_alive {
         format!(
             "{{\"model\": \"{}\", \"messages\": [{}], \"temperature\": 0.2, \"stream\": false, \"think\": false, \"keep_alive\": \"{}\"}}",
             model, msgs, ka
@@ -5706,11 +5762,13 @@ fn ask_ollama_full(model: &str, prompt: &str, system: &str, timeout_secs: u64, k
         )
     };
 
-    let mut stream = TcpStream::connect("127.0.0.1:11434").ok()?;
+    let mut stream = TcpStream::connect(addr).ok()?;
     stream.set_read_timeout(Some(Duration::from_secs(timeout_secs))).ok();
     stream.set_write_timeout(Some(Duration::from_secs(10))).ok();
     let req = format!(
-        "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost:11434\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        path,
+        addr,
         payload.len(),
         payload
     );
@@ -5805,6 +5863,45 @@ fn strip_think(s: &str) -> String {
         }
     }
     out
+}
+
+/// Extract model ids from a /v1/models-style body: values of "id" (llama.cpp
+/// OpenAI shape) and "name" (Ollama shape), deduped, order-preserving.
+fn parse_model_ids(resp: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for key in ["\"id\":", "\"name\":"] {
+        let mut rest = resp;
+        while let Some(pos) = rest.find(key) {
+            rest = &rest[pos + key.len()..];
+            let inner = rest.trim_start();
+            if !inner.starts_with('"') { continue; }
+            let inner = &inner[1..];
+            if let Some(end) = inner.find('"') {
+                let v = inner[..end].to_string();
+                if !v.is_empty() && !out.contains(&v) { out.push(v); }
+                rest = &inner[end + 1..];
+            } else { break; }
+        }
+    }
+    out
+}
+
+/// Query the llama.cpp server on :8080 (`GET /v1/models`) for its model ids.
+fn list_llamacpp_models() -> Vec<String> {
+    let mut stream = match TcpStream::connect("127.0.0.1:8080") { Ok(s) => s, Err(_) => return Vec::new() };
+    stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
+    let req = "GET /v1/models HTTP/1.1\r\nHost: localhost:8080\r\nConnection: close\r\n\r\n";
+    if stream.write_all(req.as_bytes()).is_err() { return Vec::new(); }
+    let mut resp = String::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => resp.push_str(&String::from_utf8_lossy(&buf[..n])),
+            Err(_) => break,
+        }
+    }
+    parse_model_ids(&resp)
 }
 
 /// Query Ollama `GET /api/tags` for the list of available model names.
@@ -8196,11 +8293,16 @@ fn main() {
                 println!("[BRIDGE] Ollama models ({}):", models.len());
                 for m in &models { println!("  {}", m); }
             }
+            let cpp_models = list_llamacpp_models();
+            if !cpp_models.is_empty() {
+                println!("[BRIDGE] llama.cpp models on :8080 ({}):", cpp_models.len());
+                for m in &cpp_models { println!("  {}", m); }
+            }
             continue;
         }
         if goal_lower == "/model" || goal_lower == "model" {
             println!("[BRIDGE] Cortex: {}", current_model);
-            println!("[BRIDGE] usage: /model <name> | /models to list | model huihui -> huihui-qwen-27b:latest | model lfm/omni -> lfm3-omni:latest");
+            println!("[BRIDGE] usage: /model <name> | /models to list | model huihui -> huihui-qwen-27b:latest | model lfm/omni -> lfm3-omni:latest | model sensenova -> SenseNova Loop 9B (:8080)");
             continue;
         }
 
@@ -8213,15 +8315,7 @@ fn main() {
                 goal.split("to ").nth(1).unwrap_or("").trim()
             };
             if !target.is_empty() {
-                current_model = if target.contains("lfm") || target.contains("omni") {
-                    "lfm3-omni:latest".into()
-                } else if target.contains("huihui") || target.contains("27b") {
-                    "huihui-qwen-27b:latest".into()
-                } else if target.contains("bonsai") {
-                    "AliceG4U:latest".into()
-                } else {
-                    target.into()
-                };
+                current_model = resolve_model_alias(target);
                 *CURRENT_CORTEX.lock().unwrap() = current_model.clone();
                 println!("[BRIDGE] Cortex switched to: {}", current_model);
                 let say_cmd = format!("say SWITCHING CORTEX TO {}", current_model.to_uppercase());
@@ -9588,6 +9682,31 @@ mod feedback_loop_tests {
         assert_eq!(clean_spoken_reply("draw a circle"), None);
         assert_eq!(clean_spoken_reply("I can see you."), Some("I can see you".to_string()));
         assert_eq!(clean_spoken_reply("\"Good afternoon.\""), Some("Good afternoon".to_string()));
+    }
+
+    #[test]
+    fn sensenova_alias_and_routing() {
+        assert_eq!(resolve_model_alias("sensenova"), SENSENOVA_MODEL_ID);
+        assert_eq!(resolve_model_alias("SenseNova Loop 9B"), SENSENOVA_MODEL_ID);
+        assert_eq!(resolve_model_alias(SENSENOVA_MODEL_ID), SENSENOVA_MODEL_ID);
+        assert_eq!(resolve_model_alias("lfm"), "lfm3-omni:latest");
+        assert_eq!(resolve_model_alias("huihui"), "huihui-qwen-27b:latest");
+        assert_eq!(resolve_model_alias("bonsai"), "AliceG4U:latest");
+        assert_eq!(resolve_model_alias("AliceG4U:latest"), "AliceG4U:latest");
+        assert!(is_sensenova_model(SENSENOVA_MODEL_ID));
+        assert!(!is_sensenova_model("AliceG4U:latest"));
+        assert_eq!(cortex_endpoint(SENSENOVA_MODEL_ID), ("127.0.0.1:8080", "/v1/chat/completions"));
+        assert_eq!(cortex_endpoint("AliceG4U:latest"), ("127.0.0.1:11434", "/api/chat"));
+    }
+
+    #[test]
+    fn llamacpp_model_id_parsing() {
+        // Observed llama.cpp /v1/models shape on this machine.
+        let body = "{\"models\":[{\"name\":\"/path/SenseNova-Loop-9B.gguf\",\"model\":\"/path/SenseNova-Loop-9B.gguf\"}]}";
+        assert_eq!(parse_model_ids(body), vec!["/path/SenseNova-Loop-9B.gguf".to_string()]);
+        // OpenAI shape.
+        assert_eq!(parse_model_ids("{\"data\":[{\"id\":\"m1\"},{\"id\":\"m2\"}]}"), vec!["m1".to_string(), "m2".to_string()]);
+        assert!(parse_model_ids("{}").is_empty());
     }
 
     #[test]
