@@ -2,6 +2,7 @@
 //! no floats, no heap). Weights embedded from `src/tinyllm13m.bin`
 //! (converted per-32-block Q8 + Q16.16 norms from arnir0/Tiny-LLM, MIT).
 //!
+//! `llm <prompt>`                   - tokenize in-kernel (llm_tok), generate, decode, draw.
 //! `llm ids <n> <tok1> <tok2> ...`  - greedy-generate n tokens from token ids.
 //! `llm`                            - print model + status.
 
@@ -145,11 +146,76 @@ pub fn run(line: &str) -> bool {
             }
         }
         if n == 0 || prompt_len == 0 { serial::puts("usage: llm ids <n> <tok1> [tok2...]\r\n"); return true; }
-        generate(&prompt[..prompt_len], n);
+        let _ = generate(&prompt[..prompt_len], n);
         return true;
     }
-    serial::puts("usage: llm ids <n> <tok1> [tok2...] | llm status\r\n");
+    // llm <prompt> — tokenize in-kernel, generate, decode, draw the exchange.
+    let mut prompt_ids = [0u32; 48];
+    let n_ids = crate::llm_tok::encode(rest, true, &mut prompt_ids);
+    if n_ids == 0 {
+        serial::puts("usage: llm <prompt> | llm ids <n> <tok1> [tok2...] | llm status\r\n");
+        return true;
+    }
+    let (gen, gen_len) = generate(&prompt_ids[..n_ids], 24);
+    let mut dec = [0u8; 512];
+    let dn = crate::llm_tok::decode(&gen[..gen_len], &mut dec);
+    // Display buffer: prompt + space + answer, non-ASCII shown as '?'.
+    let mut disp = [0u8; 768];
+    let mut dl = 0usize;
+    for &b in rest.as_bytes() {
+        if dl < disp.len() { disp[dl] = if b < 128 { b } else { b'?' }; dl += 1; }
+    }
+    if dl < disp.len() { disp[dl] = b' '; dl += 1; }
+    let mut j = 0usize;
+    while j < dn {
+        if dl < disp.len() { disp[dl] = if dec[j] < 128 { dec[j] } else { b'?' }; dl += 1; }
+        j += 1;
+    }
+    if let Ok(text) = core::str::from_utf8(&disp[..dl]) {
+        serial::puts("[LLM] ");
+        serial::puts(text);
+        serial::puts("\r\n");
+        draw_llm_text(text);
+        crate::console::puts(text);
+        crate::console::puts("\n");
+    }
     true
+}
+
+/// Draw prompt+answer like the `say` banner: header line, wrapped body.
+fn draw_llm_text(text: &str) {
+    crate::fly::erase_footprint();
+    crate::stigmergy::set_reply_active(true);
+    crate::hooks::clear_frame();
+    crate::console::clear_banner();
+    crate::console::draw_text(24, 24, "LLM:", crate::console::LIGHT_CYAN);
+    let max_chars = (crate::console::canvas_width().saturating_sub(24 + 8)) / crate::console::CELL_W_PX;
+    let max_chars = if max_chars < 8 { 8 } else { max_chars };
+    let mut row_y = 56usize;
+    let mut start = 0usize;
+    while start < text.len() && row_y < 680 {
+        let mut end = start;
+        let mut count = 0usize;
+        for (off, ch) in text[start..].char_indices() {
+            if count >= max_chars { break; }
+            end = start + off + ch.len_utf8();
+            count += 1;
+        }
+        let mut break_at = end;
+        if end < text.len() {
+            if let Some(sp) = text[start..end].rfind(' ') {
+                if sp > start { break_at = start + sp; }
+            }
+        }
+        let slice = text[start..break_at].trim();
+        if !slice.is_empty() {
+            crate::console::draw_text(24, row_y, slice, crate::console::YELLOW);
+        }
+        row_y += crate::console::LINE_PITCH_PX;
+        start = break_at;
+        while start < text.len() && text.as_bytes()[start] == b' ' { start += 1; }
+        if break_at == start { start += 1; }
+    }
 }
 
 fn print_status() {
@@ -157,15 +223,16 @@ fn print_status() {
     serial::puts("[LLM] image sha weights="); serial::puts("embedded"); serial::puts("\r\n");
 }
 
-fn generate(prompt_ids: &[u32], n: usize) {
+fn generate(prompt_ids: &[u32], n: usize) -> ([u32; 32], usize) {
+    let mut generated = [0u32; 32];
     unsafe {
         (*&raw mut KV_CACHE).clear();
         let mut pos = 0usize;
         let mut last = 0u32;
         let p = &raw mut W;
-        let p = match p.as_mut() { Some(p) => p, None => return };
+        let p = match p.as_mut() { Some(p) => p, None => return (generated, 0) };
         let kv = &raw mut KV_CACHE;
-        let kv = match kv.as_mut() { Some(k) => k, None => return };
+        let kv = match kv.as_mut() { Some(k) => k, None => return (generated, 0) };
 
         let mut i = 0usize;
         while i < prompt_ids.len() && pos < MAX_POS {
@@ -184,8 +251,10 @@ fn generate(prompt_ids: &[u32], n: usize) {
                 pos += 1;
             }
             serial::puts(" "); serial::put_hex(fed as u64);
+            if printed < generated.len() { generated[printed] = fed; }
             printed += 1;
         }
         serial::puts("\r\n");
+        (generated, printed.min(generated.len()))
     }
 }

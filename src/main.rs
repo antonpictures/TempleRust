@@ -23,6 +23,8 @@ mod llama;
 mod llm;
 mod llm_core;
 mod llm_tables;
+mod llm_tok;
+mod llm_tok_data;
 mod pong;
 mod presets;
 mod recovery;

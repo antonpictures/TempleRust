@@ -7667,7 +7667,11 @@ fn main() {
             record_shape(SceneShape { kind: "banner".into(), cx: 400, cy: 100, bbox: (24, 24, 600, 200), text: msg, timestamp: now_ms() });
         }
 
-        // llm ids ... raw kernel ids; llm <prompt> tokenized + rendered.
+        // llm ids ... raw kernel ids; llm <prompt> tokenized in-kernel and
+        // rendered there (no host encode, no COM1 token shuffle). Both go
+        // through stig_send_llm so the full exchange waits for holy>.
+        // (The host-side run_llm_prompt path remains for recovery-ladder
+        // kernel generation via kernel_llm_generate.)
         if goal_lower.starts_with("llm ids") || goal_lower == "llm" {
             let out = stig_send_llm(&stream_lock, goal);
             print!("{}", out);
@@ -7678,7 +7682,12 @@ fn main() {
         }
         if goal_lower.starts_with("llm ") {
             let rest = goal[4..].trim();
-            if !rest.is_empty() && !rest.to_lowercase().starts_with("ids ") { run_llm_prompt(&stream_lock, rest, 24); continue; }
+            if !rest.is_empty() && !rest.to_lowercase().starts_with("ids ") {
+                let out = stig_send_llm(&stream_lock, goal);
+                print!("{}", out);
+                println!("[KERNEL] {}", goal);
+                continue;
+            }
         }
 
         // --- Pass through pure Ring-0 kernel commands directly to COM1 ---

@@ -182,6 +182,11 @@ path = "src/bin/convert_llm.rs"
 required-features = ["bridge"]
 
 [[bin]]
+name = "gen_llm_tok"
+path = "src/bin/gen_llm_tok.rs"
+required-features = ["bridge"] # serde_json via llm_tokenizer
+
+[[bin]]
 name = "llm_check"
 path = "src/bin/llm_check.rs"
 required-features = ["bridge"]

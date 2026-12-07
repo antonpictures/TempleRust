@@ -23,6 +23,14 @@ pub fn get() -> &'static Tokenizer {
 }
 
 impl Tokenizer {
+    /// id -> piece table (for the kernel table generator).
+    pub fn pieces(&self) -> &[String] { &self.id_to_piece }
+
+    /// (left, right) piece pairs with BPE rank (for the kernel generator).
+    pub fn merges_by_rank(&self) -> Vec<((String, String), u32)> {
+        self.merges.iter().map(|(k, v)| (k.clone(), *v)).collect()
+    }
+
     pub fn load_embedded() -> Tokenizer {
         let json: serde_json::Value = serde_json::from_slice(EMBEDDED_JSON).expect("tokenizer.json");
         let model = &json["model"];
