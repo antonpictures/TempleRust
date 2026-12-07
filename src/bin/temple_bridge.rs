@@ -673,28 +673,88 @@ fn http_post_bytes(path: &str, payload: &str, timeout_secs: u64) -> Option<Vec<u
     let body = &raw[split..];
     // Handle chunked transfer encoding
     if head.contains("transfer-encoding: chunked") {
-        let mut result = Vec::new();
-        let mut pos = 0;
-        while pos < body.len() {
-            // Find chunk size line
-            let size_end = match body[pos..].iter().position(|&b| b == b'\n') {
-                Some(i) => pos + i + 1,
-                None => break,
-            };
-            let size_str = String::from_utf8_lossy(&body[pos..size_end]).trim().to_string();
-            let size_str = size_str.trim_end_matches('\r');
-            let chunk_size = usize::from_str_radix(size_str, 16).unwrap_or(0);
-            if chunk_size == 0 { break; }
-            let data_start = size_end;
-            let data_end = data_start + chunk_size;
-            if data_end > body.len() { break; }
-            result.extend_from_slice(&body[data_start..data_end]);
-            pos = data_end + 2; // skip trailing \r\n
-        }
-        Some(result)
+        Some(dechunk(body))
     } else {
         Some(body.to_vec())
     }
+}
+
+/// Decode whatever complete chunks are present in a chunked-transfer body.
+/// A trailing partial chunk is simply not returned (the caller will call
+/// again once more bytes arrive).
+fn dechunk(body: &[u8]) -> Vec<u8> {
+    let mut result = Vec::new();
+    let mut pos = 0usize;
+    while pos < body.len() {
+        let size_end = match body[pos..].iter().position(|&b| b == b'\n') {
+            Some(i) => pos + i + 1,
+            None => break,
+        };
+        let size_str = String::from_utf8_lossy(&body[pos..size_end]).trim().to_string();
+        let size_str = size_str.trim_end_matches('\r');
+        let chunk_size = usize::from_str_radix(size_str, 16).unwrap_or(0);
+        if chunk_size == 0 { break; }
+        let data_start = size_end;
+        let data_end = data_start + chunk_size;
+        if data_end > body.len() { break; }
+        result.extend_from_slice(&body[data_start..data_end]);
+        pos = data_end + 2; // skip trailing \r\n
+    }
+    result
+}
+
+/// POST and deliver the response body line-by-line as it arrives (NDJSON).
+/// Returns true when `on_line` asked to stop early, false on completion/error.
+/// This is what makes the creature's first stroke appear in ~1 s instead of
+/// after the whole answer has been generated.
+fn http_post_stream(
+    path: &str,
+    payload: &str,
+    timeout_secs: u64,
+    mut on_line: impl FnMut(&str) -> bool,
+) -> bool {
+    let Ok(mut stream) = TcpStream::connect("127.0.0.1:11434") else { return false };
+    stream.set_read_timeout(Some(Duration::from_secs(timeout_secs))).ok();
+    stream.set_write_timeout(Some(Duration::from_secs(10))).ok();
+    let req = format!(
+        "POST {} HTTP/1.1\r\nHost: 127.0.0.1:11434\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        path, payload.len(), payload
+    );
+    if stream.write_all(req.as_bytes()).is_err() { return false; }
+    let mut raw: Vec<u8> = Vec::new();
+    let mut header_end: Option<usize> = None;
+    let mut chunked = false;
+    let mut consumed = 0usize;
+    let mut carry = String::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        let n = match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(_) => break,
+        };
+        raw.extend_from_slice(&buf[..n]);
+        if header_end.is_none() {
+            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&raw[..pos]).to_lowercase();
+                if !head.starts_with("http/1.1 200") && !head.starts_with("http/1.0 200") { return false; }
+                chunked = head.contains("transfer-encoding: chunked");
+                header_end = Some(pos + 4);
+            }
+        }
+        let Some(h) = header_end else { continue };
+        let clear = if chunked { dechunk(&raw[h..]) } else { raw[h..].to_vec() };
+        if clear.len() > consumed {
+            carry.push_str(&String::from_utf8_lossy(&clear[consumed..]));
+            consumed = clear.len();
+            while let Some(i) = carry.find('\n') {
+                let line: String = carry.drain(..=i).collect();
+                if on_line(line.trim()) { return true; }
+            }
+        }
+    }
+    if !carry.trim().is_empty() { return on_line(carry.trim()); }
+    false
 }
 
 /// The single voice of the organism: LFM3-Omni's native 24 kHz speech.
@@ -3676,20 +3736,27 @@ fn parse_screen_mind(resp: &str) -> (String, Vec<String>) {
         if let Some(rest) = line.strip_prefix("INTENT:") {
             intent = rest.trim().trim_matches('`').chars().take(80).collect();
         } else if let Some(rest) = line.strip_prefix("OP:") {
-            if ops.len() >= 4 { continue; }
-            let cmd = rest.trim().trim_matches('`').trim().to_string();
-            if validate_creature(&cmd) {
-                // At most one scene retune per beat: the animator owns style,
-                // and a burst of sets would just churn the same fields.
-                if creature_ops >= 1 { continue; }
-                creature_ops += 1;
-                ops.push(cmd);
-            } else if (validate_draw(&cmd) || validate_fly(&cmd)) && screen_mind_coords_sane(&cmd) {
-                ops.push(cmd);
-            }
+            push_mind_op(&mut ops, &mut creature_ops, rest.trim().trim_matches('`').trim());
+        } else if !line.is_empty() {
+            // Tolerate a bare command line (no OP: prefix) from a chatty model.
+            push_mind_op(&mut ops, &mut creature_ops, line);
         }
     }
     (intent, ops)
+}
+
+/// One validated mind op: at most 4 per beat, at most one creature retune.
+fn push_mind_op(ops: &mut Vec<String>, creature_ops: &mut usize, cmd: &str) {
+    if ops.len() >= 4 { return; }
+    if validate_creature(cmd) {
+        // At most one scene retune per beat: the animator owns style,
+        // and a burst of sets would just churn the same fields.
+        if *creature_ops >= 1 { return; }
+        *creature_ops += 1;
+        ops.push(cmd.to_string());
+    } else if (validate_draw(cmd) || validate_fly(cmd)) && screen_mind_coords_sane(cmd) {
+        ops.push(cmd.to_string());
+    }
 }
 
 /// The Living Screen op the LLM director may emit: `creature on|off|status`

@@ -131,3 +131,13 @@ fn heartbeat_is_gone_from_the_frame_loop() {
     let shell = fs::read_to_string(repo_root().join("src/shell.rs")).unwrap();
     assert!(!shell.contains("[HEARTBEAT]"), "heartbeat spam is back in the frame loop");
 }
+
+#[test]
+fn drawer_close_clears_the_border_rows() {
+    let console = fs::read_to_string(repo_root().join("src/console.rs")).unwrap();
+    let start = console.find("fn clear_bottom_strips()").expect("clear_bottom_strips missing");
+    let body = &console[start..start + 600];
+    // The canvas border is painted at bottom-2/bottom-1; closing the drawer
+    // must clear those rows or a cyan line survives across the desktop.
+    assert!(body.contains(".saturating_sub(2)"), "clear_bottom_strips does not clear the border rows");
+}
