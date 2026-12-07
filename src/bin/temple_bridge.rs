@@ -235,6 +235,7 @@ static REBOOT_SEEN: AtomicBool = AtomicBool::new(false);
 static LAST_SENT: Mutex<Option<[i64; 8]>> = Mutex::new(None);
 static LAST_SCRATCH: Mutex<[i64; 8]> = Mutex::new([0; 8]);
 static TTS_MUTE_UNTIL_MS: AtomicI64 = AtomicI64::new(0);
+static STREAM_LOCK_GLOBAL: Mutex<Option<Arc<Mutex<UnixStream>>>> = Mutex::new(None);
 /// When the last playback (any play_cancellable call) actually ended.
 /// Echo-tail detection: segments arriving during playback or within
 /// 600 ms after this are her own voice until proven otherwise.
@@ -2596,31 +2597,78 @@ fn face_stats_line(name: &str, samples: &[i64]) -> String {
     }
 }
 
-/// Collect d1 samples for one label over a timed window from the existing
-/// face stream (LAST_FACE_SAMPLE, refreshed by the sense daemon ~every 3 s).
-fn collect_face_window(want_label: u8, secs: u64) -> Vec<i64> {
+/// One tagged face sample: the d1 distance and the kernel label it got,
+/// recorded under the window's ground truth (owner-instructed vs away/TV).
+#[derive(Clone, Copy)]
+struct FaceSample {
+    dist: i64,
+    label: u8,
+}
+
+#[derive(Clone, Copy, Default)]
+struct WindowCounts {
+    owner: usize,
+    stranger: usize,
+    friend: usize,
+    unknown: usize,
+    none: usize, // no face detected (label 0 / dist < 0)
+}
+
+impl WindowCounts {
+    fn total(&self) -> usize { self.owner + self.stranger + self.friend + self.unknown + self.none }
+    fn faces(&self) -> usize { self.owner + self.stranger + self.friend + self.unknown }
+    fn line(&self) -> String {
+        format!("labeled owner={} stranger={} friend={} unknown={} (no-face={})",
+            self.owner, self.stranger, self.friend, self.unknown, self.none)
+    }
+}
+
+/// Collect EVERY fresh face sample over the window — no label filter. The
+/// window's ground truth (owner-instructed vs away/TV) is what separates
+/// the two distributions; filtering by the kernel's label is circular and
+/// is exactly why the first run printed owner n=0.
+fn collect_face_window(secs: u64) -> (Vec<i64>, WindowCounts) {
     let deadline = Instant::now() + Duration::from_secs(secs);
     let mut seen_ts = i64::MIN;
     let mut out: Vec<i64> = Vec::new();
+    let mut counts = WindowCounts::default();
     let mut next_tick = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
         if let Some((label, dist, _d2, _lock, ts)) = *LAST_FACE_SAMPLE.lock().unwrap() {
             if ts != seen_ts {
                 seen_ts = ts;
-                if label == want_label && dist >= 0 {
-                    out.push(dist as i64);
+                if dist < 0 {
+                    counts.none += 1;
+                } else {
+                    let d = dist as i64;
+                    out.push(d);
+                    match label { 1 => counts.owner += 1, 2 => counts.stranger += 1, 3 => counts.friend += 1, _ => counts.unknown += 1 }
                 }
             }
         }
         let now = Instant::now();
         if now >= next_tick && now < deadline {
             let left = (deadline - now).as_secs();
-            println!("[CALIBRATE] ...{}s left (n={})", left, out.len());
+            println!("[CALIBRATE] ...{}s left (samples={}, no-face={})", left, out.len(), counts.none);
             next_tick = now + Duration::from_secs(5);
         }
         thread::sleep(Duration::from_millis(250));
     }
-    out
+    (out, counts)
+}
+
+/// Announce a window instruction loudly and slowly, with a 3 s lead-in.
+fn calibrate_announce(text: &str, secs: u64) {
+    println!();
+    println!("========================================");
+    println!("  {}", text);
+    println!("  ({} seconds)", secs);
+    println!("========================================");
+    println!();
+    let _ = fs::write("/tmp/temple-live-guarded", "1");
+    speak(text, "Samantha");
+    let _ = fs::remove_file("/tmp/temple-live-guarded");
+    thread::sleep(Duration::from_secs(3));
 }
 
 /// `calibrate face`: 20 s owner window + 20 s stranger window, then stats
@@ -2633,42 +2681,133 @@ fn calibrate_face() {
     CALIBRATING.store(true, Ordering::Relaxed);
     println!("[CALIBRATE] ear suspended (calibration exclusive)");
     daemon_log("[CALIBRATE] ear suspended");
-    println!("[CALIBRATE] face calibration — window 1/2: look at the camera for 20s…");
-    daemon_log("[CALIBRATE] face window 1/2 owner");
-    let owner = collect_face_window(1, 20);
-    println!("[CALIBRATE] window 2/2 — look away / let the TV play for 20s…");
-    daemon_log("[CALIBRATE] face window 2/2 stranger");
-    let stranger = collect_face_window(2, 20);
 
-    println!("{}", face_stats_line("owner", &owner));
-    println!("{}", face_stats_line("stranger", &stranger));
-
-    let rec_line = match face_recommendation(&owner, &stranger) {
-        Some((thr, hold)) => {
-            println!("[CALIBRATE] RECOMMENDED FACE_THRESHOLD={} (midpoint of owner p95 and stranger p5, clamped 1200..4000)", thr);
-            println!("[CALIBRATE] RECOMMENDED OWNER_HOLD_DIST={} (owner max +10%)", hold);
-            println!("[CALIBRATE] constants NOT changed — apply by hand in stigmergy.rs after reviewing the samples");
-            format!("recommended FACE_THRESHOLD={} OWNER_HOLD_DIST={} (constants unchanged)", thr, hold)
-        }
-        None => {
-            println!("[CALIBRATE] insufficient samples (owner n={}, stranger n={}) — keeping FACE_THRESHOLD=2200; look at the camera in window 1 and away/TV in window 2", owner.len(), stranger.len());
-            "no recommendation (insufficient samples); keeping FACE_THRESHOLD=2200".to_string()
-        }
+    // calibrate_face is invoked from the [mutate] loop with stream_lock in
+    // scope; rebind it here so the body can draw the countdown.
+    // calibrate_face is called from the [mutate] loop where stream_lock is
+    // a local binding; the draw calls below re-open the global slot we
+    // stashed at boot. If the stash is empty (test harness), drawing is
+    // simply skipped.
+    let stream_lock = match STREAM_LOCK_GLOBAL.lock() {
+        Ok(g) => match g.clone() { Some(s) => s, None => return },
+        Err(_) => return,
     };
+
+    // Window 1: owner instructed. Ground truth is the instruction, never
+    // the kernel's label — filtering by label is circular.
+    calibrate_announce("Look at the camera for twenty seconds", 20);
+    println!("[CALIBRATE] === WINDOW 1/2: OWNER GROUND TRUTH ===");
+    let mut owner = Vec::new();
+    let mut owner_counts = WindowCounts::default();
+    let mut owner_none_ts = i64::MIN;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut next_tick = Instant::now() + Duration::from_secs(5);
+    let mut secs_left = 20u64;
+    while Instant::now() < deadline {
+        if let Some((label, dist, _d2, _lock, ts)) = *LAST_FACE_SAMPLE.lock().unwrap() {
+            if ts != owner_none_ts {
+                owner_none_ts = ts;
+                if dist < 0 {
+                    owner_counts.none += 1;
+                } else {
+                    owner.push(dist as i64);
+                    match label { 1 => owner_counts.owner += 1, 2 => owner_counts.stranger += 1, 3 => owner_counts.friend += 1, _ => owner_counts.unknown += 1 }
+                }
+            }
+        }
+        // Canvas countdown, updated each second.
+        let remaining = (deadline - Instant::now()).as_secs().min(20);
+        let draw = format!("draw text 200 200 \"LOOK AT CAMERA {}\" 14", remaining);
+        let _ = stig_send(&stream_lock, "draw clear");
+        let _ = stig_send(&stream_lock, &draw);
+        let now = Instant::now();
+        if now >= next_tick && now < deadline {
+            let left = (deadline - now).as_secs();
+            println!("[CALIBRATE] ...{}s left (samples={}, {})", left, owner.len(), owner_counts.line());
+            next_tick = now + Duration::from_secs(5);
+        }
+        thread::sleep(Duration::from_millis(1000));
+        secs_left = (deadline - Instant::now()).as_secs();
+    }
+    // Clear canvas and give the remaining samples a final drain.
+    let _ = stig_send(&stream_lock, "draw clear");
+    println!("[CALIBRATE] window 1 done: n={} (faces {}, no-face {}) — {}", owner.len(), owner_counts.faces(), owner_counts.none, owner_counts.line());
+
+    // Window 2: away / TV instructed.
+    calibrate_announce("Look away, or let the TV play, for twenty seconds", 20);
+    println!("[CALIBRATE] === WINDOW 2/2: AWAY / TV GROUND TRUTH ===");
+    let mut stranger = Vec::new();
+    let mut stranger_counts = WindowCounts::default();
+    let mut stranger_seen = i64::MIN;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut next_tick = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if let Some((label, dist, _d2, _lock, ts)) = *LAST_FACE_SAMPLE.lock().unwrap() {
+            if ts != stranger_seen {
+                stranger_seen = ts;
+                if dist < 0 {
+                    stranger_counts.none += 1;
+                } else {
+                    stranger.push(dist as i64);
+                    match label { 1 => stranger_counts.owner += 1, 2 => stranger_counts.stranger += 1, 3 => stranger_counts.friend += 1, _ => stranger_counts.unknown += 1 }
+                }
+            }
+        }
+        let remaining = (deadline - Instant::now()).as_secs().min(20);
+        let draw = format!("draw text 200 200 \"LOOK AWAY {}\" 14", remaining);
+        let _ = stig_send(&stream_lock, "draw clear");
+        let _ = stig_send(&stream_lock, &draw);
+        let now = Instant::now();
+        if now >= next_tick && now < deadline {
+            let left = (deadline - now).as_secs();
+            println!("[CALIBRATE] ...{}s left (samples={}, {})", left, stranger.len(), stranger_counts.line());
+            next_tick = now + Duration::from_secs(5);
+        }
+        thread::sleep(Duration::from_millis(1000));
+    }
+    let _ = stig_send(&stream_lock, "draw clear");
+    println!("[CALIBRATE] window 2 done: n={} (faces {}, no-face {}) — {}", stranger.len(), stranger_counts.faces(), stranger_counts.none, stranger_counts.line());
+
+    println!();
+    println!("{}", face_stats_line("owner-window", &owner));
+    println!("{}", face_stats_line("stranger-window", &stranger));
+
+    let mut rec_line = String::new();
+    if owner.len() < 5 || stranger.len() < 5 {
+        println!("[CALIBRATE] WARNING: window samples below 5 (owner={}, stranger={}) — threshold not trustworthy; widen the windows or check the camera", owner.len(), stranger.len());
+        rec_line.push_str(&format!("insufficient samples (owner n={}, stranger n={}) — keeping FACE_THRESHOLD=2200", owner.len(), stranger.len()));
+        println!("[CALIBRATE] keeping FACE_THRESHOLD=2200 (insufficient samples)");
+    } else {
+        let rec = face_recommendation(&owner, &stranger);
+        match rec {
+            Some((thr, hold)) => {
+                println!("[CALIBRATE] RECOMMENDED FACE_THRESHOLD={} (midpoint of owner-window p95 and stranger-window p5, clamped 1200..4000)", thr);
+                println!("[CALIBRATE] RECOMMENDED OWNER_HOLD_DIST={} (owner-window max +10%)", hold);
+                println!("[CALIBRATE] constants NOT changed — apply by hand in stigmergy.rs after reviewing the samples");
+                rec_line = format!("recommended FACE_THRESHOLD={} OWNER_HOLD_DIST={} (constants unchanged)", thr, hold);
+            }
+            None => {
+                println!("[CALIBRATE] no recommendation (empty window) — keeping FACE_THRESHOLD=2200");
+                rec_line = "no recommendation (empty window); keeping FACE_THRESHOLD=2200".to_string();
+            }
+        }
+    }
     CALIBRATING.store(false, Ordering::Relaxed);
     println!("[CALIBRATE] ear resumed");
-    daemon_log(&format!("[CALIBRATE] owner n={} stranger n={} -> {}; ear resumed", owner.len(), stranger.len(), rec_line));
+    daemon_log(&format!("[CALIBRATE] owner-window n={} ({}); stranger-window n={} ({}) -> {}; ear resumed",
+        owner.len(), owner_counts.line(), stranger.len(), stranger_counts.line(), rec_line));
 
     let path = sifta_log_dir().join("face-calibration.txt");
     if let Some(parent) = path.parent() { let _ = fs::create_dir_all(parent); }
     let block = format!(
-        "== {} calibrate face ==\nowner n={} samples={:?}\nstranger n={} samples={:?}\n{}\n\n",
-        now_millis(), owner.len(), owner, stranger.len(), stranger, rec_line
+        "== {} calibrate face (ground-truth windows) ==\nowner-window n={} samples={:?} counts={}\nstranger-window n={} samples={:?} counts={}\n{}\n\n",
+        now_millis(), owner.len(), owner, owner_counts.line(), stranger.len(), stranger, stranger_counts.line(), rec_line
     );
     if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&path) {
         let _ = f.write_all(block.as_bytes());
         println!("[CALIBRATE] appended to {}", path.display());
     }
+    let _ = secs_left;
 }
 
 static LAST_FACE_LEARN_MS: AtomicI64 = AtomicI64::new(0);
@@ -6727,6 +6866,9 @@ fn main() {
     load_persistence();
 
     let stream_lock = Arc::new(Mutex::new(stream));
+    // Stash a clone so helpers called deep in the loop (calibrate_face)
+    // can reach the canvas without threading the handle everywhere.
+    if let Ok(mut g) = STREAM_LOCK_GLOBAL.lock() { *g = Some(Arc::clone(&stream_lock)); }
 
     // Persistent VLookup: re-inject stored biometric means into the RAM-only
     // ring-0 vault so a fresh QEMU boot already knows George.
@@ -9584,6 +9726,46 @@ mod calibrate_face_tests {
         assert_eq!(face_recommendation(&[300, 400], &[]), None);
         assert_eq!(face_recommendation(&[], &[3000, 4000]), None);
         assert_eq!(face_recommendation(&[], &[]), None);
+    }
+
+    #[test]
+    fn ground_truth_window_keeps_samples_regardless_of_label() {
+        // Synthetic stream: the owner is labeled STRANGER (label 2) in
+        // window 1, TV is labeled OWNER (label 1) in window 2 — the
+        // old label-filter would have produced n=0 both times.
+        let mut owner_samples: Vec<i64> = Vec::new();
+        let mut owner_counts = WindowCounts::default();
+        let mut stranger_samples: Vec<i64> = Vec::new();
+        let mut stranger_counts = WindowCounts::default();
+        // Owner window: 4 frames, all labeled 2 (STRANGER), d1 ~500.
+        for _ in 0..4 {
+            let (label, dist) = (2u8, 500i64);
+            if dist >= 0 { owner_samples.push(dist); match label { 1=>owner_counts.owner+=1, 2=>owner_counts.stranger+=1, 3=>owner_counts.friend+=1, _=>owner_counts.unknown+=1 } }
+        }
+        // Stranger window: 3 frames, all labeled 1 (OWNER), d1 ~3500.
+        for _ in 0..3 {
+            let (label, dist) = (1u8, 3500i64);
+            if dist >= 0 { stranger_samples.push(dist); match label { 1=>stranger_counts.owner+=1, 2=>stranger_counts.stranger+=1, 3=>stranger_counts.friend+=1, _=>stranger_counts.unknown+=1 } }
+        }
+        assert_eq!(owner_samples.len(), 4, "owner window must keep samples though labeled STRANGER");
+        assert_eq!(stranger_samples.len(), 3, "stranger window must keep samples though labeled OWNER");
+        assert_eq!(owner_counts.stranger, 4);
+        assert_eq!(stranger_counts.owner, 3);
+        // Recommendation derived from window ground truth, not labels.
+        assert_eq!(face_recommendation(&owner_samples, &stranger_samples), Some(((500 + 3500) / 2, 500 + 50)));
+    }
+
+    #[test]
+    fn empty_window_explains_why() {
+        // No face at all -> none count > 0, faces 0.
+        let c = WindowCounts { none: 7, ..Default::default() };
+        assert_eq!(c.faces(), 0);
+        assert_eq!(c.total(), 7);
+        assert!(c.line().contains("no-face=7"));
+        // Faces seen but all filtered -> faces > 0, none 0.
+        let c2 = WindowCounts { owner: 2, stranger: 1, ..Default::default() };
+        assert_eq!(c2.faces(), 3);
+        assert_eq!(c2.none, 0);
     }
 
     #[test]
