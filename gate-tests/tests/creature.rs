@@ -295,7 +295,8 @@ fn top_centre_anchor_is_default_and_stays_in_head_band() {
         let (cx, cy) = creature::anchor_centre(4, wx, wy);
         assert!(cy - 19 >= 8, "phase {}: socket top {} above head band", phase, cy - 19);
         assert!(cy + 58 <= 136, "phase {}: mouth bottom {} below head band", phase, cy + 58);
-        assert!((612..=652).contains(&cx), "phase {}: cx {} off-centre sway", phase, cx);
+        assert!((1054..=1094).contains(&cx), "phase {}: cx {} outside right-30% sway", phase, cx);
+        assert!(cx > 884, "phase {}: cx {} left the right 30% of the canvas", phase, cx);
     }
     for &(wx, wy) in &[(20, 6), (-20, -6), (20, -6), (-20, 6)] {
         let (cx, cy) = creature::anchor_centre(4, wx, wy);

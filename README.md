@@ -1,6 +1,6 @@
-# TempleRust
+# Ring-0 OS Graphics Choreography
 
-**A Ring-0 bare-metal operating system and body for small creatures, written in `no_std` Rust for x86-64 and inspired by Terry Davis's TempleOS and HolyC.**
+**TempleRust: a Ring-0 bare-metal operating system and body for small creatures, written in `no_std` Rust for x86-64 and inspired by Terry Davis's TempleOS and HolyC.**
 
 TempleRust boots in QEMU and runs entirely in ring 0: no heap, no floating point in the kernel, no network stack, no user/kernel split. It draws to a 1280×720 framebuffer with a 16-color palette and an integer-only console, and it hosts a small integer-only language ("HolyRust") that is JIT-compiled **inside the kernel** and run as a frame hook. A host-side bridge talks to it over a serial socket (COM1); language models live on the host and can emit HolyRust or shell commands that the kernel parses, validates, compiles and executes.
 

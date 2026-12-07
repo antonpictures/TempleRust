@@ -244,18 +244,28 @@ fn generate(prompt_ids: &[u32], n: usize) -> ([u32; 32], usize) {
         }
         serial::puts("[LLM] prompt_len="); serial::put_hex(prompt_ids.len() as u64); serial::puts("\r\n");
         serial::puts("[LLM-OUT]");
+        // Repetition control: the last 24 generated ids are penalized in
+        // the argmax, and generation stops outright when a 3-gram repeats.
+        // Greedy decoding on this base otherwise locks into spoken loops.
+        let mut recent = [0u32; 24];
+        let mut recent_len = 0usize;
         // `last` (forward on last prompt token) predicts generated token 1.
         let mut fed = last;
         let mut printed = 0usize;
         while printed < n && pos < MAX_POS {
             if printed > 0 {
-                let pred = forward_token(p, kv, fed, pos);
+                let pred = forward_token_penalized(p, kv, fed, pos, &recent[..recent_len]);
                 fed = pred;
                 pos += 1;
             }
             serial::puts(" "); serial::put_hex(fed as u64);
             if printed < generated.len() { generated[printed] = fed; }
             printed += 1;
+            push_recent(&mut recent, &mut recent_len, fed);
+            if has_repeated_trigram(&generated[..printed.min(generated.len())]) {
+                serial::puts("\r\n[LLM] stopped: repetition\r\n[LLM-OUT-END]");
+                break;
+            }
         }
         serial::puts("\r\n");
         (generated, printed.min(generated.len()))

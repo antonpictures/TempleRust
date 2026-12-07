@@ -217,8 +217,51 @@ pub fn embed_row(w: Tensor, token: u32, out: &mut [i32; N_EMBD]) {
     }
 }
 
+/// Repetition penalty for the argmax: a candidate already in the recent
+/// window loses `1<<24` of score. Pure, so the penalty is testable without
+/// weights — on a crafted window the penalized winner changes.
+pub fn penalized_score(acc: i64, idx: u32, recent: &[u32]) -> i64 {
+    if recent.contains(&idx) { acc - (1i64 << 24) } else { acc }
+}
+
+/// True when any 3-token sequence occurs at least twice in `ids`.
+/// Greedy decoding on a weak base falls into exactly these loops.
+pub fn has_repeated_trigram(ids: &[u32]) -> bool {
+    if ids.len() < 6 { return false; }
+    for i in 0..=ids.len() - 3 {
+        for j in i + 1..=ids.len() - 3 {
+            if ids[i] == ids[j] && ids[i + 1] == ids[j + 1] && ids[i + 2] == ids[j + 2] {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Push `id` into the fixed recent-token window (shift-left when full).
+pub fn push_recent(window: &mut [u32; 24], len: &mut usize, id: u32) {
+    if *len < window.len() {
+        window[*len] = id;
+        *len += 1;
+    } else {
+        window.copy_within(1.., 0);
+        window[window.len() - 1] = id;
+    }
+}
+
 /// One forward step. Returns argmax token id. `cache` holds KV for pos 0..=pos.
 pub fn forward_token(w: &LlmWeights, cache: &mut KvCache, token: u32, pos: usize) -> u32 {
+    forward_token_inner(w, cache, token, pos, &[])
+}
+
+/// As `forward_token`, but candidates already in `recent` (the last
+/// generated ids) are penalized in the lm_head argmax. This is the loop
+/// guard greedy decoding needs: the penalized winner can change.
+pub fn forward_token_penalized(w: &LlmWeights, cache: &mut KvCache, token: u32, pos: usize, recent: &[u32]) -> u32 {
+    forward_token_inner(w, cache, token, pos, recent)
+}
+
+fn forward_token_inner(w: &LlmWeights, cache: &mut KvCache, token: u32, pos: usize, recent: &[u32]) -> u32 {
     let pos = if pos >= MAX_POS { MAX_POS - 1 } else { pos };
     let mut x = [0i32; N_EMBD];
     embed_row(w.embed, token, &mut x);
@@ -316,7 +359,8 @@ pub fn forward_token(w: &LlmWeights, cache: &mut KvCache, token: u32, pos: usize
             acc_total += (acc_b * srow[b] as i64) >> 32;
             b += 1;
         }
-        if acc_total > best { best = acc_total; best_idx = o as u32; }
+        let adj = penalized_score(acc_total, o as u32, recent);
+        if adj > best { best = adj; best_idx = o as u32; }
     }
     best_idx
 }

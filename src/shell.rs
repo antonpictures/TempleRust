@@ -1699,12 +1699,13 @@ fn exec(line: &str) {
                         let color_str = after[q1+1+q2+1..].trim();
                         let c = color_str.parse::<u8>().unwrap_or(15).min(15);
                         if let Ok(s) = core::str::from_utf8(&buf[..len]) {
-                            // Never overprint a reply banner: free-form text
-                            // (e.g. screen-mind labels) waits below it or
-                            // after the next canvas clear.
-                            if crate::console::text_blocked_by_banner(y) {
-                                serial::puts("[CANVAS] text dropped (banner zone)\n");
-                                console::puts("draw: text dropped (banner)\n");
+                            // Band rule: free-form text lives in the body
+                            // band only (y >= 308); the text band belongs
+                            // to say/llm banners, the head band to the face.
+                            // The banner guard stays as belt-and-braces.
+                            if y < crate::console::BODY_BAND_Y0 || crate::console::text_blocked_by_banner(y) {
+                                serial::puts("[DRAW] text rejected (band)\n");
+                                console::puts("draw: text rejected (band)\n");
                             } else {
                                 console::draw_text(x, y, s, console::palette(c));
                                 console::puts("draw: text ok\n");

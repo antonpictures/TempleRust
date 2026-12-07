@@ -3962,7 +3962,7 @@ fn calibrate_face() {
         }
         // Canvas countdown, updated each second.
         let remaining = (deadline - Instant::now()).as_secs().min(20);
-        let draw = format!("draw text 200 200 \"LOOK AT CAMERA {}\" 14", remaining);
+        let draw = format!("draw text 200 350 \"LOOK AT CAMERA {}\" 14", remaining);
         let _ = stig_send(&stream_lock, "draw clear");
         let _ = stig_send(&stream_lock, &draw);
         let now = Instant::now();
@@ -3999,7 +3999,7 @@ fn calibrate_face() {
             }
         }
         let remaining = (deadline - Instant::now()).as_secs().min(20);
-        let draw = format!("draw text 200 200 \"LOOK AWAY {}\" 14", remaining);
+        let draw = format!("draw text 200 350 \"LOOK AWAY {}\" 14", remaining);
         let _ = stig_send(&stream_lock, "draw clear");
         let _ = stig_send(&stream_lock, &draw);
         let now = Instant::now();
@@ -4481,8 +4481,23 @@ fn opencode_error_message(line: &str) -> Option<String> {
 
 /// Free-tier filter for /models: ids containing "-free", plus the current
 /// model if it is an opencode id. `models all` bypasses this.
+/// Model ids hidden from every bridge list by provider choice: Vercel's
+/// gateway catalog pollutes the free list (`vercel/nvidia/...-free *`).
+/// The OpenCode side is hidden by a `provider.use` deny policy; this keeps
+/// the bridge clean even against a stale cache.
+fn is_hidden_model_id(id: &str) -> bool {
+    id.starts_with("vercel/")
+}
+
+fn visible_bridge_models(models: Vec<String>) -> Vec<String> {
+    models.into_iter().filter(|m| !is_hidden_model_id(m)).collect()
+}
+
 fn opencode_free_only(models: &[String], current: &str) -> Vec<String> {
-    models.iter().filter(|m| m.contains("-free") || m.as_str() == current).cloned().collect()
+    models.iter()
+        .filter(|m| (m.contains("-free") || m.as_str() == current) && !is_hidden_model_id(m))
+        .cloned()
+        .collect()
 }
 
 /// Previous cortex awaiting its first-call check after a /model switch:
@@ -4588,9 +4603,37 @@ fn clarifying_fallback(transcript: &str, last: Option<&str>) -> String {
 /// tokens/filler and at least 3 words. For questions it must share a
 /// content word (len>=4) with what was heard — the 13M base model rambles
 /// plausibly off-topic, and the clarifying question is the better move.
+/// Degenerate-loop detector for kernel-model replies: a repeated 3-word
+/// sequence, or any single word appearing 3+ times, means greedy decoding
+/// locked into a loop ("100% of the population population. The population
+/// of the population is..."). Such text is never spoken; the ladder moves
+/// on to the clarifying question instead.
+fn has_degenerate_repetition(text: &str) -> bool {
+    let words: Vec<String> = text.to_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '%')
+        .filter(|w| !w.is_empty())
+        .map(|w| w.to_string())
+        .collect();
+    if words.len() >= 6 {
+        for i in 0..=words.len() - 3 {
+            for j in i + 1..=words.len() - 3 {
+                if words[i] == words[j] && words[i + 1] == words[j + 1] && words[i + 2] == words[j + 2] {
+                    return true;
+                }
+            }
+        }
+    }
+    for i in 0..words.len() {
+        if words[..i].contains(&words[i]) { continue; }
+        if words.iter().filter(|w| *w == &words[i]).count() >= 3 { return true; }
+    }
+    false
+}
+
 fn kernel_reply_usable(text: &str, transcript: &str) -> Option<String> {
     let clean = clean_spoken_reply(text)?;
     if is_filler_reply(&clean) || clean.split_whitespace().count() < 3 { return None; }
+    if has_degenerate_repetition(&clean) { return None; }
     let t = transcript.to_lowercase();
     let is_q = t.contains('?')
         || ["who ", "what ", "where ", "when ", "why ", "how "].iter().any(|w| t.starts_with(w) || t.contains(&format!(" {}", w)));
@@ -4699,12 +4742,12 @@ fn live_turn(stream_lock: &Arc<Mutex<UnixStream>>, wav_path: &str, bonsai_line: 
         }
     }
     // Non-blocking research: fresh results from a previous turn ride this
-    // prompt; if this line likely needs live facts, speak a filler NOW and
-    // search in the background for the NEXT turn — never stall this turn
-    // on web_search (the awkward-silence pattern).
+    // prompt; if this line likely needs live facts, search in the
+    // background for the NEXT turn — silently. No spoken filler (owner
+    // preference: keep quiet instead), and never stall this turn on
+    // web_search.
     let search_context = take_fresh_pending_research();
     if search_context.is_empty() && needs_research(&transcript) && !LOOP_ACTIVE.load(Ordering::Relaxed) {
-        if speak_enabled { speak("Let me check that.", ""); }
         let q = transcript.clone();
         thread::spawn(move || {
             let results = web_search(&q);
@@ -4714,7 +4757,7 @@ fn live_turn(stream_lock: &Arc<Mutex<UnixStream>>, wav_path: &str, bonsai_line: 
                 }
             }
         });
-        daemon_log("[LIVE] research deferred to background (filler spoken)");
+        daemon_log("[LIVE] research deferred to background (silent)");
         return true;
     }
     let body = fly_body_line();
@@ -6135,6 +6178,20 @@ fn screen_mind_label() -> &'static str {
     }
 }
 
+/// Band rule for free-form text (bridge side): `draw text` ops must start
+/// in the body band (y >= 308); the text band belongs to say banners and
+/// the head band to the face. The kernel rejects violations regardless —
+/// dropping here keeps ops_valid honest and saves the round trip.
+fn draw_text_in_body_band(cmd: &str) -> bool {
+    let mut it = cmd.split_whitespace();
+    if it.next() != Some("draw") || it.next() != Some("text") { return true; }
+    let _x = it.next();
+    match it.next().and_then(|t| t.parse::<usize>().ok()) {
+        Some(y) => y >= 308,
+        None => true,
+    }
+}
+
 fn screen_mind_coords_sane(cmd: &str) -> bool {
     if cmd.contains("host(") || cmd.contains("say ") || cmd.starts_with("say") { return false; }
     cmd.split_whitespace()
@@ -6177,6 +6234,7 @@ fn push_mind_op(ops: &mut Vec<String>, creature_ops: &mut usize, cmd: &str) {
         *creature_ops += 1;
         ops.push(cmd.to_string());
     } else if (validate_draw(cmd) || validate_fly(cmd)) && screen_mind_coords_sane(cmd) {
+        if !draw_text_in_body_band(cmd) { return; }
         ops.push(cmd.to_string());
     }
 }
@@ -6397,7 +6455,7 @@ fn parse_director(resp: &str) -> (String, Vec<String>, String, Vec<String>) {
             thought = line[8..].trim().to_string();
         } else if line.starts_with("DRAW:") {
             let cmd = line[5..].trim().to_string();
-            if validate_draw(&cmd) {
+            if validate_draw(&cmd) && draw_text_in_body_band(&cmd) {
                 draws.push(cmd);
             } else {
                 daemon_log(&format!("[BONSAI] rejected draw: {}", cmd));
@@ -6515,7 +6573,7 @@ fn fallback_step(subject: &str, k: usize) -> Vec<String> {
             7 => vec!["draw circle 285 290 6 15".into()], // eye
             8 => vec!["draw line 255 365 255 390 7".into()], // tusk hint
             9 => vec!["draw fill 420 380 6".into()], // shade body
-            _ => vec!["draw text 20 20 \"elephant\" 15".into()],
+            _ => vec!["draw text 20 350 \"elephant\" 15".into()],
         },
         "house" => match k {
             1 => vec!["draw clear".into(), "draw rect 280 320 260 200 6".into()],
@@ -6528,7 +6586,7 @@ fn fallback_step(subject: &str, k: usize) -> Vec<String> {
             1 => vec!["draw clear".into(), "draw circle 408 330 150 10".into()],
             2 => vec!["draw circle 358 300 22 15".into(), "draw circle 458 300 22 15".into()],
             3 => vec!["draw rect 368 410 80 8 10".into()],
-            _ => vec!["draw text 20 20 \"face\" 15".into()],
+            _ => vec!["draw text 20 350 \"face\" 15".into()],
         },
         _ => {
             if k == 1 { vec!["draw clear".into(), "draw circle 408 348 80 10".into()] }
@@ -7498,7 +7556,7 @@ fn list_opencode_models_raw() -> Vec<String> {
     }
     let _ = child.kill();
     let _ = child.wait();
-    out.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect()
+    visible_bridge_models(out.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect())
 }
 
 /// `/model <target>` alias resolution. Pure so the switch table is tested.
@@ -7521,6 +7579,25 @@ fn ask_ollama(model: &str, prompt: &str, system: &str) -> Option<String> {
     ask_ollama_full(model, prompt, system, 120, None, false)
 }
 
+/// Why a first-call revert happened, as one spoken sentence. When the
+/// target is a llama.cpp model and :8080 is unreachable, say so plainly
+/// (the server simply is not running) instead of a generic unavailable.
+fn model_revert_reason(model: &str, prev: &str, llamacpp_reachable: bool) -> String {
+    if is_sensenova_model(model) && !llamacpp_reachable {
+        format!("That model is not available. The llama.cpp server on :8080 is not running. Back on {}.", prev)
+    } else {
+        format!("That model is not available. Back on {}.", prev)
+    }
+}
+
+/// TCP probe for the local llama.cpp server (500 ms). Only called on the
+/// revert path, so healthy turns never pay for it.
+fn llamacpp_server_reachable() -> bool {
+    use std::net::{SocketAddr, TcpStream};
+    let addr: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+    TcpStream::connect_timeout(&addr, Duration::from_millis(500)).is_ok()
+}
+
 /// Interactive turn on the native `/api/chat` endpoint. AliceG4U is a reasoning
 /// model: `/v1/chat/completions` ignores `think:false` and spends its budget on
 /// hidden reasoning (the 30 s stalls), while `/api/chat` with `think:false`
@@ -7534,9 +7611,11 @@ fn ask_ollama_turn(model: &str, prompt: &str, system: &str, max_tokens: u32, tim
         if *cur == model {
             *cur = prev.clone();
             drop(cur);
-            println!("[CORTEX] model {} unavailable — reverted to {}", model, prev);
-            daemon_log(&format!("[CORTEX] model {} unavailable — reverted to {}", model, prev));
-            speak(&format!("That model is not available. Back on {}.", prev), "");
+            let reachable = !is_sensenova_model(model) || llamacpp_server_reachable();
+            let reason = model_revert_reason(model, &prev, reachable);
+            println!("[CORTEX] model {} unavailable — reverted to {}: {}", model, prev, reason);
+            daemon_log(&format!("[CORTEX] model {} unavailable — reverted to {}: {}", model, prev, reason));
+            speak(&reason, "");
         }
     }
     result
@@ -10257,7 +10336,7 @@ fn main() {
                 let mut oc = list_opencode_models_raw();
                 if oc.is_empty() {
                     if let Ok(s) = fs::read_to_string(opencode_models_cache_path()) {
-                        oc = s.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
+                        oc = visible_bridge_models(s.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect());
                     }
                 }
                 let ollama = list_ollama_models();
@@ -10312,7 +10391,7 @@ fn main() {
                 // timeout / failure: try cache
                 cached_ok = false;
                 match fs::read_to_string(opencode_models_cache_path()) {
-                    Ok(s) => s.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect(),
+                    Ok(s) => visible_bridge_models(s.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect()),
                     Err(_) => Vec::new(),
                 }
             } else {
@@ -11801,6 +11880,30 @@ mod listening_mode_tests {
         assert_eq!(opencode_free_only(&all, "AliceG4U:latest"),
             vec!["opencode/mimo-v2.6-flash-free".to_string(), "opencode/deepseek-v4.1-flash-free".to_string()]);
         assert_eq!(opencode_free_only(&all, "google/gemini-3-pro").len(), 3);
+        // Vercel is hidden even when free, and even when it is "current".
+        let mut with_vercel = all.clone();
+        with_vercel.push("vercel/nvidia/nemotron-3.5-lightning-free".to_string());
+        assert!(!opencode_free_only(&with_vercel, "AliceG4U:latest")
+            .iter().any(|m| m.starts_with("vercel/")));
+        assert!(!opencode_free_only(&with_vercel, "vercel/nvidia/nemotron-3.5-lightning-free")
+            .iter().any(|m| m.starts_with("vercel/")));
+    }
+
+    #[test]
+    fn vercel_models_filtered_from_bridge_lists() {
+        assert!(is_hidden_model_id("vercel/nvidia/nemotron-3.5-lightning-free"));
+        assert!(is_hidden_model_id("vercel/anthropic/claude-sonnet-5.5"));
+        assert!(!is_hidden_model_id("opencode/nemotron-3.5-lightning-free"));
+        assert!(!is_hidden_model_id("vercelia/model"));
+        let kept = visible_bridge_models(vec![
+            "vercel/nvidia/nemotron-3.5-lightning-free".to_string(),
+            "opencode/nemotron-3.5-lightning-free".to_string(),
+            "AliceG4U:latest".to_string(),
+        ]);
+        assert_eq!(kept, vec![
+            "opencode/nemotron-3.5-lightning-free".to_string(),
+            "AliceG4U:latest".to_string(),
+        ]);
     }
 
     #[test]
@@ -11814,6 +11917,29 @@ mod listening_mode_tests {
         { let mut g = PENDING_MODEL_PREV.lock().unwrap(); *g = Some(("AliceG4U:latest".into(), "bad/model".into())); }
         assert_eq!(take_failed_model_check("AliceG4U:latest", true), None);
         { let mut g = PENDING_MODEL_PREV.lock().unwrap(); *g = None; }
+    }
+
+    #[test]
+    fn revert_reason_names_dead_llamacpp_server() {
+        // SenseNova target + :8080 unreachable -> say why, plainly.
+        assert_eq!(
+            model_revert_reason(SENSENOVA_MODEL_ID, "AliceG4U:latest", false),
+            "That model is not available. The llama.cpp server on :8080 is not running. Back on AliceG4U:latest."
+        );
+        // Server reachable (failure was something else) -> generic reason.
+        assert_eq!(
+            model_revert_reason(SENSENOVA_MODEL_ID, "AliceG4U:latest", true),
+            "That model is not available. Back on AliceG4U:latest."
+        );
+        // Non-llama.cpp targets never blame :8080.
+        assert_eq!(
+            model_revert_reason("AliceG4U:latest", "lfm3-omni:latest", false),
+            "That model is not available. Back on lfm3-omni:latest."
+        );
+        assert_eq!(
+            model_revert_reason("opencode/deepseek-v4.1-flash-free", "AliceG4U:latest", false),
+            "That model is not available. Back on AliceG4U:latest."
+        );
     }
 
     #[test]
@@ -12637,6 +12763,45 @@ mod recovery_ladder_tests {
         assert_eq!(kernel_reply_usable("hmm", "good afternoon"), None);
         assert_eq!(kernel_reply_usable("I see", "good afternoon"), None);
         assert_eq!(kernel_reply_usable("fly_circle_once", "good afternoon"), None);
+        // Degenerate greedy loop (the observed "population" sample): spoken
+        // by the old ladder, now rejected -> clarifying question wins.
+        assert_eq!(
+            kernel_reply_usable("100% of the population population. The population of the population is 100%.", "good afternoon"),
+            None
+        );
+        assert!(has_degenerate_repetition("100% of the population population. The population of the population is 100%."));
+        // Repeated 3-word sequence alone (each word < 3x) is degenerate too.
+        assert!(has_degenerate_repetition("the red fox runs and the red fox runs fast"));
+        // Ordinary text is not degenerate: "the" twice is fine.
+        assert!(!has_degenerate_repetition("the cat sat on the mat today"));
+        assert!(!has_degenerate_repetition("my name is Alice the friendly ghost"));
+    }
+
+    #[test]
+    fn draw_text_band_rule_bridge_side() {
+        // y=100 (head/text bands) rejected; y=308+ (body band) accepted.
+        assert!(!draw_text_in_body_band("draw text 10 100 \"hi\" 15"));
+        assert!(!draw_text_in_body_band("draw text 10 307 \"hi\" 15"));
+        assert!(draw_text_in_body_band("draw text 10 308 \"hi\" 15"));
+        assert!(draw_text_in_body_band("draw text 10 350 \"hi\" 15"));
+        assert!(draw_text_in_body_band("draw circle 10 100 5 3"), "non-text ops untouched");
+        // Screen-mind push applies the same rule before anything is sent.
+        let mut ops: Vec<String> = Vec::new();
+        let mut co = 0usize;
+        push_mind_op(&mut ops, &mut co, "draw text 24 100 \"hello\" 15");
+        assert!(ops.is_empty(), "band-violating text must be dropped: {:?}", ops);
+        push_mind_op(&mut ops, &mut co, "draw text 24 350 \"hello\" 15");
+        assert_eq!(ops.len(), 1, "body-band text must be kept: {:?}", ops);
+    }
+
+    #[test]
+    fn research_defers_silently_no_spoken_filler() {
+        // Owner preference: no spoken research filler — background
+        // research runs silently and rides the next turn's prompt.
+        let src = include_str!("temple_bridge.rs");
+        let needle = ["Let me", " check that"].concat();
+        assert!(!src.contains(&needle), "spoken research filler must stay removed");
+        assert!(src.contains("research deferred to background (silent)"));
     }
 }
 

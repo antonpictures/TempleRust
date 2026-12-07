@@ -82,7 +82,7 @@ static mut C: Creature = Creature {
     motion: 0,
     dirty: [0; 4],
     has_dirty: false,
-    anchor: 4, // top-centre default: head band, centred over the body
+    anchor: 4, // top default (tc): head band, centred in the right 30%
 };
 
 fn reset_bounds() {
@@ -205,7 +205,7 @@ pub fn anchor_centre(anchor: u8, wx: i32, wy: i32) -> (i32, i32) {
         1 => (84, H as i32 - 84),
         2 => (W as i32 - 84, 84),
         3 => (84, 84),
-        4 => (W as i32 / 2, 72), // top-centre: the head band (y 8..136)
+        4 => (W as i32 * 85 / 100, 72), // top, centred in the right 30% (head band y 8..136)
         _ => (W as i32 - 84, H as i32 - 84),
     };
     ((bx + wx).clamp(62, W as i32 - 62), (by + wy).clamp(62, H as i32 - 62))

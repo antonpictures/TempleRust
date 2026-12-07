@@ -151,7 +151,8 @@ fn reply_banners_clear_full_footprint_and_block_overprint() {
     let shell = fs::read_to_string(repo_root().join("src/shell.rs")).unwrap();
     assert!(shell.contains("note_banner(row_y)"), "say handler must record its footprint");
     assert!(shell.contains("text_blocked_by_banner(y)"), "draw text must respect the banner zone");
-    assert!(shell.contains("text dropped (banner zone)"), "dropped draw text must be logged");
+    assert!(shell.contains("[DRAW] text rejected (band)"), "band-rejected draw text must be logged");
+    assert!(shell.contains("y < crate::console::BODY_BAND_Y0"), "draw text must be confined to the body band");
     assert!(shell.contains("row_y + 16 <= crate::console::TEXT_BAND_Y1"),
         "say rows must be confined to the text band");
     assert!(shell.contains("BODY_BAND_Y0 as i32 + half"),
