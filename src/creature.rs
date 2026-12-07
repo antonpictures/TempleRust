@@ -410,6 +410,12 @@ pub fn set_on(on: bool) {
             C.has_dirty = false;
             C.dirty = [0; 4];
             C.phase = 0;
+            // Gaze/idle too: the next `on` must start from the same state
+            // every time, or the ease-in transient (and therefore the
+            // render) depends on whatever the previous cycle left behind.
+            C.gaze = [0; 2];
+            C.gaze_target = [0; 2];
+            C.mouse_idle = 0;
         }
     }
 }

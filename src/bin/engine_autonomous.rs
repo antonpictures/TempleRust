@@ -33,7 +33,7 @@ pub const M4_INSPECT_IMAGE_SHA256: &str = "99cb10c1f2bd9e75f1b43e5accde9cf41d60d
 
 /// Current release image anchor: DolDoc LK + ScanMsg/GetMsg + Trig Q24 + GR3D + Msg + mouse
 /// + fault recovery + homeostasis + audio + decoupling.
-pub const RELEASE_IMAGE_SHA256: &str = "04fb9d9e978c525a7e785c42f68c436894e26bed0231c0eb436bb35d0d0727e9";
+pub const RELEASE_IMAGE_SHA256: &str = "e6261fcab4a59c110b93c16aa71a3ae4fc9cfe2c16efa7c8bf22cc8eecc67ab1";
 pub const DEFAULT_INPUTS: [i64; 4] = [0, 1, 2, 3];
 
 pub fn root_dir() -> PathBuf {

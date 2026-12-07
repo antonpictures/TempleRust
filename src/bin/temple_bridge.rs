@@ -2777,6 +2777,48 @@ fn clean_retry_reply(text: &str, transcript: &str) -> Option<String> {
     Some(t.to_string())
 }
 
+/// True when the room's words ask for something visual, the only case where
+/// a MUTATE intent may replace speech. Conversational lines ("who are you",
+/// "do I have to mention your name") must be answered in words; routing
+/// them to the mutation compiler produced unrelated drawings and silence.
+fn is_visual_request(text: &str) -> bool {
+    let t = text.to_lowercase();
+    const CUES: &[&str] = &[
+        "draw", "paint", "picture", "image", "show me", "visuali", "on the screen",
+        "on screen", "circle", "square", "rectangle", "triangle", "line", "color",
+        "colour", "shape", "animate", "canvas", "fly to", "move the fly", "sketch",
+        "diagram", "chart", "graph",
+    ];
+    CUES.iter().any(|c| t.contains(c))
+}
+
+/// Strip one leading `say ` so callers wrap the text exactly once.
+/// Byte-based prefix check: slicing `t[..4]` directly would panic if the
+/// text starts with a multi-byte character.
+fn strip_say_prefix(s: &str) -> &str {
+    let t = s.trim();
+    if t.len() >= 4 && t.as_bytes()[..3].eq_ignore_ascii_case(b"say") && t.as_bytes()[3] == b' ' {
+        t[4..].trim()
+    } else {
+        t
+    }
+}
+
+/// One retry for a turn that answered MUTATE to a non-visual line: ask the
+/// cortex for exactly one spoken sentence, no mutation, no drawing.
+fn retry_as_spoken(cortex: &str, transcript: &str, state: &str) -> Option<String> {
+    let system = "You are Temple, a living Ring-0 organism. The room spoke to you. \
+                  Reply with EXACTLY ONE short spoken sentence in your own voice. \
+                  Never output MUTATE, draw commands, coordinates, or code. \
+                  Do not repeat the room's words verbatim.";
+    let prompt = format!("{}\nThe person just said: {}", state, transcript);
+    let ans = ask_ollama_turn(cortex, &prompt, system, 48, 25)?;
+    let clean = strip_say_prefix(&ans).trim().to_string();
+    let lower = clean.to_lowercase();
+    if clean.is_empty() || lower.starts_with("mutate:") || lower.contains("draw ") { return None; }
+    Some(clean)
+}
+
 /// Live turn: send a captured utterance WAV to LFM3-Omni (audio in) and speak
 /// the reply (audio out, female voice). Returns true if a reply was spoken.
 fn live_turn(stream_lock: &Arc<Mutex<UnixStream>>, wav_path: &str, bonsai_line: Option<&str>, speak_enabled: bool, owner_voice_verified: bool) -> bool {
@@ -2886,14 +2928,24 @@ fn live_turn(stream_lock: &Arc<Mutex<UnixStream>>, wav_path: &str, bonsai_line: 
 
     // LFM3 is mouth only - no draw commands from LFM3. Bonsai handles drawing.
     let mut spoken = reply.to_string();
-    // LFM3 supplies intent; AliceG4U compiles it into HolyRust; Ring-0 mutates.
+    // MUTATE policy: only a visual request may replace speech with a
+    // mutation. Conversational lines answered with MUTATE used to compile
+    // into unrelated drawings and silence (the room asked a question and
+    // got a picture of nothing). Non-visual lines retry once as speech.
     if let Some(intent) = spoken.strip_prefix("MUTATE:").or_else(|| spoken.strip_prefix("mutate:")) {
         let intent = intent.trim();
-        if !intent.is_empty() && !LOOP_ACTIVE.load(Ordering::Relaxed) {
-            let _ = compile_mutation_intent(intent, stream_lock);
+        if is_visual_request(&transcript) {
+            if !intent.is_empty() && !LOOP_ACTIVE.load(Ordering::Relaxed) {
+                let _ = compile_mutation_intent(intent, stream_lock);
+            }
+            spoken = String::new(); // the canvas changes instead of parroting intent
+            eprintln!("[LIVE] MUTATE intent handled; no speech");
+        } else {
+            eprintln!("[LIVE] MUTATE rejected for non-visual line {:?}; retrying as speech", intent);
+            daemon_log(&format!("[LIVE] MUTATE rejected for non-visual line; retrying as speech"));
+            spoken = retry_as_spoken(&cortex, &transcript, &state)
+                .unwrap_or_else(|| "I heard you, but I don't have an answer yet.".to_string());
         }
-        spoken = String::new(); // the canvas changes instead of parroting intent
-        eprintln!("[LIVE] MUTATE intent handled; no speech");
     }
     // Anti-parrot guard: if most of the reply is copied from the transcript,
     // speaking the user's/TV's own words back sounds like agreement and
@@ -7915,6 +7967,27 @@ fn main() {
             if clean_cmd.is_empty() {
                 clean_cmd = "say I DID NOT UNDERSTAND".to_string();
             }
+            // MUTATE policy, typed path (same as live_turn): only a visual
+            // typed request may become a canvas mutation. A conversational
+            // typed question answered with MUTATE: must be retried as
+            // speech — otherwise it was wrapped below into a literal
+            // spoken "MUTATE: ..." or silenced into an unrelated drawing.
+            if let Some(intent) = clean_cmd.strip_prefix("MUTATE:").or_else(|| clean_cmd.strip_prefix("mutate:")) {
+                let intent = intent.trim().to_string();
+                if is_visual_request(&goal) {
+                    if !intent.is_empty() && !LOOP_ACTIVE.load(Ordering::Relaxed) {
+                        let _ = compile_mutation_intent(&intent, &stream_lock);
+                    }
+                    println!("[CORTEX] MUTATE intent applied for visual typed goal; confirmation spoken");
+                    clean_cmd = "say MUTATION APPLIED".to_string();
+                } else {
+                    println!("[CORTEX] MUTATE rejected for non-visual typed goal {:?}; retrying as speech", intent);
+                    daemon_log(&format!("[CORTEX] MUTATE rejected for non-visual typed goal; retrying as speech"));
+                    let spoken_retry = retry_as_spoken(&current_model, &goal, &situation)
+                        .unwrap_or_else(|| "I heard you, but I don't have an answer yet.".to_string());
+                    clean_cmd = format!("say {}", spoken_retry.replace('\n', " "));
+                }
+            }
             if !clean_cmd.starts_with("say ") && !clean_cmd.starts_with("jit ") && !clean_cmd.starts_with("patch ") && !clean_cmd.starts_with("save ")
                 && !clean_cmd.starts_with("fly ") && clean_cmd != "fly"
                 && !clean_cmd.starts_with("draw ") && !clean_cmd.starts_with("canvas ") {
@@ -8781,5 +8854,30 @@ mod transcribe_cmd_tests {
             parse_transcribe_args("/tmp/say.wav"),
             (vec!["/tmp/say.wav".to_string()], false)
         );
+    }
+}
+
+#[cfg(test)]
+mod mutate_policy_tests {
+    use super::*;
+
+    #[test]
+    fn visual_requests_are_recognized() {
+        assert!(is_visual_request("draw a circle"));
+        assert!(is_visual_request("show me a picture of a cat"));
+        assert!(is_visual_request("move the fly to the corner"));
+        assert!(!is_visual_request("who are you"));
+        assert!(!is_visual_request("do I have to mention your name"));
+        assert!(!is_visual_request("good afternoon"));
+    }
+
+    #[test]
+    fn say_prefix_is_stripped_exactly_once() {
+        assert_eq!(strip_say_prefix("say HELLO"), "HELLO");
+        assert_eq!(strip_say_prefix("SAY hi there"), "hi there");
+        assert_eq!(strip_say_prefix("hello"), "hello");
+        // Multi-byte first character must not panic the byte-slice check.
+        assert_eq!(strip_say_prefix("éclair please"), "éclair please");
+        assert_eq!(strip_say_prefix("say say again"), "say again");
     }
 }
