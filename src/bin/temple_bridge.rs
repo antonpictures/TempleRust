@@ -246,10 +246,16 @@ static CALIBRATING: AtomicBool = AtomicBool::new(false);
 /// True while `dictate` records: the live ear's segments/cues are dropped
 /// so two consumers never fight over the same mic turn.
 static DICTATING: AtomicBool = AtomicBool::new(false);
+/// True while an alien game owns the screen + stdin guesses: the live ear
+/// must not talk over the game or consume its turns.
+static ALIEN_PLAYING: AtomicBool = AtomicBool::new(false);
 
-/// Ear input is suppressed wholesale while calibrating or dictating.
+/// Ear input is suppressed wholesale while calibrating, dictating, or
+/// an alien game is running.
 fn ear_input_blocked() -> bool {
-    CALIBRATING.load(Ordering::Relaxed) || DICTATING.load(Ordering::Relaxed)
+    CALIBRATING.load(Ordering::Relaxed)
+        || DICTATING.load(Ordering::Relaxed)
+        || ALIEN_PLAYING.load(Ordering::Relaxed)
 }
 
 /// Playback truth: a child is registered in PLAYING_CHILD right now.
@@ -1619,12 +1625,30 @@ fn alien_run(stream_lock: &Arc<Mutex<UnixStream>>, rx: &std::sync::mpsc::Receive
     };
     println!("[ALIEN] start: {} rounds, model={} (fast=AliceG4U, smart=current cortex)", rounds, model);
     daemon_log(&format!("[ALIEN] start rounds={} model={} smart={}", rounds, model, smart));
+    // The game owns the room: suspend the ear (no live turns, cues, or
+    // reflex lines over the game) and pause the creature so its face
+    // redraws do not paint over the alien's strokes mid-round.
+    ALIEN_PLAYING.store(true, Ordering::Relaxed);
+    let _ = stig_send(stream_lock, "creature off");
     let runner = |m: &str, system: &str, prompt: &str| alien_generate(m, system, prompt);
     let sender = |ops: &[String]| {
         let _ = alien_send_batch(stream_lock, ops);
     };
-    let guess = || rx.recv().unwrap_or_default();
+    let guess = || loop {
+        let line = rx.recv().unwrap_or_default();
+        let t = line.trim();
+        let lt = t.to_lowercase();
+        if t.starts_with('/') || lt == "alien" || lt.starts_with("alien ") {
+            println!("[ALIEN] that's a command, not a guess — type your guess:");
+            print!("[ALIEN] what is it? > ");
+            let _ = std::io::stdout().flush();
+            continue;
+        }
+        return line;
+    };
     let report = run_alien_with(rounds, &model, runner, sender, guess);
+    let _ = stig_send(stream_lock, "creature on");
+    ALIEN_PLAYING.store(false, Ordering::Relaxed);
     println!("[ALIEN] score {}/{}", report.score, report.rounds.len());
     let path = sifta_log_dir().join(format!("alien-{}.md", now_millis()));
     if let Some(parent) = path.parent() { let _ = fs::create_dir_all(parent); }
@@ -11157,6 +11181,20 @@ mod feedback_loop_tests {
         assert!(ear_input_blocked());
         DICTATING.store(false, Ordering::Relaxed);
         assert!(!ear_input_blocked());
+        ALIEN_PLAYING.store(true, Ordering::Relaxed);
+        assert!(ear_input_blocked(), "alien game must suspend the ear");
+        ALIEN_PLAYING.store(false, Ordering::Relaxed);
+        assert!(!ear_input_blocked());
+    }
+
+    #[test]
+    fn alien_game_suspends_creature_and_ear() {
+        let src = include_str!("temple_bridge.rs");
+        let start = src.find("fn alien_run(").expect("alien_run missing");
+        let body = &src[start..start + 4_000];
+        assert!(body.contains("ALIEN_PLAYING.store(true"), "game must suspend the ear");
+        assert!(body.contains("creature off"), "creature must pause so it cannot paint over alien strokes");
+        assert!(body.contains("creature on"), "creature must resume after the game");
     }
 }
 
