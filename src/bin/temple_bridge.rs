@@ -181,6 +181,8 @@ fn discover_owner_av_indices() -> (Option<u32>, Option<u32>, bool) {
 }
 
 static EAR_ENABLED: AtomicBool = AtomicBool::new(true);
+/// `listen loop`: keep hearing and processing turns until toggled off.
+static LISTEN_LOOP: AtomicBool = AtomicBool::new(false);
 static CORTEX_BUSY: AtomicBool = AtomicBool::new(false);
 static OLLAMA_IN_FLIGHT: Mutex<()> = Mutex::new(());
 static HIPPOCAMPUS_ENABLED: AtomicBool = AtomicBool::new(false);
@@ -1912,6 +1914,49 @@ fn update_fly_status_from_text(text: &str) {
 fn fly_body_line() -> String {
     let s = LAST_FLY_STATUS.lock().ok().map(|v| v.clone()).unwrap_or_default();
     if s.is_empty() { "BODY: fly=unknown (no status yet)".to_string() } else { format!("BODY: {}", s) }
+}
+
+/// Accept a microphone transcript as a command: trim, drop silence.
+fn accept_transcript(spoken: &str) -> Option<String> {
+    let t = spoken.trim();
+    if t.is_empty() { None } else { Some(t.to_string()) }
+}
+
+/// Pure formatter for the per-command receipt: wall clock plus the body state
+/// the bridge already has cached. No COM1 query, so it cannot slow a command.
+fn stamp_fields(t: &str, label: u8, label_age_s: i64, s: [i64; 8], ear: bool, mind: bool, listen_loop: bool) -> String {
+    let lab = match label { 1 => "OWNER", 2 => "STRANGER", 3 => "FRIEND", _ => "UNKNOWN" };
+    let age = if label_age_s < 0 { "?".to_string() } else { format!("{}s", label_age_s) };
+    format!(
+        "[STAMP {} {} age={} hear={} motion={} hue={} light={} ear={} mind={} listen_loop={}]",
+        t, lab, age, s[5], s[2], s[4], s[3],
+        if ear { "on" } else { "off" },
+        if mind { "on" } else { "off" },
+        if listen_loop { "on" } else { "off" },
+    )
+}
+
+/// The live receipt attached to every command (typed or heard).
+fn command_stamp() -> String {
+    let t = Command::new("date")
+        .arg("+%H:%M:%S")
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "??:??:??".to_string());
+    let (label, at) = last_known_label();
+    let age_s = if at <= 0 { -1 } else { (now_millis() - at).max(0) / 1000 };
+    let s = *LAST_SCRATCH.lock().unwrap();
+    stamp_fields(
+        &t,
+        label,
+        age_s,
+        s,
+        EAR_ENABLED.load(Ordering::Relaxed),
+        SCREEN_MIND_ACTIVE.load(Ordering::Relaxed),
+        LISTEN_LOOP.load(Ordering::Relaxed),
+    )
 }
 
 fn is_time_sensitive_query(goal: &str) -> bool {
@@ -5907,27 +5952,66 @@ fn main() {
     }
 
     // Interactive CLI loop
-    let stdin = std::io::stdin();
-    let mut reader = stdin.lock();
-    let mut line = String::new();
+    // Stdin is read on its own thread so `listen loop` can keep hearing while
+    // the main loop stays responsive to a typed command - the same command
+    // toggles the loop off again.
+    let (line_tx, line_rx) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        let stdin = std::io::stdin();
+        let mut reader = stdin.lock();
+        let mut buf = String::new();
+        loop {
+            buf.clear();
+            match reader.read_line(&mut buf) {
+                Ok(0) => std::thread::sleep(Duration::from_millis(500)),
+                Ok(_) => {
+                    if line_tx.send(buf.clone()).is_err() { break; }
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    let mut line: String;
 
     // Check if stdin is a TTY (clean terminal mode; no FIFO fallback)
     let is_tty = std::io::stdin().is_terminal();
+    // Print the prompt once per input, not once per 500 ms poll: the old
+    // blocking read_line only prompted before a read, and the channel loop
+    // must keep that behavior or it floods the terminal while idle.
+    let mut prompt_pending = true;
 
     loop {
-        if is_tty {
+        if is_tty && !LISTEN_LOOP.load(Ordering::Relaxed) && prompt_pending {
             print!("\n[mutate] > ");
             std::io::stdout().flush().ok();
+            prompt_pending = false;
         }
-        line.clear();
 
-        match reader.read_line(&mut line) {
-            Err(_) => break,
-            Ok(0) => {
-                thread::sleep(Duration::from_millis(500));
+        // A typed command always wins over the microphone.
+        match line_rx.try_recv() {
+            Ok(l) => { line = l; prompt_pending = true; }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                if LISTEN_LOOP.load(Ordering::Relaxed) {
+                    match transcribe_microphone(3).and_then(|s| accept_transcript(&s)) {
+                        Some(spoken) => {
+                            println!("[LISTEN] command from voice: {}", spoken);
+                            line = spoken;
+                            prompt_pending = true;
+                        }
+                        None => continue,
+                    }
+                } else {
+                    match line_rx.recv_timeout(Duration::from_millis(500)) {
+                        Ok(l) => { line = l; prompt_pending = true; }
+                        Err(_) => continue,
+                    }
+                }
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                if LISTEN_LOOP.load(Ordering::Relaxed) { continue; }
+                std::thread::sleep(Duration::from_millis(500));
                 continue;
             }
-            Ok(_) => {}
         }
 
         let goal = line.trim();
@@ -5936,6 +6020,26 @@ fn main() {
         }
 
         let goal_lower = goal.to_lowercase();
+
+        // Every command carries the wall clock and the body's cached live
+        // state, so each line in the log is traceable to a moment and a body.
+        let stamp = command_stamp();
+        println!("{}", stamp);
+        daemon_log(&stamp);
+
+        // listen loop: continuous microphone turns. The same command toggles.
+        if goal_lower == "listen loop" {
+            let on = !LISTEN_LOOP.load(Ordering::Relaxed);
+            LISTEN_LOOP.store(on, Ordering::Relaxed);
+            println!("[LISTEN] loop {}", if on {
+                "on - hearing continuously, type listen loop again to stop"
+            } else {
+                "off"
+            });
+            daemon_log(&format!("[LISTEN] loop {}", if on { "on" } else { "off" }));
+            continue;
+        }
+
         if goal_lower == "quit" || goal_lower == "exit" {
             save_persistence();
             println!("[BRIDGE] Exiting.");
@@ -7763,5 +7867,42 @@ mod creature_op_tests {
         let resp = "INTENT: x\nOP: creature set kind=dragon\nOP: creature set hue=99";
         let (_, ops) = parse_screen_mind(resp);
         assert!(ops.is_empty(), "invalid creature ops were kept: {:?}", ops);
+    }
+}
+
+#[cfg(test)]
+mod command_stamp_tests {
+    use super::*;
+
+    #[test]
+    fn stamp_carries_time_body_and_modes() {
+        let s = stamp_fields("12:34:56", 1, 7, [0, 0, 3, 40, 9, 12, 0, 0], true, false, true);
+        assert!(s.contains("12:34:56"));
+        assert!(s.contains("OWNER"));
+        assert!(s.contains("age=7s"));
+        assert!(s.contains("hear=12"));
+        assert!(s.contains("motion=3"));
+        assert!(s.contains("hue=9"));
+        assert!(s.contains("light=40"));
+        assert!(s.contains("ear=on"));
+        assert!(s.contains("mind=off"));
+        assert!(s.contains("listen_loop=on"));
+    }
+
+    #[test]
+    fn stamp_marks_unknown_label_and_age() {
+        let s = stamp_fields("00:00:01", 0, -1, [0; 8], false, true, false);
+        assert!(s.contains("UNKNOWN"));
+        assert!(s.contains("age=?"));
+        assert!(s.contains("ear=off"));
+        assert!(s.contains("mind=on"));
+    }
+
+    #[test]
+    fn transcript_is_accepted_only_when_it_has_words() {
+        assert_eq!(accept_transcript("  fly to the corner  "), Some("fly to the corner".to_string()));
+        assert_eq!(accept_transcript("   "), None);
+        assert_eq!(accept_transcript(""), None);
+        assert_eq!(accept_transcript("\n\t"), None);
     }
 }
