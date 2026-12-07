@@ -1292,7 +1292,8 @@ fn alien_feedback_prompt(guess: &str, concept: &str) -> String {
 
 /// Guess normalization: lowercase, trim punctuation, strip leading articles.
 fn normalize_guess(raw: &str) -> String {
-    let lower = raw.trim().to_lowercase();
+    let cleaned = strip_ansi_escapes(raw);
+    let lower = cleaned.trim().to_lowercase();
     let trimmed = lower.trim_matches(|c: char| matches!(c, '.' | ',' | '!' | '?' | '"' | '\'' | '`'));
     let mut words: Vec<&str> = trimmed.split_whitespace().collect();
     while matches!(words.first(), Some(&"a") | Some(&"an") | Some(&"the")) {
@@ -3820,6 +3821,81 @@ fn is_visual_request(text: &str) -> bool {
     CUES.iter().any(|c| t.contains(c))
 }
 
+/// Strip ANSI escape sequences (ESC [ … final-byte, and lone ESC) from
+/// terminal input before it is parsed as a command.
+fn strip_ansi_escapes(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            if matches!(chars.peek(), Some('[')) {
+                chars.next();
+                for c2 in chars.by_ref() {
+                    if ('\x40'..='\x7e').contains(&c2) { break; }
+                }
+            }
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Wrap spoken text as a kernel `say` command, stripping exactly one
+/// leading `say ` first so replies that already carry the prefix are
+/// never double-wrapped (`say say …` was reaching TTS).
+fn say_wrap(text: &str) -> String {
+    format!("say {}", strip_say_prefix(text).replace('\n', " "))
+}
+
+/// Pre-TTS shape gate: JSON/error-shaped text, machine tokens, and filler
+/// are failed turns, never speech. (Empty normalized text included.)
+fn reply_shape_bad(text: &str) -> bool {
+    let n = normalize_spoken_candidate(strip_say_prefix(text));
+    n.is_empty()
+        || n.starts_with('{')
+        || n.contains("\"type\":\"error\"")
+        || n.contains("\"type\": \"error\"")
+        || is_machine_token_reply(&n)
+        || is_filler_reply(&n)
+}
+
+/// Extract error.message from an opencode NDJSON error event line.
+fn opencode_error_message(line: &str) -> Option<String> {
+    if !line.contains("\"type\":\"error\"") && !line.contains("\"type\": \"error\"") {
+        return None;
+    }
+    if let Some(pos) = line.find("\"message\":\"") {
+        return extract_json_string(&line[pos + 10..]);
+    }
+    if let Some(pos) = line.find("\"message\": \"") {
+        return extract_json_string(&line[pos + 11..]);
+    }
+    Some(String::new())
+}
+
+/// Free-tier filter for /models: ids containing "-free", plus the current
+/// model if it is an opencode id. `models all` bypasses this.
+fn opencode_free_only(models: &[String], current: &str) -> Vec<String> {
+    models.iter().filter(|m| m.contains("-free") || m.as_str() == current).cloned().collect()
+}
+
+/// Previous cortex awaiting its first-call check after a /model switch:
+/// (previous, newly-selected). Consumed by the first ask_ollama_turn on
+/// the new model; failure reverts (see ask_ollama_turn wrapper).
+static PENDING_MODEL_PREV: Mutex<Option<(String, String)>> = Mutex::new(None);
+
+/// Consume the pending switch check for `model`. Returns Some(prev) only
+/// when this was the first call on the new model AND it failed.
+fn take_failed_model_check(model: &str, failed: bool) -> Option<String> {
+    let mut g = PENDING_MODEL_PREV.lock().unwrap();
+    let (prev, target) = g.as_ref()?;
+    if target != model { return None; }
+    let prev = prev.clone();
+    *g = None;
+    if failed { Some(prev) } else { None }
+}
+
 /// Strip one leading `say ` so callers wrap the text exactly once.
 /// Byte-based prefix check: slicing `t[..4]` directly would panic if the
 /// text starts with a multi-byte character.
@@ -4278,7 +4354,7 @@ fn live_turn(stream_lock: &Arc<Mutex<UnixStream>>, wav_path: &str, bonsai_line: 
         println!("[LIVE] IGNORE background audio");
         return true;
     }
-    let cmd = format!("say {}", spoken.replace('\n', " "));
+    let cmd = say_wrap(&spoken);
     let (ok, _) = exorcist_validate(&cmd);
     if !ok { return false; }
     if !spoken.is_empty() {
@@ -4290,7 +4366,7 @@ fn live_turn(stream_lock: &Arc<Mutex<UnixStream>>, wav_path: &str, bonsai_line: 
     if speak_enabled && !spoken.is_empty() {
         // Final guard: intent text must never reach TTS, whatever path the
         // reply took to get here.
-        let spoken = if is_machine_token_reply(&normalize_spoken_candidate(strip_say_prefix(&spoken))) {
+        let spoken = if reply_shape_bad(&spoken) {
             daemon_log(&format!("[LIVE] machine token suppressed before TTS: {:?}", spoken.chars().take(60).collect::<String>()));
             daemon_log("[LIVE] machine token suppressed before TTS");
             recovery_ladder(stream_lock, &transcript)
@@ -6299,7 +6375,7 @@ fn novelty_cortex_wakeup(
     let mut clean = sanitize_llm_cmd(&cmd);
     if clean.is_empty() { clean = "say I NOTICE SOMETHING".to_string(); }
     if !clean.starts_with("say ") && !clean.starts_with("jit ") && !clean.starts_with("patch ") {
-        clean = format!("say {}", clean.replace('\n', " "));
+        clean = say_wrap(&clean);
     }
     let (ok, _) = exorcist_validate(&clean);
     if ok {
@@ -6393,7 +6469,7 @@ fn exorcist_validate(cmd: &str) -> (bool, &'static str) {
 /// (CONTROLLING/DRAWING/MOVING/FLYING) with NO matching fly/draw/jit/patch
 /// command emitted this turn is replaced with an honest line.
 fn live_claim_override(spoken: &str, emitted_action: bool) -> Option<String> {
-    if !emitted_action && is_false_action_claim(&format!("say {}", spoken)) {
+    if !emitted_action && is_false_action_claim(&say_wrap(spoken)) {
         Some("I can't do that yet.".to_string())
     } else {
         None
@@ -6599,6 +6675,19 @@ fn ask_opencode_cli(model: &str, prompt: &str, system: &str, _max_tokens: u32, _
         return None;
     }
     // Parse the final text part: {"type":"text",...,"text":"..."}.
+    // Any error event poisons the whole call: return None (never speak
+    // error JSON as if it were a reply).
+    let mut error_msg: Option<String> = None;
+    for line in out.lines() {
+        if let Some(m) = opencode_error_message(line) {
+            error_msg = Some(m);
+        }
+    }
+    if let Some(msg) = error_msg {
+        println!("[CORTEX] model={} gen_ms={} out_chars=0 (error)", model, t0.elapsed().as_millis());
+        daemon_log(&format!("[OPENCODE] error: {}", strip_ansi_escapes(&msg)));
+        return None;
+    }
     let mut text = String::new();
     for line in out.lines() {
         if let Some(pos) = line.find("\"type\":\"text\"") {
@@ -6630,8 +6719,11 @@ fn ask_opencode_cli(model: &str, prompt: &str, system: &str, _max_tokens: u32, _
         }
     }
     if text.is_empty() {
-        // Fall back to the last non-empty line of stdout.
-        text = out.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim().to_string();
+        // Fall back to the last non-JSON line of stdout only — a raw JSON
+        // envelope (error or event) must never become the spoken reply.
+        text = out.lines().rev()
+            .find(|l| { let t = l.trim(); !t.is_empty() && !t.starts_with('{') })
+            .unwrap_or("").trim().to_string();
     }
     println!("[CORTEX] model={} gen_ms={} out_chars={}", model, t0.elapsed().as_millis(), text.len());
     if text.is_empty() { None } else { Some(text) }
@@ -6702,6 +6794,23 @@ fn ask_ollama(model: &str, prompt: &str, system: &str) -> Option<String> {
 /// hidden reasoning (the 30 s stalls), while `/api/chat` with `think:false`
 /// returns the command directly. Budget and timeout come from `turn_limits`.
 fn ask_ollama_turn(model: &str, prompt: &str, system: &str, max_tokens: u32, timeout_secs: u64) -> Option<String> {
+    let result = ask_ollama_turn_inner(model, prompt, system, max_tokens, timeout_secs);
+    // First-call health check after a /model switch: error/timeout reverts
+    // to the previous cortex and says so, instead of sticking on a dead model.
+    if let Some(prev) = take_failed_model_check(model, result.is_none()) {
+        let mut cur = CURRENT_CORTEX.lock().unwrap();
+        if *cur == model {
+            *cur = prev.clone();
+            drop(cur);
+            println!("[CORTEX] model {} unavailable — reverted to {}", model, prev);
+            daemon_log(&format!("[CORTEX] model {} unavailable — reverted to {}", model, prev));
+            speak(&format!("That model is not available. Back on {}.", prev), "");
+        }
+    }
+    result
+}
+
+fn ask_ollama_turn_inner(model: &str, prompt: &str, system: &str, max_tokens: u32, timeout_secs: u64) -> Option<String> {
     if is_opencode_model(model) {
         return ask_opencode_cli(model, prompt, system, max_tokens, timeout_secs);
     }
@@ -7084,7 +7193,7 @@ fn run_llm_prompt(stream_lock: &Arc<Mutex<UnixStream>>, prompt: &str, n_gen: usi
     let text = kernel_llm_generate(stream_lock, prompt, n_gen).unwrap_or_default();
     let say_text = sanitize_say(&format!("{} {}", prompt.trim(), text.trim()), 240);
     if !say_text.is_empty() {
-        let said = stig_send(stream_lock, &format!("say {}", say_text));
+        let said = stig_send(stream_lock, &say_wrap(&say_text));
         print!("{}", said);
     }
 }
@@ -8115,7 +8224,8 @@ fn main() {
             }
         }
 
-        let goal = line.trim();
+        let goal_owned = strip_ansi_escapes(line.trim());
+        let goal = goal_owned.as_str();
         if goal.is_empty() {
             continue;
         }
@@ -9451,11 +9561,12 @@ fn main() {
             for m in &cpp_models { if seen.insert(m.clone()) { locals.push(m.clone()); } }
             // AliceG4U may not appear in Ollama tags; ensure it's listed.
             if !seen.contains("AliceG4U:latest") { locals.push("AliceG4U:latest".to_string()); seen.insert("AliceG4U:latest".to_string()); }
+            let oc_free = opencode_free_only(&oc_models, &current_model);
             let mut oc: Vec<String> = Vec::new();
-            for m in &oc_models { if seen.insert(m.clone()) { oc.push(m.clone()); } }
+            for m in &oc_free { if seen.insert(m.clone()) { oc.push(m.clone()); } }
             println!("[BRIDGE] LOCAL models ({}):", locals.len());
             for m in &locals { println!("  {}", m); }
-            println!("[BRIDGE] OPENCODE models ({}):{}",
+            println!("[BRIDGE] OPENCODE models (free only, {}):{}",
                 oc.len(),
                 if cached_ok { "" } else { "  (stale cache)" });
             for m in &oc {
@@ -9503,6 +9614,11 @@ fn main() {
                 } else {
                     alias
                 };
+                if resolved != current_model {
+                    if let Ok(mut g) = PENDING_MODEL_PREV.lock() {
+                        *g = Some((current_model.clone(), resolved.clone()));
+                    }
+                }
                 current_model = resolved;
                 *CURRENT_CORTEX.lock().unwrap() = current_model.clone();
                 println!("[BRIDGE] Cortex switched to: {}", current_model);
@@ -9760,20 +9876,20 @@ fn main() {
                         daemon_log(&format!("[CORTEX] MUTATE rejected for non-visual typed goal; retrying as speech"));
                         let spoken_retry = retry_as_spoken(&current_model, &goal, &situation, "")
                             .unwrap_or_else(|| recovery_ladder(&stream_lock, &goal));
-                        clean_cmd = format!("say {}", spoken_retry.replace('\n', " "));
+                        clean_cmd = say_wrap(&spoken_retry);
                     }
                 } else {
                     if is_visual_request(&goal) && !intent.is_empty() && !LOOP_ACTIVE.load(Ordering::Relaxed) {
                         let _ = compile_mutation_intent(&intent, &stream_lock);
                     }
                     println!("[CORTEX] speech kept, MUTATE intent {} (visual={})", if is_visual_request(&goal) { "compiled" } else { "ignored" }, is_visual_request(&goal));
-                    clean_cmd = format!("say {}", strip_say_prefix(&speech_owned).replace('\n', " "));
+                    clean_cmd = say_wrap(&speech_owned);
                 }
             }
             if !clean_cmd.starts_with("say ") && !clean_cmd.starts_with("jit ") && !clean_cmd.starts_with("patch ") && !clean_cmd.starts_with("save ")
                 && !clean_cmd.starts_with("fly ") && clean_cmd != "fly"
                 && !clean_cmd.starts_with("draw ") && !clean_cmd.starts_with("canvas ") {
-                clean_cmd = format!("say {}", clean_cmd.replace('\n', " "));
+                clean_cmd = say_wrap(&clean_cmd);
             }
             // Echo guard: a `say` that just repeats the question is not an answer.
             // Answer from the room transcript or the HEAR sensor instead.
@@ -9822,7 +9938,7 @@ fn main() {
             // Filler is a failed turn, not an answer (see live_turn).
             if is_filler_reply(strip_say_prefix(&clean_cmd)) {
                 eprintln!("[CORTEX] filler reply suppressed ({:?}); recovery ladder", clean_cmd.chars().take(60).collect::<String>());
-                clean_cmd = format!("say {}", recovery_ladder(&stream_lock, &goal).replace('\n', " "));
+                clean_cmd = say_wrap(&recovery_ladder(&stream_lock, &goal));
             }
             // First-person law (typed path): a third-person spoken reply gets
             // one first-person retry, then the ladder.
@@ -9830,14 +9946,15 @@ fn main() {
                 if let Some(phrase) = third_person_violation(strip_say_prefix(&clean_cmd)) {
                     daemon_log(&format!("[STYLE] third-person reply: {}", phrase));
                     daemon_log(&format!("[STYLE] third-person reply: {}", phrase));
-                    clean_cmd = format!("say {}", third_person_retry(&current_model, &goal, &situation)
-                        .unwrap_or_else(|| recovery_ladder(&stream_lock, &goal)).replace('\n', " "));
+                    clean_cmd = say_wrap(&third_person_retry(&current_model, &goal, &situation)
+                        .unwrap_or_else(|| recovery_ladder(&stream_lock, &goal)));
                 }
             }
-            // Final guard: intent/machine tokens must never reach TTS.
-            if is_machine_token_reply(&normalize_spoken_candidate(strip_say_prefix(&clean_cmd))) {
+            // Final guard: shape gate — JSON/error text, machine tokens,
+            // and filler must never reach TTS.
+            if reply_shape_bad(&clean_cmd) {
                 daemon_log(&format!("[CORTEX] machine token suppressed before TTS: {:?}", clean_cmd.chars().take(60).collect::<String>()));
-                clean_cmd = format!("say {}", recovery_ladder(&stream_lock, &goal).replace('\n', " "));
+                clean_cmd = say_wrap(&recovery_ladder(&stream_lock, &goal));
             }
             println!("[CORTEX] ({:.2}s) -> {}", dt, clean_cmd);
             // Rust-only live pixel diagnostic: push timing/echo state to Ring-0.
@@ -10838,6 +10955,65 @@ mod listening_mode_tests {
     fn opencode_receipt_present() {
         let src = include_str!("temple_bridge.rs");
         assert!(src.contains("[CORTEX] model={} gen_ms={} out_chars={}"), "opencode path must print the cortex receipt");
+    }
+
+    #[test]
+    fn ansi_escapes_stripped_from_input() {
+        assert_eq!(strip_ansi_escapes("model x\x1b[D"), "model x");
+        assert_eq!(strip_ansi_escapes("a\x1b[31mred\x1b[0m plain"), "ared plain");
+        assert_eq!(strip_ansi_escapes("trailing\x1b"), "trailing");
+        assert_eq!(normalize_guess("an \x1b[Dapple"), "apple");
+    }
+
+    #[test]
+    fn say_wrap_strips_exactly_one_prefix() {
+        assert_eq!(say_wrap("say HELLO"), "say HELLO");
+        assert_eq!(say_wrap("HELLO"), "say HELLO");
+        assert_eq!(say_wrap("say say again"), "say say again");
+    }
+
+    #[test]
+    fn reply_shape_gate_table() {
+        assert!(reply_shape_bad("{\"type\":\"error\",\"error\":{\"message\":\"no route\"}}"));
+        assert!(reply_shape_bad("MUTATE: fly_x"));
+        assert!(reply_shape_bad("fly_circle_once"));
+        assert!(reply_shape_bad("hmm"));
+        assert!(reply_shape_bad(""));
+        assert!(!reply_shape_bad("Hello there friend"));
+        assert!(!reply_shape_bad("say Hello there friend"));
+    }
+
+    #[test]
+    fn opencode_error_event_parsing() {
+        let line = "{\"type\":\"error\",\"error\":{\"code\":\"provider.no-route\",\"message\":\"no route to model\"}}";
+        assert_eq!(opencode_error_message(line).as_deref(), Some("no route to model"));
+        assert_eq!(opencode_error_message("{\"type\":\"text\",\"text\":\"hi\"}"), None);
+        assert_eq!(opencode_error_message("plain text"), None);
+    }
+
+    #[test]
+    fn free_only_listing() {
+        let all = vec![
+            "opencode/mimo-v2.6-flash-free".to_string(),
+            "google/gemini-3-pro".to_string(),
+            "opencode/deepseek-v4.1-flash-free".to_string(),
+        ];
+        assert_eq!(opencode_free_only(&all, "AliceG4U:latest"),
+            vec!["opencode/mimo-v2.6-flash-free".to_string(), "opencode/deepseek-v4.1-flash-free".to_string()]);
+        assert_eq!(opencode_free_only(&all, "google/gemini-3-pro").len(), 3);
+    }
+
+    #[test]
+    fn model_switch_health_check() {
+        { let mut g = PENDING_MODEL_PREV.lock().unwrap(); *g = Some(("AliceG4U:latest".into(), "bad/model".into())); }
+        assert_eq!(take_failed_model_check("bad/model", true).as_deref(), Some("AliceG4U:latest"));
+        assert_eq!(take_failed_model_check("bad/model", true), None);
+        { let mut g = PENDING_MODEL_PREV.lock().unwrap(); *g = Some(("AliceG4U:latest".into(), "bad/model".into())); }
+        assert_eq!(take_failed_model_check("bad/model", false), None);
+        assert_eq!(take_failed_model_check("bad/model", true), None);
+        { let mut g = PENDING_MODEL_PREV.lock().unwrap(); *g = Some(("AliceG4U:latest".into(), "bad/model".into())); }
+        assert_eq!(take_failed_model_check("AliceG4U:latest", true), None);
+        { let mut g = PENDING_MODEL_PREV.lock().unwrap(); *g = None; }
     }
 
     #[test]
