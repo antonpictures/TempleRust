@@ -563,16 +563,22 @@ pub fn think(prompt: &str) {
     let made = forward(&ids[..n], MAX_OUT, &mut out);
     let text = core::str::from_utf8(&out[..made]).unwrap_or("?");
     console::clear_canvas();
-    console::draw_text(24, 24, "TINYLLM SWARM-REFLEX:", console::LIGHT_CYAN);
+    console::draw_text(24, console::TEXT_BAND_Y0, "TINYLLM SWARM-REFLEX:", console::LIGHT_CYAN);
     let mut line = 0usize;
     let mut i = 0usize;
     while i < made {
+        let y = console::TEXT_BAND_Y0 + 32 + line * console::LINE_PITCH_PX;
+        if y + 16 > console::TEXT_BAND_Y1 { break; }
         let end = (i + 64).min(made);
         let chunk = core::str::from_utf8(&out[i..end]).unwrap_or("?");
-        console::draw_text(24, 56 + line * 24, chunk, console::WHITE);
+        console::draw_text(24, y, chunk, console::WHITE);
         line += 1;
         i = end;
     }
+    // Same banner bookkeeping as `say` (clear_canvas above reset it):
+    // the next banner clears all these rows, and draw-text ops cannot
+    // overprint them meanwhile.
+    console::note_banner(console::TEXT_BAND_Y0 + 32 + line * console::LINE_PITCH_PX);
     serial::puts("[TINYLLM] tokens=");
     serial::put_hex(made as u64);
     serial::puts(" weights=");

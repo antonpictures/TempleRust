@@ -133,6 +133,59 @@ fn heartbeat_is_gone_from_the_frame_loop() {
 }
 
 #[test]
+fn reply_banners_clear_full_footprint_and_block_overprint() {
+    // A wrapped reply runs far below the old fixed 240px clear, so rows of
+    // the previous reply survived into the next banner. The footprint is
+    // now tracked, and free-form draw-text ops cannot land in it.
+    let console = fs::read_to_string(repo_root().join("src/console.rs")).unwrap();
+    for required in [
+        "static mut BANNER_BOTTOM: usize = TEXT_BAND_Y1;",
+        "pub fn note_banner(bottom: usize)",
+        "for y in TEXT_BAND_Y0..bottom",
+        "pub fn text_blocked_by_banner(y: usize)",
+        "fn banner_blocks_text(y: usize, bottom: usize, active: bool) -> bool",
+    ] {
+        assert!(console.contains(required), "console.rs missing banner tracking {:?}",
+            required);
+    }
+    let shell = fs::read_to_string(repo_root().join("src/shell.rs")).unwrap();
+    assert!(shell.contains("note_banner(row_y)"), "say handler must record its footprint");
+    assert!(shell.contains("text_blocked_by_banner(y)"), "draw text must respect the banner zone");
+    assert!(shell.contains("text dropped (banner zone)"), "dropped draw text must be logged");
+    assert!(shell.contains("row_y + 16 <= crate::console::TEXT_BAND_Y1"),
+        "say rows must be confined to the text band");
+    assert!(shell.contains("BODY_BAND_Y0 as i32 + half"),
+        "draw fractal must clamp its centre into the body band");
+    let llm = fs::read_to_string(repo_root().join("src/llm.rs")).unwrap();
+    assert!(llm.contains("note_banner(row_y)"), "llm banner must record its footprint");
+    assert!(llm.contains("TEXT_BAND_Y1"), "llm banner must stay in the text band");
+    let tiny = fs::read_to_string(repo_root().join("src/tinyllm.rs")).unwrap();
+    assert!(tiny.contains("note_banner("), "think banner must record its footprint");
+    assert!(tiny.contains("TEXT_BAND_Y1"), "think banner must stay in the text band");
+    // The predicate itself: above the footprint is blocked, at/below is free,
+    // and nothing is blocked without an active banner.
+    assert!(console.contains("active && y < bottom"), "banner zone predicate missing");
+}
+
+#[test]
+fn layout_bands_never_intersect() {
+    let console = fs::read_to_string(repo_root().join("src/console.rs")).unwrap();
+    let band = |name: &str| -> usize {
+        let needle = format!("pub const {}: usize = ", name);
+        let at = console.find(&needle).unwrap_or_else(|| panic!("{} missing", name)) + needle.len();
+        console[at..].split(';').next().unwrap().trim().parse().unwrap()
+    };
+    let (h0, h1) = (band("HEAD_BAND_Y0"), band("HEAD_BAND_Y1"));
+    let (t0, t1) = (band("TEXT_BAND_Y0"), band("TEXT_BAND_Y1"));
+    let (b0, b1) = (band("BODY_BAND_Y0"), band("BODY_BAND_Y1"));
+    assert_eq!((h0, h1), (8, 136));
+    assert_eq!((t0, t1), (144, 300));
+    assert_eq!((b0, b1), (308, 676));
+    assert!(h1 <= t0 && t1 <= b0, "bands overlap: head {}..{} text {}..{} body {}..{}",
+        h0, h1, t0, t1, b0, b1);
+}
+
+#[test]
 fn drawer_close_clears_the_border_rows() {
     let console = fs::read_to_string(repo_root().join("src/console.rs")).unwrap();
     let start = console.find("fn clear_bottom_strips()").expect("clear_bottom_strips missing");

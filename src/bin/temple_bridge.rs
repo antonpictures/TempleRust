@@ -1547,6 +1547,7 @@ fn alien_send_batch(stream_lock: &Arc<Mutex<UnixStream>>, ops: &[String]) -> boo
         if Instant::now() >= deadline { break; }
     }
     s.set_read_timeout(None).ok();
+    sync_fractal_from_kernel_output(&out);
     out.contains("holy> ")
 }
 
@@ -2019,14 +2020,36 @@ struct FractalState {
     hue: u8,
     seed: u32,
     turns: u32,
+    /// Shared head/body phase counter. The kernel creature's frame phase
+    /// is authoritative (mirrored from `[CREATURE]` receipts); locally it
+    /// ticks once per evolve so zoom still advances between receipts.
+    phase: u32,
 }
 
 const FRACTAL_KINDS: [&str; 7] = ["mandelbrot", "julia", "fern", "tree", "sierpinski", "koch", "dragon"];
 
+/// Body band on the 1264x684 canvas (mirrors console::BODY_BAND_*): the
+/// fractal is the creature's body, below the text band, never the head.
+const BODY_BAND_Y0: i32 = 308;
+const BODY_BAND_Y1: i32 = 676;
+
+/// Keep the fractal's sampled square inside the body band.
+fn clamp_fractal_to_body(st: &mut FractalState) {
+    st.scale = st.scale.clamp(32, BODY_BAND_Y1 - BODY_BAND_Y0);
+    let half = st.scale / 2;
+    st.cy = st.cy.clamp(BODY_BAND_Y0 + half, BODY_BAND_Y1 - half);
+}
+
+/// Zoom step per turn from the shared phase: 100 + (phase/64) % 5 percent,
+/// so the body's zoom breathes on the same counter as the head's sway.
+fn fractal_zoom_pct(phase: u32) -> i32 {
+    100 + ((phase / 64) % 5) as i32
+}
+
 static FRACTAL_STATE: Mutex<FractalState> = Mutex::new(FractalState {
-    // Start big: 3/4 of the short canvas edge (684 * 3/4 = 513); the tiny
-    // anchored creature no longer fights the picture for space.
-    kind: 0, cx: 632, cy: 342, scale: 513, iter: 32, hue: 9, seed: 0, turns: 0,
+    // Body band centre (492) at 3/4 of the band height (276); the head
+    // owns the top band, the text owns the middle.
+    kind: 0, cx: 632, cy: 492, scale: 276, iter: 32, hue: 9, seed: 0, turns: 0, phase: 0,
 });
 
 fn fractal_hash(seed: u32, reply: &str) -> u32 {
@@ -2040,17 +2063,21 @@ fn fractal_hash(seed: u32, reply: &str) -> u32 {
 fn evolve_fractal(st: &mut FractalState, reply: &str) {
     st.seed = fractal_hash(st.seed, reply);
     st.turns += 1;
+    st.phase = st.phase.wrapping_add(1);
     if st.turns % 6 == 0 {
         st.kind = (st.kind + 1) % FRACTAL_KINDS.len();
     }
     st.cx = (st.cx + ((st.seed >> 8) % 21) as i32 - 10).clamp(200, 1064);
-    st.cy = (st.cy + ((st.seed >> 16) % 13) as i32 - 6).clamp(150, 550);
-    st.scale = (st.scale * 103 / 100).min(684);
+    st.cy = st.cy + ((st.seed >> 16) % 13) as i32 - 6;
+    st.scale = st.scale * fractal_zoom_pct(st.phase) / 100;
     st.iter = (st.iter + 1).min(64);
     st.hue = 1 + (st.hue + 3) % 15;
+    clamp_fractal_to_body(st);
 }
 
 /// Fractal mark for this turn unless the turn already drew something.
+/// The trailing `creature set hue=` keeps the head coloured with the body:
+/// one hue, shared by both, in the same batch.
 fn turn_fractal_cmds_if_needed(reply: &str, has_draw_op: bool) -> Vec<String> {
     if has_draw_op { return Vec::new(); }
     let mut st = FRACTAL_STATE.lock().unwrap();
@@ -2058,7 +2085,171 @@ fn turn_fractal_cmds_if_needed(reply: &str, has_draw_op: bool) -> Vec<String> {
     vec![
         "draw fade 1".to_string(),
         format!("draw fractal {} {} {} {} {} {}", FRACTAL_KINDS[st.kind], st.cx, st.cy, st.scale, st.iter, st.hue),
+        format!("creature set hue={}", st.hue),
     ]
+}
+
+// ---- Instant fractal edits + talking mouth ----------------------------------
+// Explicit colour/zoom requests never reach the model: one COM1 batch
+// (fade + fractal) applies immediately. Unknown phrases fall through to
+// the cortex unchanged. The mouth moves on a synthetic envelope for the
+// utterance duration (one `creature talk <ms>` line) — movement while
+// talking, never a lip-sync claim.
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FractalFastEdit { Hue(u8), Bigger, Smaller, Next }
+
+fn fractal_color_idx(name: &str) -> Option<u8> {
+    Some(match name {
+        "blue" => 1, "green" => 2, "cyan" => 3, "red" => 4, "magenta" => 5,
+        "orange" => 6, "pink" => 12, "purple" => 13, "yellow" => 14, "white" => 15,
+        _ => return None,
+    })
+}
+
+/// Parse an explicit fractal edit ("make the fractal red", "zoom in",
+/// "next fractal", ...). Exact-phrase only, so ordinary chat mentioning
+/// red things falls through to the cortex.
+fn parse_fractal_fast_command(text: &str) -> Option<FractalFastEdit> {
+    let norm = text.trim().trim_end_matches(['.', '!', '?']).trim().to_lowercase();
+    let norm = norm.strip_prefix("please ").unwrap_or(&norm).trim();
+    match norm {
+        "zoom in" => return Some(FractalFastEdit::Bigger),
+        "zoom out" => return Some(FractalFastEdit::Smaller),
+        "next fractal" => return Some(FractalFastEdit::Next),
+        _ => {}
+    }
+    for prefix in ["make the fractal ", "make fractal ", "make it "] {
+        if let Some(rest) = norm.strip_prefix(prefix) {
+            let rest = rest.trim();
+            return match rest {
+                "bigger" => Some(FractalFastEdit::Bigger),
+                "smaller" => Some(FractalFastEdit::Smaller),
+                _ => fractal_color_idx(rest).map(FractalFastEdit::Hue),
+            };
+        }
+    }
+    None
+}
+
+fn apply_fractal_fast_edit(st: &mut FractalState, edit: FractalFastEdit) -> Vec<String> {
+    match edit {
+        FractalFastEdit::Hue(c) => st.hue = c.clamp(1, 15),
+        FractalFastEdit::Bigger => st.scale = (st.scale * 120 / 100).clamp(32, BODY_BAND_Y1 - BODY_BAND_Y0),
+        FractalFastEdit::Smaller => st.scale = (st.scale * 83 / 100).clamp(32, BODY_BAND_Y1 - BODY_BAND_Y0),
+        FractalFastEdit::Next => st.kind = (st.kind + 1) % FRACTAL_KINDS.len(),
+    }
+    st.turns += 1;
+    st.phase = st.phase.wrapping_add(1);
+    clamp_fractal_to_body(st);
+    vec![
+        "draw fade 1".to_string(),
+        format!("draw fractal {} {} {} {} {} {}", FRACTAL_KINDS[st.kind], st.cx, st.cy, st.scale, st.iter, st.hue),
+        format!("creature set hue={}", st.hue),
+    ]
+}
+
+/// `hue=N` token from a creature op, clamped to the fractal palette band.
+fn parse_hue_token(op: &str) -> Option<u8> {
+    for tok in op.split_whitespace() {
+        if let Some(v) = tok.strip_prefix("hue=") {
+            if let Ok(n) = v.parse::<u8>() { return Some(n.clamp(1, 15)); }
+        }
+    }
+    None
+}
+
+/// Vice-versa hue sync: a `creature set ... hue=N` op about to be sent to
+/// the kernel also sets the fractal body's hue, so they never disagree.
+fn sync_fractal_hue_from_op(op: &str) {
+    if let Some(h) = parse_hue_token(op) {
+        if let Ok(mut st) = FRACTAL_STATE.lock() { st.hue = h; }
+    }
+}
+
+/// Parse shared head/body state from kernel `[CREATURE]` receipts
+/// (`hue=`/`phase=` hex fields). Pure, so the sync is testable.
+fn parse_creature_receipt(out: &str) -> (Option<u8>, Option<u32>) {
+    let mut hue: Option<u64> = None;
+    let mut phase: Option<u64> = None;
+    for line in out.lines() {
+        if !line.contains("[CREATURE]") { continue; }
+        if hue.is_none() { hue = parse_hex_field(line, "hue"); }
+        if phase.is_none() { phase = parse_hex_field(line, "phase"); }
+    }
+    (hue.filter(|h| (1..=15).contains(h)).map(|h| h as u8),
+     phase.map(|p| p as u32))
+}
+
+/// Mirror shared head/body state from kernel receipts: direct kernel
+/// commands (`creature set hue=N` typed at holy>) move the fractal too,
+/// and the kernel frame phase drives the fractal zoom step. Called from
+/// every drain path.
+fn sync_fractal_from_kernel_output(out: &str) {
+    let (hue, phase) = parse_creature_receipt(out);
+    if hue.is_none() && phase.is_none() { return; }
+    if let Ok(mut st) = FRACTAL_STATE.lock() {
+        if let Some(h) = hue { st.hue = h; }
+        if let Some(p) = phase { st.phase = p; }
+    }
+}
+
+fn fast_fractal_say(edit: FractalFastEdit) -> &'static str {
+    match edit {
+        FractalFastEdit::Hue(1) => "Blue now.",
+        FractalFastEdit::Hue(2) => "Green now.",
+        FractalFastEdit::Hue(3) => "Cyan now.",
+        FractalFastEdit::Hue(4) => "Red now.",
+        FractalFastEdit::Hue(5) => "Magenta now.",
+        FractalFastEdit::Hue(6) => "Orange now.",
+        FractalFastEdit::Hue(12) => "Pink now.",
+        FractalFastEdit::Hue(13) => "Purple now.",
+        FractalFastEdit::Hue(14) => "Yellow now.",
+        FractalFastEdit::Hue(15) => "White now.",
+        FractalFastEdit::Hue(_) => "New color now.",
+        FractalFastEdit::Bigger => "Bigger now.",
+        FractalFastEdit::Smaller => "Smaller now.",
+        FractalFastEdit::Next => "Next fractal.",
+    }
+}
+
+/// Rough utterance length for talk windows / fallback voices (the exact
+/// wav-header duration is used when the synth succeeds).
+fn estimate_speech_ms(text: &str) -> i64 {
+    let words = text.split_whitespace().count() as i64;
+    (words * 380 + 1200 + 800).clamp(800, 15_000)
+}
+
+/// Open the kernel talking-mouth window for `ms` and reinstall the
+/// creature frame so the mouth actually animates during playback.
+fn creature_talk(stream_lock: &Arc<Mutex<UnixStream>>, ms: i64) {
+    if ms <= 0 { return; }
+    if let Ok(mut s) = stream_lock.lock() {
+        let _ = writeln!(s, "creature talk {}", ms);
+        let _ = s.flush();
+    }
+    push_creature_frame(stream_lock, CREATURE_FRAME);
+}
+
+/// Apply one fast edit end-to-end: fractal batch first, then the short
+/// say line (banner + mouth + optional voice). Returns the say line.
+fn fast_fractal_turn(stream_lock: &Arc<Mutex<UnixStream>>, edit: FractalFastEdit, speak_enabled: bool) -> String {
+    let line = fast_fractal_say(edit).to_string();
+    let (cmds, hue, size, kind) = {
+        let mut st = FRACTAL_STATE.lock().unwrap();
+        let cmds = apply_fractal_fast_edit(&mut st, edit);
+        (cmds, st.hue, st.scale, FRACTAL_KINDS[st.kind].to_string())
+    };
+    alien_send_batch(stream_lock, &cmds);
+    println!("[FAST] fractal hue={} size={} kind={}", hue, size, kind);
+    daemon_log(&format!("[FAST] fractal hue={} size={} kind={}", hue, size, kind));
+    if let Ok(mut s) = stream_lock.lock() {
+        let _ = writeln!(s, "{}", say_wrap(&line));
+        let _ = s.flush();
+    }
+    creature_talk(stream_lock, estimate_speech_ms(&line));
+    if speak_enabled { speak(&line, ""); }
+    line
 }
 
 fn probe_battery_percent() -> i64 {
@@ -3334,6 +3525,19 @@ fn command_stamp() -> String {
     )
 }
 
+/// Unconditional wall clock prepended to every cortex prompt (typed and
+/// live), e.g. `Mon 07 Dec 2026 16:43 EST` — every turn is time-aware, so
+/// "what did you do at what time" always has an answer in the transcript.
+fn now_stamp() -> String {
+    Command::new("date")
+        .arg("+%a %d %b %Y %H:%M %Z")
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "??:??".to_string())
+}
+
 /// Deflection categories. A hit means: answer from the table, never call the
 /// model. Wording below states a boundary; it never claims a feeling.
 fn deflect_reason(text: &str) -> Option<&'static str> {
@@ -4481,6 +4685,12 @@ fn live_turn(stream_lock: &Arc<Mutex<UnixStream>>, wav_path: &str, bonsai_line: 
         if speak_enabled { speak(&reply, ""); }
         return true;
     }
+    // Instant fractal edits before the cortex: colour/zoom/next applied
+    // locally in one COM1 batch; unknown phrases fall through unchanged.
+    if let Some(edit) = parse_fractal_fast_command(&transcript) {
+        fast_fractal_turn(stream_lock, edit, speak_enabled);
+        return true;
+    }
     if !transcript.trim().is_empty() {
         if let Ok(mut s) = stream_lock.lock() {
             let _ = writeln!(s, "fly mood alert");
@@ -4560,7 +4770,7 @@ fn live_turn(stream_lock: &Arc<Mutex<UnixStream>>, wav_path: &str, bonsai_line: 
     let _ = stig_send(stream_lock, &format!("creature set mood={}", mood));
     // An owner turn resets the quiet clock (social-reflex SoundAfterQuiet).
     LAST_LOUD_MS.store(now_millis(), Ordering::Relaxed);
-    let user_prompt = format!("{}\n{}\nHeard (Whisper transcript): {}", state, see_line, transcript);
+    let user_prompt = format!("NOW: {}\n{}\n{}\nHeard (Whisper transcript): {}", now_stamp(), state, see_line, transcript);
     let (turn_tokens, turn_timeout) = turn_limits(&transcript);
     let cortex_t0 = Instant::now();
     let Some(text) = ask_ollama_turn(&cortex, &user_prompt, &system, turn_tokens, turn_timeout) else {
@@ -4697,8 +4907,8 @@ fn live_turn(stream_lock: &Arc<Mutex<UnixStream>>, wav_path: &str, bonsai_line: 
             ops_sent = fractal_cmds.len();
         }
         let draw_ms = draw_t0.elapsed().as_millis();
-        println!("[LAT] cortex_ms={} first_op_ms={} draw_ms={} ops={}", cortex_ms, first_op_ms, draw_ms, ops_sent);
-        daemon_log(&format!("[LAT] cortex_ms={} first_op_ms={} draw_ms={} ops={}", cortex_ms, first_op_ms, draw_ms, ops_sent));
+        println!("[LAT] now={:?} cortex_ms={} first_op_ms={} draw_ms={} ops={}", now_stamp(), cortex_ms, first_op_ms, draw_ms, ops_sent);
+        daemon_log(&format!("[LAT] now={:?} cortex_ms={} first_op_ms={} draw_ms={} ops={}", now_stamp(), cortex_ms, first_op_ms, draw_ms, ops_sent));
     }
 
     // Bonsai trigger: if LFM3 indicates it lacks facts, trigger Bonsai web search
@@ -4845,6 +5055,9 @@ fn live_turn(stream_lock: &Arc<Mutex<UnixStream>>, wav_path: &str, bonsai_line: 
                 TTS_MUTE_UNTIL_MS.store(now_millis() + ms, Ordering::Relaxed);
                 let _ = std::fs::write("/tmp/temple_vocal.wav", &w);
                 daemon_log(&format!("[LIVE] wrote /tmp/temple_vocal.wav ({} bytes)", w.len()));
+                // Mouth moves for exactly this utterance: talk window +
+                // creature frame go out before playback starts.
+                creature_talk(stream_lock, ms);
                 let completed = play_cancellable(|| {
                     Command::new("afplay").arg("/tmp/temple_vocal.wav")
                         .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
@@ -4856,6 +5069,7 @@ fn live_turn(stream_lock: &Arc<Mutex<UnixStream>>, wav_path: &str, bonsai_line: 
                 }
             } else if !{
                 // Fallback to Samantha if WAV is invalid
+                creature_talk(stream_lock, estimate_speech_ms(&spoken));
                 note_tts_speaking(reply);
                 play_cancellable(|| {
                     Command::new("say").args(["-v", "Samantha", reply])
@@ -4867,6 +5081,7 @@ fn live_turn(stream_lock: &Arc<Mutex<UnixStream>>, wav_path: &str, bonsai_line: 
                 eprintln!("[BARGE] live-turn utterance interrupted");
             }
         } else if !{
+            creature_talk(stream_lock, estimate_speech_ms(&spoken));
             note_tts_speaking(reply);
             play_cancellable(|| {
                 Command::new("say").args(["-v", "Samantha", reply])
@@ -5927,16 +6142,20 @@ fn screen_mind_coords_sane(cmd: &str) -> bool {
         .all(|v| (-64..=4096).contains(&v))
 }
 
-/// Strict opcode parser: one INTENT line plus at most four OP: lines.
-/// Everything else (prose, markdown, say, host calls) is dropped on the floor.
-fn parse_screen_mind(resp: &str) -> (String, Vec<String>) {
+/// Strict opcode parser: one LOOK line (self-awareness: what is on the
+/// screen now), one INTENT line, plus at most four OP: lines. Everything
+/// else (prose, markdown, say, host calls) is dropped on the floor.
+fn parse_screen_mind(resp: &str) -> (String, String, Vec<String>) {
+    let mut look = String::new();
     let mut intent = String::new();
     let mut ops: Vec<String> = Vec::new();
     let mut creature_ops = 0usize;
     for raw in resp.lines() {
         let line = raw.trim().trim_matches('`').trim();
         let line = line.trim_start_matches(['-', '>', '*']).trim();
-        if let Some(rest) = line.strip_prefix("INTENT:") {
+        if let Some(rest) = line.strip_prefix("LOOK:") {
+            look = rest.trim().trim_matches('`').chars().take(80).collect();
+        } else if let Some(rest) = line.strip_prefix("INTENT:") {
             intent = rest.trim().trim_matches('`').chars().take(80).collect();
         } else if let Some(rest) = line.strip_prefix("OP:") {
             push_mind_op(&mut ops, &mut creature_ops, rest.trim().trim_matches('`').trim());
@@ -5945,7 +6164,7 @@ fn parse_screen_mind(resp: &str) -> (String, Vec<String>) {
             push_mind_op(&mut ops, &mut creature_ops, line);
         }
     }
-    (intent, ops)
+    (look, intent, ops)
 }
 
 /// One validated mind op: at most 4 per beat, at most one creature retune.
@@ -6043,7 +6262,7 @@ fn screen_mind_loop(stream_lock: Arc<Mutex<UnixStream>>) {
         last_goal = goal.clone();
         let hist: Vec<String> = history.iter().cloned().collect();
         let prompt = format!(
-            "You are the Bio Screen Creature growing on a 1264x684 canvas (x 8..1272, y 8..692, colors 0-15).\n{}\n             Canvas grid 25 (hex colors, rows separated by /): {}\n             Vitals: label={} motion={} light={} hue={} hear={} energy={} dwell_s={} absent_s={}\n             Goal: {}\nLast intent: {}\nYour last 10 ops:\n{}\n             Grow a coherent living form. Prefer one creature op to retune the living scene, then 0-3 small additive strokes. Output ONLY these lines, no prose:\n             INTENT: <at most 10 words>\n             OP: creature set kind=face|tunnel|reef|mandala hue=1..15 mood=calm|curious|alert|drowsy growth=1..8 speed=1..12\n             OP: draw line x1 y1 x2 y2 c\n             OP: draw circle cx cy r c\n             OP: draw rect x y w h c  (w and h are WIDTH and HEIGHT, not corners)\n             OP: draw fill x y c | OP: draw pixel x y c | OP: draw text x y \"msg\" c\n             OP: fly target x y | OP: fly mood calm|curious|alert|drowsy\n             OP: draw clear is rare - only to start a new form.",
+            "You are the Bio Screen Creature growing on a 1264x684 canvas (x 8..1272, y 8..692, colors 0-15). Layout: head band y8..136 (your face, top-centre), text band y144..300 (your spoken replies), body band y308..676 (your drawing ground - the fractal body lives there).\n{}\n             Canvas grid 25 (hex colors, rows separated by /): {}\n             Vitals: label={} motion={} light={} hue={} hear={} energy={} dwell_s={} absent_s={}\n             Goal: {}\nLast intent: {}\nYour last 10 ops:\n{}\n             Grow a coherent living form. The screen is your body. The canvas grid is what you look like right now. Edit the existing form by adding strokes. Never use `draw clear` unless the human explicitly asks to start over. Prefer one creature op to retune the living scene, then 0-3 small additive strokes. Output ONLY these lines, no prose:\n             LOOK: <what is on the screen now, at most 10 words>\n             INTENT: <at most 10 words>\n             OP: creature set kind=face|tunnel|reef|mandala hue=1..15 mood=calm|curious|alert|drowsy growth=1..8 speed=1..12\n             OP: draw line x1 y1 x2 y2 c\n             OP: draw circle cx cy r c\n             OP: draw rect x y w h c  (w and h are WIDTH and HEIGHT, not corners)\n             OP: draw fill x y c | OP: draw pixel x y c | OP: draw text x y \"msg\" c\n             OP: fly target x y | OP: fly mood calm|curious|alert|drowsy\n             OP: draw clear only when the human explicitly asks to start over.",
             SCREEN_MIND_BODY_SCHEMA,
              if grid.is_empty() { "(blank)".to_string() } else { grid.chars().take(1500).collect() },
             screen_mind_label(), motion, scratch[3], hue, hear, scratch[6],
@@ -6052,6 +6271,7 @@ fn screen_mind_loop(stream_lock: Arc<Mutex<UnixStream>>) {
             if prev_intent.is_empty() { "(none yet)".to_string() } else { prev_intent.clone() },
             if hist.is_empty() { "(none)".to_string() } else { hist.join("\n") },
         );
+        let prompt = format!("NOW: {}\n{}", now_stamp(), prompt);
         let payload = format!(
             "{{\"model\":\"{}\",\"prompt\":\"{}\",\"stream\":true,\"think\":false,\"keep_alive\":-1,\"options\":{{\"temperature\":0.65,\"num_predict\":140}}}}",
             json_escape(&model), json_escape(&prompt)
@@ -6064,6 +6284,7 @@ fn screen_mind_loop(stream_lock: Arc<Mutex<UnixStream>>) {
         let mut first_op_ms: Option<u128> = None;
         let mut full_text = String::new();
         let mut pending = String::new();
+        let mut look = String::new();
         let mut intent = String::new();
         let mut ops: Vec<String> = Vec::new();
         {
@@ -6078,11 +6299,17 @@ fn screen_mind_loop(stream_lock: Arc<Mutex<UnixStream>>) {
                 pending.push_str(&frag);
                 while let Some(nl) = pending.find('\n') {
                     let complete: String = pending.drain(..=nl).collect();
-                    let (i, parsed) = parse_screen_mind(&complete);
+                    let (lk, i, parsed) = parse_screen_mind(&complete);
+                    if !lk.is_empty() && lk != look {
+                        println!("[SCREEN] LOOK: {}", lk);
+                        daemon_log(&format!("[SCREEN] LOOK: {}", lk));
+                        look = lk;
+                    }
                     if !i.is_empty() { intent = i; }
                     let filter_from = if ops.iter().any(|o| o == "draw clear") { 0 } else { since_clear };
                     for op in screen_mind_filter_ops(parsed, filter_from) {
                         if first_op_ms.is_none() { first_op_ms = Some(t0.elapsed().as_millis()); }
+                        sync_fractal_hue_from_op(&op);
                         let out = stig_send(&stream_lock, &op);
                         daemon_log(out.trim());
                         history.push_back(op.clone());
@@ -6097,16 +6324,25 @@ fn screen_mind_loop(stream_lock: Arc<Mutex<UnixStream>>) {
         drop(_guard);
         // Flush the final partial line (the model often omits the last \n).
         if !pending.trim().is_empty() {
-            let (i, parsed) = parse_screen_mind(&pending);
+            let (lk, i, parsed) = parse_screen_mind(&pending);
+            if !lk.is_empty() && lk != look {
+                println!("[SCREEN] LOOK: {}", lk);
+                daemon_log(&format!("[SCREEN] LOOK: {}", lk));
+                look = lk;
+            }
             if !i.is_empty() { intent = i; }
             let filter_from = if ops.iter().any(|o| o == "draw clear") { 0 } else { since_clear };
             for op in screen_mind_filter_ops(parsed, filter_from) {
+                sync_fractal_hue_from_op(&op);
                 let out = stig_send(&stream_lock, &op);
                 daemon_log(out.trim());
                 history.push_back(op.clone());
                 while history.len() > 10 { history.pop_front(); }
                 ops.push(op);
             }
+        }
+        if look.is_empty() {
+            daemon_log("[SCREEN] LOOK missing from mind reply (required self-awareness line)");
         }
         if ops.iter().any(|o| o == "draw clear") { last_clear = Some(beat); }
         // A creature that changes nothing is not alive. Log why, then force a
@@ -6130,6 +6366,7 @@ fn screen_mind_loop(stream_lock: Arc<Mutex<UnixStream>>) {
                 moods[((h / 8) % 4) as usize], 1 + (h / 16) % 8, 1 + (h / 32) % 12
             );
             let _ = stig_send(&stream_lock, "creature on");
+            sync_fractal_hue_from_op(&cmd);
             let out = stig_send(&stream_lock, &cmd);
             daemon_log(out.trim());
             ops.push(cmd);
@@ -7758,6 +7995,7 @@ fn drain_socket(stream: &mut UnixStream) -> String {
         if out.contains("holy> ") { break; }
     }
     if out.contains("=== TEMPLE RUST") || out.contains("INFO : Framebuffer info") || out.contains("=== TEMPLE RUST 0.5") { REBOOT_SEEN.store(true, Ordering::Relaxed); }
+    sync_fractal_from_kernel_output(&out);
     out
 }
 
@@ -8734,6 +8972,13 @@ fn main() {
         let stamp = command_stamp();
         println!("{}", stamp);
         daemon_log(&stamp);
+
+        // Instant fractal edits: explicit colour/zoom/next requests are
+        // applied locally in one COM1 batch, never reaching the cortex.
+        if let Some(edit) = parse_fractal_fast_command(goal) {
+            fast_fractal_turn(&stream_lock, edit, speak_enabled);
+            continue;
+        }
 
         // listen loop: continuous microphone turns. The same command toggles.
         if goal_lower == "listen loop" {
@@ -10335,9 +10580,9 @@ fn main() {
             mem_context.push('\n');
         }
         let user_prompt = if mem_context.is_empty() {
-            format!("Situation: {}\nGoal: {}", situation, goal)
+            format!("NOW: {}\nSituation: {}\nGoal: {}", now_stamp(), situation, goal)
         } else {
-            format!("Situation: {}\nHISTORICAL MEMORY (not live microphone evidence):\n{}\nGoal: {}", situation, mem_context, goal)
+            format!("NOW: {}\nSituation: {}\nHISTORICAL MEMORY (not live microphone evidence):\n{}\nGoal: {}", now_stamp(), situation, mem_context, goal)
         };
 
         // Deflection is policy, not performance: an intimate, identity-baiting,
@@ -10582,8 +10827,8 @@ fn main() {
                     let draw_t0 = Instant::now();
                     alien_send_batch(&stream_lock, &fractal_cmds);
                     let draw_ms = draw_t0.elapsed().as_millis();
-                    println!("[LAT] cortex_ms={} first_op_ms={} draw_ms={} ops={}", cortex_ms, first_op_ms, draw_ms, fractal_cmds.len());
-                    daemon_log(&format!("[LAT] cortex_ms={} first_op_ms={} draw_ms={} ops={}", cortex_ms, first_op_ms, draw_ms, fractal_cmds.len()));
+                    println!("[LAT] now={:?} cortex_ms={} first_op_ms={} draw_ms={} ops={}", now_stamp(), cortex_ms, first_op_ms, draw_ms, fractal_cmds.len());
+                    daemon_log(&format!("[LAT] now={:?} cortex_ms={} first_op_ms={} draw_ms={} ops={}", now_stamp(), cortex_ms, first_op_ms, draw_ms, fractal_cmds.len()));
                 }
             }
             if speak_enabled && clean_cmd.starts_with("say ") {
@@ -10683,7 +10928,7 @@ mod screen_mind_tests {
             OP: draw pixel 640 360 14\n\
             some prose OP: draw pixel 1 2 3\n\
             ```\n";
-        let (intent, ops) = parse_screen_mind(resp);
+        let (_look, intent, ops) = parse_screen_mind(resp);
         assert_eq!(intent, "grow reef tendrils");
         assert_eq!(ops, vec![
             "draw line 8 8 1200 300 11".to_string(),
@@ -10697,7 +10942,7 @@ mod screen_mind_tests {
         for i in 0..6 {
             resp.push_str(&format!("OP: draw pixel {} {} 5\n", 10 + i, 10 + i));
         }
-        let (_intent, ops) = parse_screen_mind(&resp);
+        let (_look, _intent, ops) = parse_screen_mind(&resp);
         assert_eq!(ops.len(), 4);
     }
 
@@ -10952,7 +11197,7 @@ mod creature_op_tests {
     #[test]
     fn parse_caps_creature_ops_at_one_per_beat() {
         let resp = "INTENT: tune the reef\nOP: creature set kind=reef hue=10\nOP: creature set speed=8\nOP: draw circle 400 300 60 9";
-        let (intent, ops) = parse_screen_mind(resp);
+        let (_look, intent, ops) = parse_screen_mind(resp);
         assert_eq!(intent, "tune the reef");
         let creatures = ops.iter().filter(|o| o.starts_with("creature")).count();
         assert_eq!(creatures, 1, "two creature ops slipped through: {:?}", ops);
@@ -10962,7 +11207,7 @@ mod creature_op_tests {
     #[test]
     fn parse_drops_invalid_creature_ops() {
         let resp = "INTENT: x\nOP: creature set kind=dragon\nOP: creature set hue=99";
-        let (_, ops) = parse_screen_mind(resp);
+        let (_, _, ops) = parse_screen_mind(resp);
         assert!(ops.is_empty(), "invalid creature ops were kept: {:?}", ops);
     }
 }
@@ -11797,7 +12042,7 @@ mod listening_mode_tests {
 
     #[test]
     fn fractal_continuity_evolves_monotonically() {
-        let mut st = FractalState { kind: 0, cx: 632, cy: 342, scale: 320, iter: 32, hue: 9, seed: 0, turns: 0 };
+        let mut st = FractalState { kind: 0, cx: 632, cy: 342, scale: 320, iter: 32, hue: 9, seed: 0, turns: 0, phase: 0 };
         let mut prev_scale = st.scale;
         for i in 0..40 {
             evolve_fractal(&mut st, &format!("reply number {}", i));
@@ -11808,7 +12053,8 @@ mod listening_mode_tests {
             assert!((200..=1064).contains(&st.cx) && (150..=550).contains(&st.cy));
         }
         assert_eq!(st.iter, 64, "iterations cap at 64");
-        assert!(st.scale <= 684, "scale caps at the short canvas edge (684)");
+        assert!(st.scale <= 368, "scale caps at the body band height (368)");
+        assert!(st.cy - st.scale / 2 >= BODY_BAND_Y0, "fractal must stay out of the head band");
         assert!(st.turns == 40);
     }
 
@@ -11816,9 +12062,10 @@ mod listening_mode_tests {
     fn every_turn_draws_when_no_draw_op() {
         // Prose-only reply -> fade + fractal mark.
         let cmds = turn_fractal_cmds_if_needed("Hello, good to see you.", false);
-        assert_eq!(cmds.len(), 2);
+        assert_eq!(cmds.len(), 3);
         assert_eq!(cmds[0], "draw fade 1");
         assert!(cmds[1].starts_with("draw fractal "), "expected fractal op: {}", cmds[1]);
+        assert!(cmds[2].starts_with("creature set hue="), "head hue must sync with body: {}", cmds[2]);
         // Turn that already drew -> no fractal.
         assert!(turn_fractal_cmds_if_needed("draw circle 1 2 3 4", true).is_empty());
     }
@@ -11826,7 +12073,190 @@ mod listening_mode_tests {
     #[test]
     fn latency_receipt_present() {
         let src = include_str!("temple_bridge.rs");
-        assert!(src.contains("[LAT] cortex_ms={} first_op_ms={} draw_ms={} ops={}"), "LAT receipt missing");
+        assert!(src.contains("[LAT] now={:?} cortex_ms={} first_op_ms={} draw_ms={} ops={}"), "LAT receipt with clock missing");
+    }
+
+    #[test]
+    fn fast_fractal_parser_table() {
+        use FractalFastEdit::*;
+        for (phrase, want) in [
+            ("make the fractal red", Some(Hue(4))),
+            ("make the fractal green", Some(Hue(2))),
+            ("make the fractal blue", Some(Hue(1))),
+            ("make the fractal yellow", Some(Hue(14))),
+            ("make the fractal cyan", Some(Hue(3))),
+            ("make the fractal magenta", Some(Hue(5))),
+            ("make the fractal purple", Some(Hue(13))),
+            ("make the fractal orange", Some(Hue(6))),
+            ("make the fractal white", Some(Hue(15))),
+            ("make it pink", Some(Hue(12))),
+            ("make fractal red", Some(Hue(4))),
+            ("Make the fractal Red.", Some(Hue(4))),
+            ("please make the fractal red!", Some(Hue(4))),
+            ("make the fractal bigger", Some(Bigger)),
+            ("make it smaller", Some(Smaller)),
+            ("zoom in", Some(Bigger)),
+            ("zoom out", Some(Smaller)),
+            ("next fractal", Some(Next)),
+            ("Next fractal?", Some(Next)),
+        ] {
+            assert_eq!(parse_fractal_fast_command(phrase), want, "phrase {:?}", phrase);
+        }
+        for phrase in [
+            "draw a red circle", "make the fractal dance", "what color is the fractal",
+            "bigger", "", "make the fractal redder", "zoom into the picture",
+        ] {
+            assert_eq!(parse_fractal_fast_command(phrase), None, "phrase {:?} must fall through", phrase);
+        }
+    }
+
+    #[test]
+    fn fast_fractal_apply_mutates_state() {
+        let mut st = FractalState { kind: 0, cx: 632, cy: 492, scale: 276, iter: 32, hue: 9, seed: 0, turns: 0, phase: 0 };
+        let cmds = apply_fractal_fast_edit(&mut st, FractalFastEdit::Hue(4));
+        assert_eq!(st.hue, 4);
+        assert_eq!(cmds[0], "draw fade 1");
+        assert!(cmds[1].starts_with("draw fractal mandelbrot "), "got {}", cmds[1]);
+        assert!(cmds[1].ends_with(" 32 4"), "cmds must carry iter+hue: {}", cmds[1]);
+        assert_eq!(cmds[2], "creature set hue=4", "fast hue must sync the head too");
+        // Bigger grows x1.2 and clamps at the body band height.
+        apply_fractal_fast_edit(&mut st, FractalFastEdit::Bigger);
+        assert_eq!(st.scale, 331);
+        apply_fractal_fast_edit(&mut st, FractalFastEdit::Bigger);
+        assert_eq!(st.scale, 368, "scale must clamp at the body band (368)");
+        // Smaller shrinks but never below the 32px floor.
+        for _ in 0..30 { apply_fractal_fast_edit(&mut st, FractalFastEdit::Smaller); }
+        assert_eq!(st.scale, 32);
+        // Next rotates kinds with wraparound.
+        st.kind = FRACTAL_KINDS.len() - 1;
+        let cmds = apply_fractal_fast_edit(&mut st, FractalFastEdit::Next);
+        assert_eq!(st.kind, 0);
+        assert!(cmds[1].contains("mandelbrot"), "got {}", cmds[1]);
+        // Say lines are short, spoken, ASCII.
+        assert_eq!(fast_fractal_say(FractalFastEdit::Hue(4)), "Red now.");
+        assert_eq!(fast_fractal_say(FractalFastEdit::Bigger), "Bigger now.");
+        assert_eq!(fast_fractal_say(FractalFastEdit::Smaller), "Smaller now.");
+        assert_eq!(fast_fractal_say(FractalFastEdit::Next), "Next fractal.");
+    }
+
+    #[test]
+    fn screen_mind_prompt_edits_without_clearing() {
+        let src = include_str!("temple_bridge.rs");
+        assert!(src.contains("The screen is your body."), "screen-as-body rule missing");
+        assert!(src.contains("The canvas grid is what you look like right now."), "grid-as-self rule missing");
+        assert!(src.contains("Edit the existing form by adding strokes."), "edit-don't-clear rule missing");
+        assert!(src.contains("Never use `draw clear` unless the human explicitly asks to start over."),
+            "unasked-clear ban missing");
+    }
+
+    #[test]
+    fn talking_mouth_wired_and_fast_path_logged() {
+        let src = include_str!("temple_bridge.rs");
+        assert!(src.contains("fn creature_talk("), "creature_talk helper missing");
+        assert!(src.contains("creature talk {}"), "talk COM1 line missing");
+        assert!(src.contains("creature_talk(stream_lock, ms)"), "live_turn must open the talk window with the wav duration");
+        assert!(src.contains("creature_talk(stream_lock, estimate_speech_ms(&spoken))"),
+            "fallback voices must also move the mouth");
+        assert!(src.contains("[FAST] fractal hue={} size={} kind={}"), "FAST receipt missing");
+        assert!(src.contains("parse_fractal_fast_command(&transcript)"), "live fast-path missing");
+        assert!(src.contains("parse_fractal_fast_command(goal)"), "typed fast-path missing");
+        // Duration estimate grows with the words and stays bounded.
+        let short = estimate_speech_ms("Red now.");
+        let long = estimate_speech_ms("this is a considerably longer sentence that keeps going");
+        assert!(short >= 800 && short < long && long <= 15_000, "estimate {} / {}", short, long);
+    }
+
+    #[test]
+    fn body_band_clamp_keeps_fractal_out_of_head_band() {
+        // Bands: head 8..136, text 144..300, body 308..676 — disjoint.
+        assert!(136 <= 144 && 300 <= BODY_BAND_Y0 && BODY_BAND_Y0 == 308 && BODY_BAND_Y1 == 676);
+        let mut st = FractalState { kind: 0, cx: 632, cy: 100, scale: 900, iter: 32, hue: 9, seed: 0, turns: 0, phase: 0 };
+        clamp_fractal_to_body(&mut st);
+        assert_eq!(st.scale, 368, "scale caps at body band height");
+        assert_eq!(st.cy, 492, "full-band fractal centres in the band");
+        assert!(st.cy - st.scale / 2 >= BODY_BAND_Y0);
+        st.scale = 100;
+        st.cy = 0;
+        clamp_fractal_to_body(&mut st);
+        assert_eq!(st.cy, 358);
+        assert!(st.cy - st.scale / 2 >= BODY_BAND_Y0, "top edge above body band");
+        st.cy = 10_000;
+        clamp_fractal_to_body(&mut st);
+        assert!(st.cy + st.scale / 2 <= BODY_BAND_Y1, "bottom edge below body band");
+    }
+
+    #[test]
+    fn hue_sync_both_directions_parse() {
+        // Op -> fractal hue.
+        assert_eq!(parse_hue_token("creature set kind=reef hue=10"), Some(10));
+        assert_eq!(parse_hue_token("creature set speed=8"), None);
+        assert_eq!(parse_hue_token("creature set hue=0"), Some(1), "hue clamps into the visible band");
+        assert_eq!(parse_hue_token("draw circle 1 2 3 4"), None);
+        // Kernel receipt -> (hue, phase).
+        let (hue, phase) = parse_creature_receipt("[CREATURE] set applied=1 kind=face hue=e phase=2a\r\n");
+        assert_eq!(hue, Some(14));
+        assert_eq!(phase, Some(42));
+        let (hue, phase) = parse_creature_receipt("[CREATURE] on=1 kind=face hue=4 phase=0 mood=calm\r\n");
+        assert_eq!((hue, phase), (Some(4), Some(0)));
+        let (hue, phase) = parse_creature_receipt("holy> ");
+        assert_eq!((hue, phase), (None, None));
+        let (hue, _) = parse_creature_receipt("[SAY] hue=9 phase=9 not a creature receipt");
+        assert_eq!(hue, None, "non-creature lines must not sync");
+        // Turn cmds carry the same hue to the head (fractal -> creature).
+        let cmds = turn_fractal_cmds_if_needed("sync check", false);
+        let body_hue = cmds[1].rsplit(' ').next().unwrap();
+        assert_eq!(cmds[2], format!("creature set hue={}", body_hue));
+    }
+
+    #[test]
+    fn fractal_zoom_step_derives_from_shared_phase() {
+        assert_eq!(fractal_zoom_pct(0), 100);
+        assert_eq!(fractal_zoom_pct(63), 100);
+        assert_eq!(fractal_zoom_pct(64), 101);
+        assert_eq!(fractal_zoom_pct(320), 100, "320/64=5 wraps the %5 band");
+        assert_eq!(fractal_zoom_pct(384), 101);
+        for p in 0..10_000u32 { assert!((100..=104).contains(&fractal_zoom_pct(p))); }
+        // Evolve at a phase in the 101% bucket actually zooms.
+        let mut st = FractalState { kind: 0, cx: 632, cy: 492, scale: 200, iter: 32, hue: 9, seed: 0, turns: 0, phase: 383 };
+        evolve_fractal(&mut st, "zoom check");
+        assert_eq!(st.phase, 384);
+        assert_eq!(st.scale, 202, "101% zoom step must grow the body");
+    }
+
+    #[test]
+    fn look_line_parsed_and_required_before_intent() {
+        let (look, intent, ops) = parse_screen_mind("LOOK: reef tendrils over dark ground\nINTENT: grow more\nOP: draw pixel 10 10 5");
+        assert_eq!(look, "reef tendrils over dark ground");
+        assert_eq!(intent, "grow more");
+        assert_eq!(ops.len(), 1);
+        let (look, _, _) = parse_screen_mind("INTENT: no look here\nOP: draw pixel 1 1 5");
+        assert!(look.is_empty(), "missing LOOK must stay empty (loop logs it)");
+        // Prompt contract: LOOK required, before INTENT, in the mind prompt.
+        let src = include_str!("temple_bridge.rs");
+        let seg = &src[src.find("Bio Screen Creature growing").expect("mind prompt")..];
+        let seg = &seg[..seg.find("OP: creature set").expect("op list")];
+        let look_at = seg.find("LOOK:").expect("LOOK line in prompt");
+        let intent_at = seg.find("INTENT:").expect("INTENT line in prompt");
+        assert!(look_at < intent_at, "LOOK must come before INTENT");
+        assert!(src.contains("[SCREEN] LOOK: {}"), "LOOK must be logged");
+    }
+
+    #[test]
+    fn now_stamp_unconditional_in_typed_and_live_prompts() {
+        let s = now_stamp();
+        assert!(s.len() >= 5 && !s.contains('\n'), "now_stamp {:?} must be one line", s);
+        let src = include_str!("temple_bridge.rs");
+        // Typed: NOW prepended to the user prompt, not gated on time words.
+        let typed = &src[src.find("let user_prompt = if mem_context").expect("typed prompt")..];
+        let typed = &typed[..typed.find("ask_ollama_turn(&current_model").expect("typed cortex call")];
+        assert!(typed.contains("NOW: {}"), "typed prompt must carry NOW unconditionally");
+        // Live: NOW prepended inside live_turn, plus the conditional GROUND TRUTH stays.
+        let live_start = src.find("fn live_turn(").expect("live_turn");
+        let live = &src[live_start..live_start + 60_000];
+        assert!(live.contains("NOW: {}"), "live prompt must carry NOW unconditionally");
+        assert!(src.contains("GROUND TRUTH (answer with these exact values)"),
+            "the exact-values time block for time questions must stay");
+        assert!(src.contains("fn now_stamp()"), "now_stamp helper missing");
     }
 
     #[test]

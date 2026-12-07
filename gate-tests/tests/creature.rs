@@ -63,6 +63,7 @@ pub mod stigmergy {
     pub static FACE_ON: AtomicBool = AtomicBool::new(false);
     pub static FACE_X: AtomicI32 = AtomicI32::new(0);
     pub static FACE_Y: AtomicI32 = AtomicI32::new(0);
+    pub static REPLY: AtomicBool = AtomicBool::new(false);
     pub fn face_pos() -> Option<(i32, i32)> {
         if FACE_ON.load(Ordering::Relaxed) {
             Some((FACE_X.load(Ordering::Relaxed), FACE_Y.load(Ordering::Relaxed)))
@@ -70,6 +71,12 @@ pub mod stigmergy {
             None
         }
     }
+    pub fn reply_active() -> bool { REPLY.load(Ordering::Relaxed) }
+}
+
+pub mod shell {
+    /// Gate tick source is frozen at 0: talk windows are measured from 0.
+    pub fn tick_count() -> u64 { 0 }
 }
 
 #[path = "../../src/trig.rs"]
@@ -81,19 +88,53 @@ mod creature;
 static LOCK: Mutex<()> = Mutex::new(());
 static _UNUSED: AtomicI32 = AtomicI32::new(0);
 
-fn fresh(kind: &str) -> std::sync::MutexGuard<'static, ()> {
-    let g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+thread_local! {
+    static FRESH_DEPTH: std::cell::Cell<u32> = std::cell::Cell::new(0);
+}
+
+/// Reentrant suite guard: nested `fresh()` calls on the same thread bump
+/// the depth instead of re-locking the non-reentrant LOCK. (A double
+/// `fresh()` without an intervening drop deadlocked the whole suite for
+/// 22 minutes once — this shape can never hang again.) The real mutex is
+/// released only when the outermost guard drops.
+pub struct FreshGuard {
+    held: Option<std::sync::MutexGuard<'static, ()>>,
+}
+
+impl Drop for FreshGuard {
+    fn drop(&mut self) {
+        FRESH_DEPTH.with(|d| {
+            let n = d.get().saturating_sub(1);
+            d.set(n);
+            if n == 0 {
+                drop(self.held.take());
+            }
+        });
+    }
+}
+
+fn fresh(kind: &str) -> FreshGuard {
+    let held = FRESH_DEPTH.with(|d| {
+        if d.get() > 0 {
+            d.set(d.get() + 1);
+            None
+        } else {
+            d.set(1);
+            Some(LOCK.lock().unwrap_or_else(|e| e.into_inner()))
+        }
+    });
     creature::exec("creature reset");
     creature::exec("creature set kind=face hue=14 mood=curious growth=3 speed=4");
     creature::exec(&format!("creature set kind={}", kind));
     mouse::X.store(0, Ordering::Relaxed);
     mouse::Y.store(0, Ordering::Relaxed);
     stigmergy::FACE_ON.store(false, Ordering::Relaxed);
+    stigmergy::REPLY.store(false, Ordering::Relaxed);
     jit::SCRATCH5.store(0, Ordering::Relaxed);
     jit::SCRATCH2.store(0, Ordering::Relaxed);
     console::reset();
     creature::exec("creature on");
-    g
+    FreshGuard { held }
 }
 
 fn run(n: usize) {
@@ -230,11 +271,35 @@ fn wandering_face_blit_covers_previous_bounds() {
 
 #[test]
 fn wander_stays_on_screen() {
-    // Wander is corner-box drift now: ±20 x / ±10 y around the anchor.
+    // Sway around the anchor: ±20 x / ±6 y (the tc head-band sway).
     for phase in (0u16..4000).step_by(37) {
         let (wx, wy) = creature::wander(phase);
         assert!(wx.abs() <= 20, "wander x {} out of range", wx);
-        assert!(wy.abs() <= 10, "wander y {} out of range", wy);
+        assert!(wy.abs() <= 6, "wander y {} out of range", wy);
+    }
+}
+
+#[test]
+fn top_centre_anchor_is_default_and_stays_in_head_band() {
+    let _g = fresh("face");
+    assert_eq!(creature::anchor(), 4, "default anchor must be top-centre (tc)");
+    // Anchor command round-trip (serial stub discards output; state is the proof).
+    assert!(creature::exec("creature anchor br"));
+    assert_eq!(creature::anchor(), 0);
+    assert!(creature::exec("creature anchor tc"));
+    assert_eq!(creature::anchor(), 4);
+    // Visual extent at tc: socket top cy-19, mouth bottom cy+58 (cy+43 + max
+    // talking height 15). Both must stay inside the head band y 8..136.
+    for phase in (0u16..4000).step_by(53) {
+        let (wx, wy) = creature::wander(phase);
+        let (cx, cy) = creature::anchor_centre(4, wx, wy);
+        assert!(cy - 19 >= 8, "phase {}: socket top {} above head band", phase, cy - 19);
+        assert!(cy + 58 <= 136, "phase {}: mouth bottom {} below head band", phase, cy + 58);
+        assert!((612..=652).contains(&cx), "phase {}: cx {} off-centre sway", phase, cx);
+    }
+    for &(wx, wy) in &[(20, 6), (-20, -6), (20, -6), (-20, 6)] {
+        let (cx, cy) = creature::anchor_centre(4, wx, wy);
+        assert!(cy - 19 >= 8 && cy + 58 <= 136, "extreme sway ({},{}) -> ({},{})", wx, wy, cx, cy);
     }
 }
 
@@ -374,6 +439,77 @@ fn saccade_is_small_and_moves() {
     assert!(a.0.abs() <= 2 && a.1.abs() <= 1, "saccade too large: {:?}", a);
     assert_ne!(creature::saccade(0), creature::saccade(45), "saccade never moves");
     assert_eq!(creature::saccade(0), creature::saccade(0), "saccade must be deterministic");
+}
+
+#[test]
+fn talk_window_drives_mouth_deterministically_and_expires() {
+    let _g = fresh("face");
+    // Pure envelope: deterministic, varies with phase, inside face bounds.
+    assert_eq!(creature::talk_mouth(10, 7), creature::talk_mouth(10, 7));
+    let mut halves = std::collections::HashSet::new();
+    for phase in (0u16..400).step_by(3) {
+        let (half, height) = creature::talk_mouth(phase, 7);
+        assert!((30..=50).contains(&half), "talk half-width {} out of 30..=50", half);
+        assert!((4..=15).contains(&height), "talk height {} out of 4..=15", height);
+        halves.insert(half);
+    }
+    assert!(halves.len() > 4, "talk envelope must move, only {} widths sampled", halves.len());
+    // Expiry predicate: open strictly before the deadline, closed at/after.
+    assert!(creature::talk_active(5, 10));
+    assert!(!creature::talk_active(10, 10), "window must expire at its deadline");
+    assert!(!creature::talk_active(11, 10));
+    // The command surface: talk <ms> opens the window, talk 0 closes it.
+    assert!(!creature::talking(), "fresh creature must not be talking");
+    assert!(creature::exec("creature talk 1600"));
+    assert!(creature::talking(), "talk 1600 must open the window");
+    assert!(creature::exec("creature talk 0"));
+    assert!(!creature::talking(), "talk 0 must expire immediately");
+}
+
+#[test]
+fn reply_active_fallback_animates_mouth() {
+    // Pure fallback envelope: gentle oscillation inside mouth bounds.
+    let mut halves = std::collections::HashSet::new();
+    for phase in (0u16..600).step_by(7) {
+        let (half, height) = creature::reply_mouth(phase);
+        assert!((15..=50).contains(&half), "reply half-width {} out of bounds", half);
+        assert!((4..=12).contains(&height), "reply height {} out of bounds", height);
+        halves.insert(half);
+    }
+    assert!(halves.len() > 3, "reply fallback must animate, only {} widths", halves.len());
+    // Rendered: reply-active frames differ from idle and stay deterministic.
+    let g = fresh("face");
+    run(60);
+    let idle = console::BLIT_HASH.load(Ordering::Relaxed);
+    drop(g);
+    let _g = fresh("face");
+    stigmergy::REPLY.store(true, Ordering::Relaxed);
+    run(60);
+    let a = console::BLIT_HASH.load(Ordering::Relaxed);
+    assert_ne!(a, idle, "reply-active fallback must change the mouth");
+    drop(_g);
+    let _g2 = fresh("face");
+    stigmergy::REPLY.store(true, Ordering::Relaxed);
+    run(60);
+    assert_eq!(a, console::BLIT_HASH.load(Ordering::Relaxed), "fallback render must be deterministic");
+}
+
+#[test]
+fn talk_code_is_pure_and_present() {
+    let src = include_str!("../../src/creature.rs");
+    for banned in ["f32", "f64", "alloc", "rdtsc"] {
+        assert!(!src.contains(banned), "creature.rs must stay integer-only, found {:?}", banned);
+    }
+    for required in [
+        "static mut TALK_UNTIL: u64 = 0;",
+        "static mut TALK_SEED: u32 = 0;",
+        "pub fn talk_mouth(phase: u16, seed: u32) -> (i32, i32)",
+        "pub fn reply_mouth(phase: u16) -> (i32, i32)",
+        "pub fn talk_active(now: u64, until: u64) -> bool",
+        "strip_prefix(\"talk \")",
+    ] {
+        assert!(src.contains(required), "creature.rs missing talk surface {:?}", required);
+    }
 }
 
 #[test]

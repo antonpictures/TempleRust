@@ -969,14 +969,14 @@ fn exec(line: &str) {
             crate::stigmergy::set_reply_active(true);
             crate::hooks::clear_frame();
             crate::console::clear_banner();
-            crate::console::draw_text(24, 24, "RING-0 REPLY:", crate::console::LIGHT_CYAN);
+            crate::console::draw_text(24, crate::console::TEXT_BAND_Y0, "RING-0 REPLY:", crate::console::LIGHT_CYAN);
             // Wrap to the full canvas width. No allocation.
             // CELL_W_PX = 8 * GLYPH_SCALE = 16 px per char; reserve 24 px margin.
             let max_chars = (crate::console::canvas_width().saturating_sub(24 + 8)) / crate::console::CELL_W_PX;
             let max_chars = if max_chars < 8 { 8 } else { max_chars };
-            let mut row_y = 56usize;
+            let mut row_y = crate::console::TEXT_BAND_Y0 + 32;
             let mut start = 0usize;
-            while start < msg.len() && row_y < 680 {
+            while start < msg.len() && row_y + 16 <= crate::console::TEXT_BAND_Y1 {
                 // Find the byte end of at most max_chars chars.
                 let mut end = start;
                 let mut count = 0usize;
@@ -1001,6 +1001,9 @@ fn exec(line: &str) {
                 while start < msg.len() && msg.as_bytes()[start] == b' ' { start += 1; }
                 if break_at == start { start += 1; } // safety against infinite loop
             }
+            // Record the footprint (clamped to the text band) so draw-text
+            // ops cannot land on this text while the banner is up.
+            crate::console::note_banner(row_y);
             console::puts(msg);
             console::puts("\n");
             serial::puts("[SAY] ");
@@ -1696,8 +1699,16 @@ fn exec(line: &str) {
                         let color_str = after[q1+1+q2+1..].trim();
                         let c = color_str.parse::<u8>().unwrap_or(15).min(15);
                         if let Ok(s) = core::str::from_utf8(&buf[..len]) {
-                            console::draw_text(x, y, s, console::palette(c));
-                            console::puts("draw: text ok\n");
+                            // Never overprint a reply banner: free-form text
+                            // (e.g. screen-mind labels) waits below it or
+                            // after the next canvas clear.
+                            if crate::console::text_blocked_by_banner(y) {
+                                serial::puts("[CANVAS] text dropped (banner zone)\n");
+                                console::puts("draw: text dropped (banner)\n");
+                            } else {
+                                console::draw_text(x, y, s, console::palette(c));
+                                console::puts("draw: text ok\n");
+                            }
                         } else {
                             console::puts("draw: text bad utf8\n");
                         }
@@ -1712,11 +1723,14 @@ fn exec(line: &str) {
                 let kind = it.next().unwrap_or("");
                 let cx = it.next().and_then(|t| t.parse::<i32>().ok()).unwrap_or(632)
                     .clamp(8, crate::console::canvas_width().saturating_sub(8) as i32);
-                let cy = it.next().and_then(|t| t.parse::<i32>().ok()).unwrap_or(342)
-                    .clamp(8, crate::console::canvas_bottom_px() as i32);
+                let cy_raw = it.next().and_then(|t| t.parse::<i32>().ok()).unwrap_or(492);
                 let raw_size = it.next().and_then(|t| t.parse::<i32>().ok()).unwrap_or(0);
-                let max_size = (crate::console::canvas_width().min(crate::console::canvas_bottom_px())) as i32;
-                let size = if raw_size == 0 { 512.min(max_size.max(32)) } else { raw_size.clamp(32, max_size.max(32)) };
+                // Body band only: the fractal is the creature's body, below
+                // the text band — it can never reach the head band.
+                let body_h = (crate::console::BODY_BAND_Y1 - crate::console::BODY_BAND_Y0) as i32;
+                let size = if raw_size == 0 { 276.min(body_h) } else { raw_size.clamp(32, body_h) };
+                let half = size / 2;
+                let cy = cy_raw.clamp(crate::console::BODY_BAND_Y0 as i32 + half, crate::console::BODY_BAND_Y1 as i32 - half);
                 let depth = it.next().and_then(|t| t.parse::<u32>().ok()).unwrap_or(32);
                 let c = it.next().and_then(|t| t.parse::<u8>().ok()).map(|v| v.min(15)).unwrap_or(9);
                 crate::fractal::draw_fractal(kind, cx, cy, size, depth, c);

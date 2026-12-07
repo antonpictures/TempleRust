@@ -9,9 +9,13 @@ pub mod console {
     pub struct Color(pub u8, pub u8, pub u8);
     pub const WHITE: Color = Color(255, 255, 255);
     pub const LIGHT_CYAN: Color = Color(85, 255, 255);
+    pub const TEXT_BAND_Y0: usize = 144;
+    pub const TEXT_BAND_Y1: usize = 300;
+    pub const LINE_PITCH_PX: usize = 20;
     pub fn clear_canvas() {}
     pub fn puts(_s: &str) {}
     pub fn draw_text(_x: usize, _y: usize, _t: &str, _c: Color) {}
+    pub fn note_banner(_bottom: usize) {}
 }
 pub mod serial {
     pub fn puts(_s: &str) {}

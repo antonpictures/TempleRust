@@ -40,6 +40,13 @@ static mut CANVAS: [u8; W * H] = [0; W * H];
 // Bounding box touched by the current frame: [x0, y0, x1, y1), exclusive end.
 static mut BOUNDS: [usize; 4] = [W, H, 0, 0];
 
+/// Talking-mouth window (shell ticks): while `tick_count() < TALK_UNTIL`
+/// the mouth animates a synthetic envelope for the utterance duration.
+/// One COM1 line per utterance (`creature talk <ms>`) — no phonemes, no
+/// per-frame traffic, and no claim of lip-sync.
+static mut TALK_UNTIL: u64 = 0;
+static mut TALK_SEED: u32 = 0;
+
 struct Creature {
     on: bool,
     kind: u8,
@@ -75,7 +82,7 @@ static mut C: Creature = Creature {
     motion: 0,
     dirty: [0; 4],
     has_dirty: false,
-    anchor: 0,
+    anchor: 4, // top-centre default: head band, centred over the body
 };
 
 fn reset_bounds() {
@@ -153,6 +160,15 @@ fn rect(x: i32, y: i32, w: i32, h: i32, c: u8) {
     line(x + w, y, x + w, y + h, c);
 }
 
+/// Filled rectangle (the talking mouth opening).
+fn fill_rect(x: i32, y: i32, w: i32, h: i32, c: u8) {
+    let mut yy = y;
+    while yy <= y + h {
+        line(x, yy, x + w, yy, c);
+        yy += 1;
+    }
+}
+
 // ---- scenes ---------------------------------------------------------------/// Move `cur` toward `target` by at most `GAZE_EASE`. Pure, so the easing can
 /// be tested without a camera.
 pub fn ease_toward(cur: i16, target: i16) -> i16 {
@@ -177,7 +193,7 @@ pub fn saccade(phase: u16) -> (i32, i32) {
 /// edge, not a portrait in the middle). Pure function of phase.
 pub fn wander(phase: u16) -> (i32, i32) {
     let wx = (sin_q8((phase / 24) as i32) * 20) >> 8;
-    let wy = (cos_q8((phase / 31) as i32) * 10) >> 8;
+    let wy = (cos_q8((phase / 31) as i32) * 6) >> 8;
     (wx, wy)
 }
 
@@ -189,6 +205,7 @@ pub fn anchor_centre(anchor: u8, wx: i32, wy: i32) -> (i32, i32) {
         1 => (84, H as i32 - 84),
         2 => (W as i32 - 84, 84),
         3 => (84, 84),
+        4 => (W as i32 / 2, 72), // top-centre: the head band (y 8..136)
         _ => (W as i32 - 84, H as i32 - 84),
     };
     ((bx + wx).clamp(62, W as i32 - 62), (by + wy).clamp(62, H as i32 - 62))
@@ -202,6 +219,33 @@ pub fn face_colours(hue: u8, phase: u16) -> (u8, u8, u8, u8) {
     let iris = 1 + (hi + 10) % 15;
     let mouth = 1 + (hi + 8) % 15;
     (hi, right, iris, mouth)
+}
+
+/// Is a talk window open at tick `now`? Pure, so expiry is testable.
+pub fn talk_active(now: u64, until: u64) -> bool { now < until }
+
+/// Mouth geometry while talking: (half-width, height), deterministic in
+/// `phase`/`seed`. Full width follows the brief envelope 60..149, clamped
+/// to this one-third face's mouth maximum half-width of 50; height 4..15.
+pub fn talk_mouth(phase: u16, seed: u32) -> (i32, i32) {
+    let width = 60 + ((phase as u32 * 11 + seed) % 90);
+    let half = ((width / 2) as i32).clamp(15, 50);
+    let height = 4 + ((phase as u32 * 7 + seed) % 12) as i32;
+    (half, height)
+}
+
+/// Gentle fallback envelope for `say`-only paths (no explicit talk window)
+/// while a reply is active: a slow ~3s oscillation, small amplitude.
+pub fn reply_mouth(phase: u16) -> (i32, i32) {
+    let s = sin_q8((phase / 6) as i32);
+    let half = 32 + ((s * 10) >> 8);
+    let height = 7 + ((s * 3) >> 8);
+    (half.clamp(15, 50), height.clamp(4, 12))
+}
+
+/// True while an explicit `creature talk <ms>` window is open.
+pub fn talking() -> bool {
+    talk_active(crate::shell::tick_count(), unsafe { TALK_UNTIL })
 }
 
 fn scene_face(phase: u16) {
@@ -237,12 +281,26 @@ fn scene_face(phase: u16) {
         fill_circle(cx - ex + px, cy + ey + py, 3, 15);
         fill_circle(cx + ex + px, cy + ey + py, 3, 15);
     }
-    // Mouth width tracks HEAR: louder room, wider mouth. Half-width
-    // 15..50 at this scale.
+    // Mouth: while talking (explicit window, or the 3s reply-active
+    // fallback) it opens and closes on a synthetic envelope — honest
+    // movement for the utterance's duration, not lip-sync. Otherwise the
+    // idle mouth tracks HEAR: louder room, wider mouth. Half-width 15..50.
     let hear = unsafe { C.hear }.clamp(0, 100) as i32;
-    let mw = (15 + hear * 35 / 100).min(50);
+    let (mw, mh, filled) = if talking() {
+        let (w, h) = talk_mouth(phase, unsafe { TALK_SEED });
+        (w, h, true)
+    } else if crate::stigmergy::reply_active() {
+        let (w, h) = reply_mouth(phase);
+        (w, h, true)
+    } else {
+        ((15 + hear * 35 / 100).min(50), 7, false)
+    };
     let my = cy + 43;
-    rect(cx - mw, my, mw * 2, 7, mouth_c);
+    if filled {
+        fill_rect(cx - mw, my, mw * 2, mh, mouth_c);
+    } else {
+        rect(cx - mw, my, mw * 2, mh, mouth_c);
+    }
 }
 
 fn scene_tunnel(phase: u16) {
@@ -461,7 +519,9 @@ pub fn reset() {
         C.last_mouse = [0; 2];
         C.hear = 0;
         C.motion = 0;
-        C.anchor = 0;
+        C.anchor = 4;
+        TALK_UNTIL = 0;
+        TALK_SEED = 0;
     }
 }
 
@@ -476,6 +536,9 @@ pub fn set_on(on: bool) {
 }
 
 pub fn is_on() -> bool { unsafe { C.on } }
+
+/// Current anchor corner (0=br 1=bl 2=tr 3=tl 4=tc). 4 is the default.
+pub fn anchor() -> u8 { unsafe { C.anchor } }
 
 /// (on, kind, hue, mood, growth, speed, phase, hear, motion)
 pub fn state() -> (bool, u8, u8, u8, i16, i16, u16, i16, i16) {
@@ -545,10 +608,12 @@ fn print_status() {
     crate::serial::put_hex(unsafe { C.anchor } as u64);
     crate::serial::puts(" motion=");
     crate::serial::put_hex(motion.max(0) as u64);
+    crate::serial::puts(" talk=");
+    crate::serial::put_hex(unsafe { TALK_UNTIL });
     crate::serial::puts("\r\n");
 }
 
-/// `creature on|off|status|anchor br|bl|tr|tl` and
+/// `creature on|off|status|anchor br|bl|tr|tl|tc|talk <ms>` and
 /// `creature set kind=face hue=9 mood=curious ...`
 pub fn exec(line: &str) -> bool {
     let line = line.split('#').next().unwrap_or(line).trim();
@@ -557,11 +622,25 @@ pub fn exec(line: &str) -> bool {
     if rest == "on" { set_on(true); crate::serial::puts("[CREATURE] on\r\n"); return true; }
     if rest == "off" { set_on(false); crate::serial::puts("[CREATURE] off\r\n"); return true; }
     if rest == "reset" { reset(); crate::serial::puts("[CREATURE] reset\r\n"); return true; }
+    if let Some(ms_s) = rest.strip_prefix("talk ") {
+        // Synthetic talking window: ~16ms per shell tick. One line per
+        // utterance; the mouth envelope is computed in-kernel per frame.
+        let ms: u64 = ms_s.trim().parse().unwrap_or(0);
+        unsafe {
+            TALK_UNTIL = crate::shell::tick_count().saturating_add(ms / 16);
+            TALK_SEED = (ms as u32).wrapping_mul(0x9E37_79B1) ^ ((ms as u32) << 7);
+        }
+        crate::serial::puts("[CREATURE] talk ms=");
+        crate::serial::put_hex(ms);
+        crate::serial::puts("\r\n");
+        return true;
+    }
     if let Some(name) = rest.strip_prefix("anchor ") {
         let a = match name.trim() {
             "bl" => 1,
             "tr" => 2,
             "tl" => 3,
+            "tc" => 4,
             _ => 0,
         };
         unsafe { C.anchor = a; }
@@ -594,6 +673,12 @@ pub fn exec(line: &str) -> bool {
         crate::serial::put_hex(applied as u64);
         crate::serial::puts(" kind=");
         crate::serial::puts(kind_name(unsafe { C.kind }));
+        // Shared head/body state: the bridge mirrors hue+phase from this
+        // receipt so the fractal body zooms/colours with the head.
+        crate::serial::puts(" hue=");
+        crate::serial::put_hex(unsafe { C.hue } as u64);
+        crate::serial::puts(" phase=");
+        crate::serial::put_hex(unsafe { C.phase } as u64);
         crate::serial::puts("\r\n");
         return true;
     }

@@ -188,12 +188,12 @@ fn draw_llm_text(text: &str) {
     crate::stigmergy::set_reply_active(true);
     crate::hooks::clear_frame();
     crate::console::clear_banner();
-    crate::console::draw_text(24, 24, "LLM:", crate::console::LIGHT_CYAN);
+    crate::console::draw_text(24, crate::console::TEXT_BAND_Y0, "LLM:", crate::console::LIGHT_CYAN);
     let max_chars = (crate::console::canvas_width().saturating_sub(24 + 8)) / crate::console::CELL_W_PX;
     let max_chars = if max_chars < 8 { 8 } else { max_chars };
-    let mut row_y = 56usize;
+    let mut row_y = crate::console::TEXT_BAND_Y0 + 32;
     let mut start = 0usize;
-    while start < text.len() && row_y < 680 {
+    while start < text.len() && row_y + 16 <= crate::console::TEXT_BAND_Y1 {
         let mut end = start;
         let mut count = 0usize;
         for (off, ch) in text[start..].char_indices() {
@@ -216,6 +216,9 @@ fn draw_llm_text(text: &str) {
         while start < text.len() && text.as_bytes()[start] == b' ' { start += 1; }
         if break_at == start { start += 1; }
     }
+    // Same footprint bookkeeping as `say`: next banner clears all these
+    // rows, and draw-text ops cannot overprint them meanwhile.
+    crate::console::note_banner(row_y);
 }
 
 fn print_status() {

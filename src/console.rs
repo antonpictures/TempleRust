@@ -47,6 +47,15 @@ struct FbConsole {
 
 static mut CONSOLE: Option<FbConsole> = None;
 
+/// Bottom pixel row of the last reply banner (header + wrapped rows).
+/// `clear_banner` erases the whole previous footprint; the old fixed
+/// 240px clear left rows of a long reply behind to collide with the next.
+static mut BANNER_BOTTOM: usize = TEXT_BAND_Y1;
+/// True between a banner draw (`say`/`llm`/`think`) and the next canvas
+/// clear. While active, `draw text` ops landing in the banner zone are
+/// dropped in the shell so free-form text can never overprint a reply.
+static mut BANNER_ACTIVE: bool = false;
+
 pub const SPLIT_X: usize = 832;
 
 /// Glyph render scale (2 => 16x16 blocks from 8x8 bitmap font).
@@ -57,6 +66,16 @@ pub const ROW_GAP_PX: usize = 4;
 pub const LINE_PITCH_PX: usize = font::HEIGHT * GLYPH_SCALE + ROW_GAP_PX;
 /// Character cell width in pixels.
 pub const CELL_W_PX: usize = font::WIDTH * GLYPH_SCALE;
+/// Layout bands on the 1264x684 canvas (zero overlap by construction):
+/// head (creature face) on top, reply text in the middle, fractal body
+/// below the text. The dock sits under all of it and is untouched.
+pub const HEAD_BAND_Y0: usize = 8;
+pub const HEAD_BAND_Y1: usize = 136;
+pub const TEXT_BAND_Y0: usize = 144;
+pub const TEXT_BAND_Y1: usize = 300;
+pub const BODY_BAND_Y0: usize = 308;
+pub const BODY_BAND_Y1: usize = 676;
+
 /// Terminal drawer height in text rows (hidden by default).
 pub const DRAWER_ROWS: usize = 12;
 /// Always-visible bottom dock height in text rows.
@@ -398,6 +417,9 @@ pub fn clear_right() {
 }
 
 pub fn clear_left_canvas() {
+    // A full canvas clear ends any banner: its zone no longer exists, so
+    // later draw-text ops (e.g. calibrate's countdown) are free to draw.
+    unsafe { BANNER_ACTIVE = false; BANNER_BOTTOM = TEXT_BAND_Y1; }
     let bottom = canvas_bottom();
     with_console(|c| {
         for y in 8..bottom.saturating_sub(8) {
@@ -407,10 +429,33 @@ pub fn clear_left_canvas() {
     draw_left_border();
 }
 
-/// Clear only the top banner region (for say/reply) so drawings below survive.
+pub fn banner_bottom() -> usize { unsafe { BANNER_BOTTOM } }
+pub fn banner_active() -> bool { unsafe { BANNER_ACTIVE } }
+
+/// Record the footprint of the banner just drawn (`bottom` = next free row
+/// below it), clamped to the text band. Free-form `draw text` ops are kept
+/// out of the zone meanwhile.
+pub fn note_banner(bottom: usize) {
+    unsafe { BANNER_BOTTOM = bottom.clamp(TEXT_BAND_Y0, TEXT_BAND_Y1); BANNER_ACTIVE = true; }
+}
+
+/// Pure zone test: banner text spans the full canvas width from y=8 to
+/// `bottom`, so any later text starting above `bottom` would overprint it.
+fn banner_blocks_text(y: usize, bottom: usize, active: bool) -> bool {
+    active && y < bottom
+}
+
+pub fn text_blocked_by_banner(y: usize) -> bool {
+    banner_blocks_text(y, banner_bottom(), banner_active())
+}
+
+/// Clear the text band (144..300) before a reply banner. The banner never
+/// enters the head band above it, and the body band below keeps its
+/// drawing: reply text is confined to its own band by construction.
 pub fn clear_banner() {
     with_console(|c| {
-        for y in 8..240usize {
+        let bottom = TEXT_BAND_Y1.min(c.height.saturating_sub(8));
+        for y in TEXT_BAND_Y0..bottom {
             for x in 8..c.width.saturating_sub(8) { c.put_pixel(x, y, BLACK); }
         }
     });
@@ -879,6 +924,36 @@ mod layout_tests {
         assert_eq!(DRAWER_ROWS, 12);
         assert_eq!(DOCK_ROWS, 1);
         assert_eq!(DRAWER_ROWS * LINE_PITCH_PX, 12 * LINE_PITCH_PX);
+    }
+
+    #[test]
+    fn banner_zone_blocks_text_above_bottom() {
+        assert!(banner_blocks_text(8, 240, true));
+        assert!(banner_blocks_text(239, 240, true));
+        assert!(!banner_blocks_text(240, 240, true), "text at/below the footprint is free");
+        assert!(!banner_blocks_text(8, 240, false), "no active banner, no block");
+        assert!(!banner_blocks_text(0, 0, false));
+    }
+
+    #[test]
+    fn layout_bands_never_intersect() {
+        assert!(HEAD_BAND_Y1 <= TEXT_BAND_Y0, "head band must end above the text band");
+        assert!(TEXT_BAND_Y1 <= BODY_BAND_Y0, "text band must end above the body band");
+        assert_eq!((HEAD_BAND_Y0, HEAD_BAND_Y1), (8, 136));
+        assert_eq!((TEXT_BAND_Y0, TEXT_BAND_Y1), (144, 300));
+        assert_eq!((BODY_BAND_Y0, BODY_BAND_Y1), (308, 676));
+    }
+
+    #[test]
+    fn banners_track_and_clear_their_full_footprint() {
+        let src = include_str!("console.rs");
+        assert!(src.contains("for y in TEXT_BAND_Y0..bottom"),
+            "clear_banner must erase only the text band, never the head band");
+        let shell = include_str!("shell.rs");
+        assert!(shell.contains("note_banner(row_y)"), "say handler must record its footprint");
+        assert!(shell.contains("text_blocked_by_banner"), "draw text must respect the banner zone");
+        assert!(include_str!("llm.rs").contains("note_banner(row_y)"), "llm banner must record its footprint");
+        assert!(include_str!("tinyllm.rs").contains("note_banner("), "think banner must record its footprint");
     }
 
     #[test]
