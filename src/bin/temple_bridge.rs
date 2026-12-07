@@ -1794,6 +1794,10 @@ static LAST_FACE_VEC: Mutex<Option<Vec<i32>>> = Mutex::new(None);
 /// Bumped every time LAST_FACE_VEC is refreshed, so enrollment can wait for a
 /// fresh frame instead of racing the sense daemon on the camera.
 static LAST_FACE_GEN: AtomicI64 = AtomicI64::new(0);
+/// Latest parsed face reply: (label 1=OWNER 2=STRANGER 3=FRIEND 0=other,
+/// dist=d1, d2, lock, ts_ms). Updated by log_face_dist on every reply;
+/// `calibrate face` taps this instead of generating its own camera traffic.
+static LAST_FACE_SAMPLE: Mutex<Option<(u8, i32, i32, i32, i64)>> = Mutex::new(None);
 
 // Bonsai bridge line: (text, expiry_ms). Injected into LFM3's system prompt
 // for exactly one turn, then cleared. Mirrors Sifta's bridgeContext/nudge.
@@ -2317,12 +2321,146 @@ fn log_face_dist(out: &str) {
     let d1 = parse_hex_i32(out, "dist=").unwrap_or(-1);
     let d2 = parse_hex_i32(out, "d2=").unwrap_or(-1);
     let locked = parse_hex_i32(out, "lock=").unwrap_or(0);
+    let label_num = match label { "OWNER" => 1, "STRANGER" => 2, "FRIEND" => 3, _ => 0 };
+    if let Ok(mut slot) = LAST_FACE_SAMPLE.lock() {
+        *slot = Some((label_num, d1, d2, locked, now_millis()));
+    }
     let confident = d1 >= 0 && d1 <= 2200 && (d2 < 0 || d2.saturating_sub(d1) >= 350);
     let line = format!("{} {} {} {} {} {}\n", now_millis(), label, d1, d2, confident as u8, locked);
     let path = sifta_log_dir().join("face-dist.log");
     if let Some(parent) = path.parent() { let _ = fs::create_dir_all(parent); }
     if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&path) {
         let _ = f.write_all(line.as_bytes());
+    }
+}
+
+// ---- Guided face calibration (`calibrate face`) ----------------------------
+// Pure statistics first: nearest-rank percentiles over d1 samples.
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FaceStats {
+    count: usize,
+    min: i64,
+    p5: i64,
+    p50: i64,
+    p95: i64,
+    max: i64,
+}
+
+/// Nearest-rank percentile on an ascending-sorted, non-empty slice.
+fn percentile_nearest_rank(sorted: &[i64], pct: f64) -> i64 {
+    debug_assert!(!sorted.is_empty());
+    let rank = (pct / 100.0 * sorted.len() as f64).ceil() as usize;
+    let idx = rank.saturating_sub(1).min(sorted.len() - 1);
+    sorted[idx]
+}
+
+fn face_stats(samples: &[i64]) -> Option<FaceStats> {
+    if samples.is_empty() { return None; }
+    let mut s = samples.to_vec();
+    s.sort_unstable();
+    Some(FaceStats {
+        count: s.len(),
+        min: s[0],
+        p5: percentile_nearest_rank(&s, 5.0),
+        p50: percentile_nearest_rank(&s, 50.0),
+        p95: percentile_nearest_rank(&s, 95.0),
+        max: s[s.len() - 1],
+    })
+}
+
+/// Midpoint of the owner/stranger overlap zone, clamped to a sane band.
+fn recommended_face_threshold(owner_p95: i64, stranger_p5: i64) -> i64 {
+    ((owner_p95 + stranger_p5) / 2).clamp(1200, 4000)
+}
+
+/// Hold band sits one notch above the worst owner frame seen.
+fn recommended_owner_hold(owner_max: i64) -> i64 {
+    owner_max + owner_max / 10
+}
+
+/// (FACE_THRESHOLD, OWNER_HOLD_DIST). None when either set is empty: a
+/// one-sided distribution cannot justify moving the constants.
+fn face_recommendation(owner: &[i64], stranger: &[i64]) -> Option<(i64, i64)> {
+    let o = face_stats(owner)?;
+    let s = face_stats(stranger)?;
+    Some((recommended_face_threshold(o.p95, s.p5), recommended_owner_hold(o.max)))
+}
+
+fn face_stats_line(name: &str, samples: &[i64]) -> String {
+    match face_stats(samples) {
+        Some(st) => format!(
+            "[CALIBRATE] {} n={} min={} p5={} p50={} p95={} max={}",
+            name, st.count, st.min, st.p5, st.p50, st.p95, st.max
+        ),
+        None => format!("[CALIBRATE] {} n=0 (no samples)", name),
+    }
+}
+
+/// Collect d1 samples for one label over a timed window from the existing
+/// face stream (LAST_FACE_SAMPLE, refreshed by the sense daemon ~every 3 s).
+fn collect_face_window(want_label: u8, secs: u64) -> Vec<i64> {
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    let mut seen_ts = i64::MIN;
+    let mut out: Vec<i64> = Vec::new();
+    let mut next_tick = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if let Some((label, dist, _d2, _lock, ts)) = *LAST_FACE_SAMPLE.lock().unwrap() {
+            if ts != seen_ts {
+                seen_ts = ts;
+                if label == want_label && dist >= 0 {
+                    out.push(dist as i64);
+                }
+            }
+        }
+        let now = Instant::now();
+        if now >= next_tick && now < deadline {
+            let left = (deadline - now).as_secs();
+            println!("[CALIBRATE] ...{}s left (n={})", left, out.len());
+            next_tick = now + Duration::from_secs(5);
+        }
+        thread::sleep(Duration::from_millis(250));
+    }
+    out
+}
+
+/// `calibrate face`: 20 s owner window + 20 s stranger window, then stats
+/// and a recommendation. Changes no constant; appends the run (samples
+/// included) to ~/.sifta-logs/face-calibration.txt for the record.
+fn calibrate_face() {
+    println!("[CALIBRATE] face calibration — window 1/2: look at the camera for 20s…");
+    daemon_log("[CALIBRATE] face window 1/2 owner");
+    let owner = collect_face_window(1, 20);
+    println!("[CALIBRATE] window 2/2 — look away / let the TV play for 20s…");
+    daemon_log("[CALIBRATE] face window 2/2 stranger");
+    let stranger = collect_face_window(2, 20);
+
+    println!("{}", face_stats_line("owner", &owner));
+    println!("{}", face_stats_line("stranger", &stranger));
+
+    let rec_line = match face_recommendation(&owner, &stranger) {
+        Some((thr, hold)) => {
+            println!("[CALIBRATE] RECOMMENDED FACE_THRESHOLD={} (midpoint of owner p95 and stranger p5, clamped 1200..4000)", thr);
+            println!("[CALIBRATE] RECOMMENDED OWNER_HOLD_DIST={} (owner max +10%)", hold);
+            println!("[CALIBRATE] constants NOT changed — apply by hand in stigmergy.rs after reviewing the samples");
+            format!("recommended FACE_THRESHOLD={} OWNER_HOLD_DIST={} (constants unchanged)", thr, hold)
+        }
+        None => {
+            println!("[CALIBRATE] insufficient samples (owner n={}, stranger n={}) — keeping FACE_THRESHOLD=2200; look at the camera in window 1 and away/TV in window 2", owner.len(), stranger.len());
+            "no recommendation (insufficient samples); keeping FACE_THRESHOLD=2200".to_string()
+        }
+    };
+    daemon_log(&format!("[CALIBRATE] owner n={} stranger n={} -> {}", owner.len(), stranger.len(), rec_line));
+
+    let path = sifta_log_dir().join("face-calibration.txt");
+    if let Some(parent) = path.parent() { let _ = fs::create_dir_all(parent); }
+    let block = format!(
+        "== {} calibrate face ==\nowner n={} samples={:?}\nstranger n={} samples={:?}\n{}\n\n",
+        now_millis(), owner.len(), owner, stranger.len(), stranger, rec_line
+    );
+    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = f.write_all(block.as_bytes());
+        println!("[CALIBRATE] appended to {}", path.display());
     }
 }
 
@@ -7047,6 +7185,13 @@ fn main() {
             }
             continue;
         }
+        // calibrate face: 40 s guided owner/stranger d1 measurement.
+        // Blocks this loop for the two windows; typed lines queue on the
+        // stdin channel meanwhile.
+        if goal_lower == "calibrate face" {
+            calibrate_face();
+            continue;
+        }
         // transcribe <file.wav>... [say]: file(s) -> whisper -> text only.
         // A tool, not a turn: transcripts are printed (and optionally spoken),
         // never fed to the cortex.
@@ -8879,5 +9024,49 @@ mod mutate_policy_tests {
         // Multi-byte first character must not panic the byte-slice check.
         assert_eq!(strip_say_prefix("éclair please"), "éclair please");
         assert_eq!(strip_say_prefix("say say again"), "say again");
+    }
+}
+
+#[cfg(test)]
+mod calibrate_face_tests {
+    use super::*;
+
+    #[test]
+    fn face_stats_on_synthetic_owner_set() {
+        let owner = [300, 500, 700, 900, 1100, 1300, 1500, 1700, 1900];
+        let st = face_stats(&owner).expect("non-empty");
+        assert_eq!(st.count, 9);
+        assert_eq!(st.min, 300);
+        assert_eq!(st.p5, 300);
+        assert_eq!(st.p50, 1100);
+        assert_eq!(st.p95, 1900);
+        assert_eq!(st.max, 1900);
+        assert_eq!(face_stats(&[]), None);
+    }
+
+    #[test]
+    fn recommendation_midpoint_clamps_and_hold() {
+        let owner = [300, 500, 700, 900, 1100, 1300, 1500, 1700, 1900];
+        let stranger = [3100, 3300, 3500, 3700, 3900, 4100];
+        // owner p95=1900, stranger p5=3100 -> midpoint 2500; hold 1900+190.
+        assert_eq!(face_recommendation(&owner, &stranger), Some((2500, 2090)));
+        // Clamp band ends.
+        assert_eq!(recommended_face_threshold(100, 200), 1200);
+        assert_eq!(recommended_face_threshold(5000, 6000), 4000);
+        assert_eq!(recommended_owner_hold(2000), 2200);
+    }
+
+    #[test]
+    fn recommendation_requires_both_sets() {
+        assert_eq!(face_recommendation(&[300, 400], &[]), None);
+        assert_eq!(face_recommendation(&[], &[3000, 4000]), None);
+        assert_eq!(face_recommendation(&[], &[]), None);
+    }
+
+    #[test]
+    fn percentile_edges() {
+        assert_eq!(percentile_nearest_rank(&[42], 50.0), 42);
+        assert_eq!(percentile_nearest_rank(&[10, 20], 95.0), 20);
+        assert_eq!(percentile_nearest_rank(&[10, 20], 5.0), 10);
     }
 }

@@ -10,7 +10,7 @@
     "PLAN.md": "9955348825dfb01d293511f6633bc08d38584773d02f5d850832ba478f3dbe71",
     "README.md": "e56af5e1753bcb2b9ff464d69a12094d4685c60bc136ffb98f14e19a94b9fae3",
     "RELEASE-MANIFEST-M1.json": "240562fd9226cd5c387b58fc594f474d02c7e6adbacc81d319283e93d0fb21a2",
-    "REPRODUCE.md": "231cc2d74aa2529ce1a43c84f1007b8ab35182549b12cf99ba5d06ee24f21cd0",
+    "REPRODUCE.md": "36a37721981c00a95876d1d863ea78af84f806c992ee625bb693c5598949276a",
     "RUST-MAP.md": "1f352206342357cac7bb5d2b7f1a950095aa856209e9976de4fe453178e4e068",
     "SECURITY.md": "9ae2331a5fc359493be3496855ea785d10df76a69dbe4d98b1f08e1f0afc6d7b",
     "docs/ARCHITECTURE.md": "0a0b6485454a6e5fe2e1e716ad40ab9169598ecf8c620ef89df45388ae047b98",
@@ -41,7 +41,7 @@
     "gate-tests/src/lib.rs": "c539f0380dc8d12ebce7e7897c222ad45015b4ce5bc7303dd7dc341b2f76f14c",
     "gate-tests/tests/cycles_determinism.rs": "41a5e16658cb82ce661d7bf2f9148788fe7054dbfd4d6bfd644f12d6be698ffb",
     "gate-tests/tests/fullscreen.rs": "8d840b1ea2d0d2aa706118af034b15aa06f9c3eddf9edfbb36d2f8c921877077",
-    "gate-tests/tests/gate_integrity.rs": "94b89d3c6946316d28a7203011037c8c7708b3a81b4d5fc340f81a42d5bd1acc",
+    "gate-tests/tests/gate_integrity.rs": "0854885453599d1642adac23a3e6e88aa8ce10d730dad5fb32c67dfc5a5992e9",
     "gate-tests/tests/handoff.rs": "b2ea9b386bdfe7d13cf8c685c8e39e54206c2e9581fcc0ebe502d90a3a86e11a",
     "gate-tests/tests/heldout_leak.rs": "7ad4f08b1e5e1d48a17d317f55ab1ad8926163bd88a2dce2becc68bbcaeaaa07",
     "gate-tests/tests/oracle_bank.rs": "bb9777119945eb830edd98529d20325e37c066628ccb2c31c2f5c82e5e407e10",
@@ -73,7 +73,7 @@
     "src/bin/retina_face.rs": "affeb34f30b00f87aef2ba148b039a837236492e514e5bef0057312a59271d37",
     "src/bin/run_llm_loop.rs": "41c6e069f77f0dbfc2e77dc812c8d854b9f32ee9cb8e46cebd7850675f0bf427",
     "src/bin/sense_bridge.rs": "9ff5d4cea08355c5ae1bd425e50a38f06c2b4570ae757ac6ad928c0f1f3fddca",
-    "src/bin/temple_bridge.rs": "8529ba09fbb978d30a1e7676f97ae08d829c222a9437ed832bddfb5c707b6a85",
+    "src/bin/temple_bridge.rs": "bf6578b3453dd86a2c5037228de52eca076f21958015ff4c26f69c98f66f6422",
     "src/bin/test_reflex.rs": "677ab165b134721c7482b58be54302bdebf4c23746744a153775b017f7a5a87e",
     "src/bin/voiceprint_cli.rs": "0e6e717d37b94b06101db7e9e3964372f0adae9e5a493da0fe7ebaf718b60c92",
     "src/bin/web_search.rs": "d3a926e6f074150ddfaf9ae188f6ebea561233620250d88d8399bd750f4772cb",
@@ -132,7 +132,7 @@
     "tools/slice4_integer_gr.HC": "362d79d979ea496b6e9d2693ede228932ddc2641940c52bf35cdebb800f8be26",
     "tools/vad_segment_gate.rs": "b642fa687e630fdb4d97ab6dad28da853dfc6535da438df35d89690916175999"
   },
-  "image_sha256": "e6261fcab4a59c110b93c16aa71a3ae4fc9cfe2c16efa7c8bf22cc8eecc67ab1",
+  "image_sha256": "d4b870a796265761013795111ec6135e1e302c83b985229500256b4c6640154e",
   "nightly_packer_toolchain": "rustc 1.102.0-nightly (c82ce1563 2026-11-27)",
   "prior_doodle_image_sha256": "cca4bbaf82f50f62e76024aabced56269f08090816f56711e2b1591357c60004",
   "prior_flapbat_image_sha256": "1ddc116430eb331fcf786992d3415a36c3ef858e5d0a7b285fef34a3d83e3136",
@@ -150,5 +150,5 @@
   "prior_tictactoe_image_sha256": "b28dd337db48ce1bf837ed82379dadc7075f4ad3fee65b1f9170561c34e10c50",
   "prior_varoom_image_sha256": "1ae75b7e4457a0bd13bcc3c76701b86c549c3bde0d9b5688f1bf50616ceda9df",
   "schema": "templerust.release/v8.8",
-  "snapshot_sha256": "ce4f7c71ecf4f7da4fcd944b296d766aefc9073f6a70ff972ae22b70cdd996f0"
+  "snapshot_sha256": "7e06a433127b98d40bb7bf9d8ce368d19666321728a22649c58be6acf453b420"
 }

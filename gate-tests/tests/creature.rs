@@ -83,7 +83,7 @@ static _UNUSED: AtomicI32 = AtomicI32::new(0);
 
 fn fresh(kind: &str) -> std::sync::MutexGuard<'static, ()> {
     let g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    creature::exec("creature off");
+    creature::exec("creature reset");
     creature::exec("creature set kind=face hue=14 mood=curious growth=3 speed=4");
     creature::exec(&format!("creature set kind={}", kind));
     mouse::X.store(0, Ordering::Relaxed);

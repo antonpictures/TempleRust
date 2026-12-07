@@ -399,23 +399,37 @@ pub fn tick() {
 
 // ---- control surface ------------------------------------------------------
 
+/// Full hermetic reset: off, screen cleared, backbuffer zeroed, and every
+/// piece of animation state zeroed — phase, gaze, mouse-idle tracking,
+/// HEAR/MOTION. The next `on` starts from the same state every time, so
+/// renders are deterministic regardless of what a previous cycle (or a
+/// previous test) left behind. `set_on(false)` is this without the
+/// backbuffer zeroing.
+pub fn reset() {
+    unsafe {
+        // Clear whatever the creature left on screen, once.
+        erase_old();
+        blit_rect(C.dirty[0], C.dirty[1], C.dirty[2], C.dirty[3]);
+        core::ptr::write_bytes(core::ptr::addr_of_mut!(CANVAS).cast::<u8>(), 0, W * H);
+        C.on = false;
+        C.has_dirty = false;
+        C.dirty = [0; 4];
+        C.phase = 0;
+        C.gaze = [0; 2];
+        C.gaze_target = [0; 2];
+        C.mouse_idle = 0;
+        C.last_mouse = [0; 2];
+        C.hear = 0;
+        C.motion = 0;
+    }
+}
+
 pub fn set_on(on: bool) {
     unsafe {
-        C.on = on;
         if !on {
-            // Clear whatever the creature left on screen, once, and reset the
-            // animation so the next `on` starts a fresh deterministic cycle.
-            erase_old();
-            blit_rect(C.dirty[0], C.dirty[1], C.dirty[2], C.dirty[3]);
-            C.has_dirty = false;
-            C.dirty = [0; 4];
-            C.phase = 0;
-            // Gaze/idle too: the next `on` must start from the same state
-            // every time, or the ease-in transient (and therefore the
-            // render) depends on whatever the previous cycle left behind.
-            C.gaze = [0; 2];
-            C.gaze_target = [0; 2];
-            C.mouse_idle = 0;
+            reset();
+        } else {
+            C.on = true;
         }
     }
 }
@@ -498,6 +512,7 @@ pub fn exec(line: &str) -> bool {
     if rest.is_empty() || rest == "status" { print_status(); return true; }
     if rest == "on" { set_on(true); crate::serial::puts("[CREATURE] on\r\n"); return true; }
     if rest == "off" { set_on(false); crate::serial::puts("[CREATURE] off\r\n"); return true; }
+    if rest == "reset" { reset(); crate::serial::puts("[CREATURE] reset\r\n"); return true; }
     if let Some(args) = rest.strip_prefix("set") {
         let mut applied = 0u32;
         for tok in args.split_whitespace() {
