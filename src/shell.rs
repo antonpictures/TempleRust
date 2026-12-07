@@ -1701,6 +1701,22 @@ fn exec(line: &str) {
                 } else {
                         console::puts("draw: text x y msg color\n");
                 }
+            } else if rest.starts_with("fractal ") {
+                let mut it = rest[8..].split_whitespace();
+                let kind = it.next().unwrap_or("");
+                let cx = it.next().and_then(|t| t.parse::<i32>().ok()).unwrap_or(632)
+                    .clamp(8, crate::console::canvas_width().saturating_sub(8) as i32);
+                let cy = it.next().and_then(|t| t.parse::<i32>().ok()).unwrap_or(342)
+                    .clamp(8, crate::console::canvas_bottom_px() as i32);
+                let size = it.next().and_then(|t| t.parse::<i32>().ok()).unwrap_or(320).clamp(16, 1024);
+                let depth = it.next().and_then(|t| t.parse::<u32>().ok()).unwrap_or(32);
+                let c = it.next().and_then(|t| t.parse::<u8>().ok()).map(|v| v.min(15)).unwrap_or(9);
+                crate::fractal::draw_fractal(kind, cx, cy, size, depth, c);
+                console::puts("draw: fractal ok\n");
+            } else if rest.starts_with("fade ") {
+                let steps = rest[5..].trim().parse::<u32>().unwrap_or(1);
+                crate::fractal::fade(steps);
+                console::puts("draw: fade ok\n");
             } else if rest.starts_with("frame ") {
                 let sub = rest[6..].trim();
                 if sub == "off" {

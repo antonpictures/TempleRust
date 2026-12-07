@@ -2003,6 +2003,62 @@ fn sweep_run(stream_lock: &Arc<Mutex<UnixStream>>, models: &[String], rounds: us
     daemon_log(&format!("[SWEEP] done {} models -> {}", rows.len(), path.display()));
 }
 
+// ---- Fractal continuity: every turn leaves a mark ---------------------------
+// One line from the model, thousands of pixels from the kernel. State
+// evolves per turn from the reply hash (drift, slow zoom, +1 iteration,
+// hue rotation) and fades before each mark, so the picture is a living
+// zoom across turns instead of disconnected shapes.
+
+#[derive(Clone)]
+struct FractalState {
+    kind: usize,
+    cx: i32,
+    cy: i32,
+    scale: i32,
+    iter: i32,
+    hue: u8,
+    seed: u32,
+    turns: u32,
+}
+
+const FRACTAL_KINDS: [&str; 7] = ["mandelbrot", "julia", "fern", "tree", "sierpinski", "koch", "dragon"];
+
+static FRACTAL_STATE: Mutex<FractalState> = Mutex::new(FractalState {
+    kind: 0, cx: 632, cy: 342, scale: 320, iter: 32, hue: 9, seed: 0, turns: 0,
+});
+
+fn fractal_hash(seed: u32, reply: &str) -> u32 {
+    let mut h = seed;
+    for b in reply.bytes() {
+        h = (h ^ b as u32).wrapping_mul(16777619);
+    }
+    h
+}
+
+fn evolve_fractal(st: &mut FractalState, reply: &str) {
+    st.seed = fractal_hash(st.seed, reply);
+    st.turns += 1;
+    if st.turns % 6 == 0 {
+        st.kind = (st.kind + 1) % FRACTAL_KINDS.len();
+    }
+    st.cx = (st.cx + ((st.seed >> 8) % 21) as i32 - 10).clamp(200, 1064);
+    st.cy = (st.cy + ((st.seed >> 16) % 13) as i32 - 6).clamp(150, 550);
+    st.scale = (st.scale * 103 / 100).min(960);
+    st.iter = (st.iter + 1).min(64);
+    st.hue = 1 + (st.hue + 3) % 15;
+}
+
+/// Fractal mark for this turn unless the turn already drew something.
+fn turn_fractal_cmds_if_needed(reply: &str, has_draw_op: bool) -> Vec<String> {
+    if has_draw_op { return Vec::new(); }
+    let mut st = FRACTAL_STATE.lock().unwrap();
+    evolve_fractal(&mut st, reply);
+    vec![
+        "draw fade 1".to_string(),
+        format!("draw fractal {} {} {} {} {} {}", FRACTAL_KINDS[st.kind], st.cx, st.cy, st.scale, st.iter, st.hue),
+    ]
+}
+
 fn probe_battery_percent() -> i64 {
     if let Ok(out) = Command::new("pmset").arg("-g").arg("batt").stdin(Stdio::null()).output() {
         let s = String::from_utf8_lossy(&out.stdout);
@@ -4366,6 +4422,7 @@ fn recovery_ladder(stream_lock: &Arc<Mutex<UnixStream>>, transcript: &str) -> St
 /// Live turn: send a captured utterance WAV to LFM3-Omni (audio in) and speak
 /// the reply (audio out, female voice). Returns true if a reply was spoken.
 fn live_turn(stream_lock: &Arc<Mutex<UnixStream>>, wav_path: &str, bonsai_line: Option<&str>, speak_enabled: bool, owner_voice_verified: bool) -> bool {
+    let turn_t0 = Instant::now();
     if is_tts_muted() { return false; }
     let _wav = match std::fs::read(wav_path) { Ok(w) => w, Err(_) => return false };
     let state = format!("label={} see={} hear={} absent={}",
@@ -4503,10 +4560,12 @@ fn live_turn(stream_lock: &Arc<Mutex<UnixStream>>, wav_path: &str, bonsai_line: 
     LAST_LOUD_MS.store(now_millis(), Ordering::Relaxed);
     let user_prompt = format!("{}\n{}\nHeard (Whisper transcript): {}", state, see_line, transcript);
     let (turn_tokens, turn_timeout) = turn_limits(&transcript);
+    let cortex_t0 = Instant::now();
     let Some(text) = ask_ollama_turn(&cortex, &user_prompt, &system, turn_tokens, turn_timeout) else {
         daemon_log("[LIVE] cortex did not respond");
         return false;
     };
+    let cortex_ms = cortex_t0.elapsed().as_millis();
     let reply = text.trim();
     daemon_log(&format!("[LIVE] cortex raw response: {:?}", reply.chars().take(100).collect::<String>()));
 
@@ -4622,6 +4681,22 @@ fn live_turn(stream_lock: &Arc<Mutex<UnixStream>>, wav_path: &str, bonsai_line: 
             replacement = "I don't have a clear view right now.".to_string();
         }
         spoken = replacement;
+    }
+
+    // Every turn leaves a mark: no draw op this turn -> fade + fractal
+    // evolved from the reply hash (continuity across turns), batched.
+    {
+        let fractal_cmds = turn_fractal_cmds_if_needed(&spoken, emitted_action);
+        let first_op_ms = turn_t0.elapsed().as_millis();
+        let draw_t0 = Instant::now();
+        let mut ops_sent: usize = if emitted_action { 1 } else { 0 };
+        if !fractal_cmds.is_empty() {
+            alien_send_batch(stream_lock, &fractal_cmds);
+            ops_sent = fractal_cmds.len();
+        }
+        let draw_ms = draw_t0.elapsed().as_millis();
+        println!("[LAT] cortex_ms={} first_op_ms={} draw_ms={} ops={}", cortex_ms, first_op_ms, draw_ms, ops_sent);
+        daemon_log(&format!("[LAT] cortex_ms={} first_op_ms={} draw_ms={} ops={}", cortex_ms, first_op_ms, draw_ms, ops_sent));
     }
 
     // Bonsai trigger: if LFM3 indicates it lacks facts, trigger Bonsai web search
@@ -10292,6 +10367,7 @@ fn main() {
         }
 
         CORTEX_BUSY.store(false, Ordering::Relaxed);
+        let cortex_ms = t0.elapsed().as_millis();
         if let Some(cmd) = final_cmd {
             let dt = t0.elapsed().as_secs_f64();
             let mut clean_cmd = sanitize_llm_cmd(&cmd);
@@ -10492,6 +10568,21 @@ fn main() {
                 thread::sleep(Duration::from_millis(400));
                 let out = drain_socket(&mut s);
                 println!("{}", out);
+            }
+            // Every turn leaves a mark (typed path): no draw-ish op this
+            // turn -> fade + fractal evolved from the reply hash.
+            {
+                let has_draw_op = ["draw ", "jit ", "patch ", "save ", "canvas ", "fly "]
+                    .iter().any(|p| clean_cmd.starts_with(p));
+                let fractal_cmds = turn_fractal_cmds_if_needed(&clean_cmd, has_draw_op);
+                if !fractal_cmds.is_empty() {
+                    let first_op_ms = t0.elapsed().as_millis();
+                    let draw_t0 = Instant::now();
+                    alien_send_batch(&stream_lock, &fractal_cmds);
+                    let draw_ms = draw_t0.elapsed().as_millis();
+                    println!("[LAT] cortex_ms={} first_op_ms={} draw_ms={} ops={}", cortex_ms, first_op_ms, draw_ms, fractal_cmds.len());
+                    daemon_log(&format!("[LAT] cortex_ms={} first_op_ms={} draw_ms={} ops={}", cortex_ms, first_op_ms, draw_ms, fractal_cmds.len()));
+                }
             }
             if speak_enabled && clean_cmd.starts_with("say ") {
                 speak(&clean_cmd[4..], &voice);
@@ -11700,6 +11791,40 @@ mod listening_mode_tests {
         assert_eq!(turn_limits("make an intelligent animation"), (CORTEX_CODE_MAX_TOKENS, CORTEX_CODE_TIMEOUT_SECS));
         assert_eq!(turn_limits("change the graphics live"), (CORTEX_CODE_MAX_TOKENS, CORTEX_CODE_TIMEOUT_SECS));
         assert_eq!(turn_limits("who are you"), (CORTEX_TURN_MAX_TOKENS, CORTEX_TURN_TIMEOUT_SECS));
+    }
+
+    #[test]
+    fn fractal_continuity_evolves_monotonically() {
+        let mut st = FractalState { kind: 0, cx: 632, cy: 342, scale: 320, iter: 32, hue: 9, seed: 0, turns: 0 };
+        let mut prev_scale = st.scale;
+        for i in 0..40 {
+            evolve_fractal(&mut st, &format!("reply number {}", i));
+            assert!(st.scale >= prev_scale, "scale must never shrink (zoom-in)");
+            prev_scale = st.scale;
+            assert!(st.iter <= 64);
+            assert!((1..=15).contains(&st.hue), "hue {} out of band", st.hue);
+            assert!((200..=1064).contains(&st.cx) && (150..=550).contains(&st.cy));
+        }
+        assert_eq!(st.iter, 64, "iterations cap at 64");
+        assert!(st.scale <= 960, "scale caps at 960");
+        assert!(st.turns == 40);
+    }
+
+    #[test]
+    fn every_turn_draws_when_no_draw_op() {
+        // Prose-only reply -> fade + fractal mark.
+        let cmds = turn_fractal_cmds_if_needed("Hello, good to see you.", false);
+        assert_eq!(cmds.len(), 2);
+        assert_eq!(cmds[0], "draw fade 1");
+        assert!(cmds[1].starts_with("draw fractal "), "expected fractal op: {}", cmds[1]);
+        // Turn that already drew -> no fractal.
+        assert!(turn_fractal_cmds_if_needed("draw circle 1 2 3 4", true).is_empty());
+    }
+
+    #[test]
+    fn latency_receipt_present() {
+        let src = include_str!("temple_bridge.rs");
+        assert!(src.contains("[LAT] cortex_ms={} first_op_ms={} draw_ms={} ops={}"), "LAT receipt missing");
     }
 
     #[test]
