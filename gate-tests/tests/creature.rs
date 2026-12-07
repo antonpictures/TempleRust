@@ -204,6 +204,24 @@ fn hear_widens_the_face_mouth() {
 }
 
 #[test]
+fn shrinking_mouth_blit_covers_previous_rect() {
+    // Regression: erase_old used to clear has_dirty, so blit_union blitted
+    // only the NEW bounds and the erased ends of last frame's wider mouth
+    // stayed on the framebuffer as ghost rectangles.
+    let _g = fresh("face");
+    jit::SCRATCH5.store(100, Ordering::Relaxed); // widest mouth (capped)
+    run(4);
+    console::reset();
+    jit::SCRATCH5.store(0, Ordering::Relaxed); // narrow mouth
+    run(2); // exactly one render at EVERY_SMALL=2
+    assert_eq!(console::BLIT_CALLS.load(Ordering::Relaxed), 1, "expected one render");
+    let px = console::BLIT_PIXELS.load(Ordering::Relaxed) as usize;
+    // Narrow-bounds-only would be ~492x342=168k px (eyes + narrow mouth).
+    // The union with the previous wide frame must be well above that.
+    assert!(px > 185_000, "shrinking frame blit missed the old rect: {} px", px);
+}
+
+#[test]
 fn source_stays_pure() {
     let src = include_str!("../../src/creature.rs");
     for banned in ["f32", "f64", "rdtsc", "rtc::", "alloc", "std::", "host(7)"] {

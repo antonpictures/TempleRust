@@ -196,9 +196,11 @@ fn scene_face(phase: u16) {
         fill_circle(cx - ex + px, cy + ey + py, 36, 15);
         fill_circle(cx + ex + px, cy + ey + py, 36, 15);
     }
-    // Mouth width tracks HEAR: louder room, wider mouth.
+    // Mouth width tracks HEAR: louder room, wider mouth. Capped at 300px
+    // half-width: past that the rect stops reading as a mouth and becomes a
+    // banner across the whole face.
     let hear = unsafe { C.hear }.clamp(0, 100) as i32;
-    let mw = 80 + hear * 3;
+    let mw = (80 + hear * 3).min(300);
     let my = cy + 210;
     rect(cx - mw, my, mw * 2, 36, hue);
 }
@@ -271,6 +273,11 @@ fn scene_mandala(phase: u16) {
 // ---- frame machinery ------------------------------------------------------
 
 /// Erase the previous frame in the backbuffer. Cheap RAM writes only.
+/// Deliberately leaves `has_dirty`/the old rect in place: `blit_union`
+/// needs it to copy the cleared area to the framebuffer. Clearing the flag
+/// here (the old behaviour) made the union collapse to the new bounds, so
+/// erased pixels outside a shrinking frame — e.g. the ends of last frame's
+/// wider mouth — stayed on screen as ghosts.
 fn erase_old() {
     unsafe {
         if !C.has_dirty { return; }
@@ -285,7 +292,6 @@ fn erase_old() {
             }
             y += 1;
         }
-        C.has_dirty = false;
     }
 }
 
