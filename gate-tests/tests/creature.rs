@@ -280,6 +280,26 @@ fn wander_stays_on_screen() {
 }
 
 #[test]
+fn body_is_its_own_field_defaulting_to_poker() {
+    let _g = fresh("face");
+    // `fresh()` resets, so this is the true boot default.
+    assert_eq!(creature::body(), creature::BODY_POKER, "poker is the default body");
+    assert!(creature::exec("creature body fractal"));
+    assert_eq!(creature::body(), creature::BODY_FRACTAL);
+    assert!(creature::exec("creature body draw"));
+    assert_eq!(creature::body(), creature::BODY_DRAW);
+    assert!(creature::exec("creature set body=poker"));
+    assert_eq!(creature::body(), creature::BODY_POKER);
+    assert!(creature::exec("creature body bogus"), "unknown body is handled, not a crash");
+    assert_eq!(creature::body(), creature::BODY_POKER, "bogus body leaves the field alone");
+    // KIND stays the face style: changing body never changes kind.
+    creature::exec("creature set kind=reef");
+    let kind_before = creature::kind();
+    creature::exec("creature body fractal");
+    assert_eq!(creature::kind(), kind_before, "body switch must not touch kind");
+}
+
+#[test]
 fn top_centre_anchor_is_default_and_stays_in_head_band() {
     let _g = fresh("face");
     assert_eq!(creature::anchor(), 4, "default anchor must be top-centre (tc)");

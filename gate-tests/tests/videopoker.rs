@@ -172,12 +172,22 @@ fn shell_and_bridge_wiring_present() {
         "\"gamble black\" => { p.gamble(false); }",
         "crate::videopoker::render",
         "crate::afteregypt::god_seed()",
-        "KIND_POKER",
+        "BODY_POKER",
+        // The bridge mirrors this receipt to close the body-awareness loop.
+        "hand=",
+        "held=",
+        "rank=",
     ] {
         assert!(shell.contains(needle), "shell.rs missing poker wiring {:?}", needle);
     }
     let creature = std::fs::read_to_string(root.join("src/creature.rs")).unwrap();
-    for needle in ["KIND_POKER", "\"poker\" => Some(KIND_POKER)", "KIND_POKER => \"poker\""] {
+    for needle in [
+        "BODY_POKER",
+        "\"poker\" => Some(BODY_POKER)",
+        "BODY_POKER => \"poker\"",
+        "strip_prefix(\"body \")",
+        "body: BODY_POKER",
+    ] {
         assert!(creature.contains(needle), "creature.rs missing {:?}", needle);
     }
     let afteregypt = std::fs::read_to_string(root.join("src/afteregypt.rs")).unwrap();

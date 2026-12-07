@@ -22,8 +22,13 @@ pub const KIND_FACE: u8 = 0;
 pub const KIND_TUNNEL: u8 = 1;
 pub const KIND_REEF: u8 = 2;
 pub const KIND_MANDALA: u8 = 3;
-/// Head-only mode: the body band belongs to the poker table (shell).
-pub const KIND_POKER: u8 = 4;
+
+// BODY is a field of the organism, separate from KIND (the face style):
+// the head is always the face; the body band shows the fractal (default),
+// the poker table, or whatever the LLM just drew.
+pub const BODY_FRACTAL: u8 = 0;
+pub const BODY_POKER: u8 = 1;
+pub const BODY_DRAW: u8 = 2;
 
 // Face and tunnel redraw small regions, so they can animate at 30 Hz.
 // Reef and mandala repaint the whole body; 10 Hz is plenty for growth.
@@ -65,7 +70,8 @@ struct Creature {
     motion: i16,
     dirty: [usize; 4],
     has_dirty: bool,
-    anchor: u8, // 0=br 1=bl 2=tr 3=tl (corner the face lives in)
+    anchor: u8, // 0=br 1=bl 2=tr 3=tl 4=tc (corner the face lives in)
+    body: u8,   // BODY_FRACTAL | BODY_POKER | BODY_DRAW
 }
 
 static mut C: Creature = Creature {
@@ -85,6 +91,7 @@ static mut C: Creature = Creature {
     dirty: [0; 4],
     has_dirty: false,
     anchor: 4, // top default (tc): head band, centred in the right 30%
+    body: BODY_POKER, // poker table is the default body
 };
 
 fn reset_bounds() {
@@ -443,7 +450,7 @@ pub fn tick() {
     unsafe {
         if !C.on { return; }
         C.phase = C.phase.wrapping_add(1);
-        let every = if C.kind == KIND_FACE || C.kind == KIND_TUNNEL || C.kind == KIND_POKER { EVERY_SMALL } else { EVERY_FULL };
+        let every = if C.kind == KIND_FACE || C.kind == KIND_TUNNEL { EVERY_SMALL } else { EVERY_FULL };
         if C.phase % every != 0 { return; }
 
         // Live senses, read directly by the kernel: the body reacts to the
@@ -491,10 +498,9 @@ pub fn tick() {
             KIND_TUNNEL => scene_tunnel(C.phase),
             KIND_REEF => scene_reef(C.phase),
             KIND_MANDALA => scene_mandala(C.phase),
-            // Poker: the head only. The table is the body, drawn by the
-            // poker renderer in the body band, so the head's blits (head
-            // band only) can never erase it.
-            KIND_POKER => scene_face(C.phase),
+            // Face: the head only. When an external body (poker table, LLM
+            // drawing) owns the body band, the head's blits stay in the head
+            // band and can never erase it.
             _ => scene_face(C.phase),
         }
         blit_union();
@@ -526,6 +532,7 @@ pub fn reset() {
         C.hear = 0;
         C.motion = 0;
         C.anchor = 4;
+        C.body = BODY_POKER;
         TALK_UNTIL = 0;
         TALK_SEED = 0;
     }
@@ -559,8 +566,11 @@ pub fn set_on(on: bool) {
 
 pub fn is_on() -> bool { unsafe { C.on } }
 
-/// Current scene kind (KIND_FACE, KIND_POKER, ...).
+/// Current scene kind (KIND_FACE, KIND_TUNNEL, ...): the face style.
 pub fn kind() -> u8 { unsafe { C.kind } }
+
+/// Current body (BODY_FRACTAL, BODY_POKER, BODY_DRAW): what fills the body band.
+pub fn body() -> u8 { unsafe { C.body } }
 
 /// Current anchor corner (0=br 1=bl 2=tr 3=tl 4=tc). 4 is the default.
 pub fn anchor() -> u8 { unsafe { C.anchor } }
@@ -578,8 +588,24 @@ fn kind_name(k: u8) -> &'static str {
         KIND_TUNNEL => "tunnel",
         KIND_REEF => "reef",
         KIND_MANDALA => "mandala",
-        KIND_POKER => "poker",
         _ => "face",
+    }
+}
+
+fn body_name(b: u8) -> &'static str {
+    match b {
+        BODY_POKER => "poker",
+        BODY_DRAW => "draw",
+        _ => "fractal",
+    }
+}
+
+fn body_from(name: &str) -> Option<u8> {
+    match name {
+        "fractal" => Some(BODY_FRACTAL),
+        "poker" => Some(BODY_POKER),
+        "draw" => Some(BODY_DRAW),
+        _ => None,
     }
 }
 
@@ -589,7 +615,6 @@ fn kind_from(name: &str) -> Option<u8> {
         "tunnel" => Some(KIND_TUNNEL),
         "reef" => Some(KIND_REEF),
         "mandala" => Some(KIND_MANDALA),
-        "poker" => Some(KIND_POKER),
         _ => None,
     }
 }
@@ -631,6 +656,8 @@ fn print_status() {
     crate::serial::put_hex(phase as u64);
     crate::serial::puts(" hear=");
     crate::serial::put_hex(hear.max(0) as u64);
+    crate::serial::puts(" body=");
+    crate::serial::puts(body_name(unsafe { C.body }));
     crate::serial::puts(" anchor=");
     crate::serial::put_hex(unsafe { C.anchor } as u64);
     crate::serial::puts(" motion=");
@@ -662,6 +689,21 @@ pub fn exec(line: &str) -> bool {
         crate::serial::puts("\r\n");
         return true;
     }
+    if let Some(name) = rest.strip_prefix("body ") {
+        let b = body_from(name.trim());
+        match b {
+            Some(b) => {
+                let old = unsafe { C.body };
+                unsafe { C.body = b; }
+                if old != b { settle(); }
+                crate::serial::puts("[CREATURE] body=");
+                crate::serial::puts(body_name(b));
+                crate::serial::puts("\r\n");
+            }
+            None => crate::serial::puts("[CREATURE] body usage: fractal|poker|draw\r\n"),
+        }
+        return true;
+    }
     if let Some(name) = rest.strip_prefix("anchor ") {
         let a = match name.trim() {
             "bl" => 1,
@@ -679,6 +721,7 @@ pub fn exec(line: &str) -> bool {
     if let Some(args) = rest.strip_prefix("set") {
         let mut applied = 0u32;
         let old_kind = unsafe { C.kind };
+        let old_body = unsafe { C.body };
         for tok in args.split_whitespace() {
             let Some((k, v)) = tok.split_once('=') else { continue };
             let ok = unsafe {
@@ -688,18 +731,19 @@ pub fn exec(line: &str) -> bool {
                     "mood" => mood_from(v).map(|x| { C.mood = x; }).is_some(),
                     "growth" => v.parse::<i16>().ok().map(|x| { C.growth = x.clamp(1, 8); }).is_some(),
                     "speed" => v.parse::<i16>().ok().map(|x| { C.speed = x.clamp(1, 12); }).is_some(),
+                    "body" => body_from(v).map(|x| { C.body = x; }).is_some(),
                     _ => false,
                 }
             };
             if ok { applied += 1; }
         }
         if applied == 0 {
-            crate::serial::puts("[CREATURE] set usage: kind=face|tunnel|reef|mandala|poker hue=1..15 mood=calm|curious|alert|drowsy growth=1..8 speed=1..12\r\n");
+            crate::serial::puts("[CREATURE] set usage: kind=face|tunnel|reef|mandala body=fractal|poker|draw hue=1..15 mood=calm|curious|alert|drowsy growth=1..8 speed=1..12\r\n");
             return true;
         }
-        // A kind switch frees (or claims) whole bands: settle first so the
-        // next frame cannot blit stale pixels over the new composition.
-        if unsafe { C.kind } != old_kind {
+        // A kind or body switch frees (or claims) whole bands: settle first
+        // so the next frame cannot blit stale pixels over the new composition.
+        if unsafe { C.kind } != old_kind || unsafe { C.body } != old_body {
             settle();
         }
         crate::serial::puts("[CREATURE] set applied=");
@@ -708,10 +752,16 @@ pub fn exec(line: &str) -> bool {
         crate::serial::puts(kind_name(unsafe { C.kind }));
         // Shared head/body state: the bridge mirrors hue+phase from this
         // receipt so the fractal body zooms/colours with the head.
+        crate::serial::puts(" body=");
+        crate::serial::puts(body_name(unsafe { C.body }));
         crate::serial::puts(" hue=");
         crate::serial::put_hex(unsafe { C.hue } as u64);
         crate::serial::puts(" phase=");
         crate::serial::put_hex(unsafe { C.phase } as u64);
+        crate::serial::puts(" mood=");
+        crate::serial::puts(mood_name(unsafe { C.mood }));
+        crate::serial::puts(" anchor=");
+        crate::serial::put_hex(unsafe { C.anchor } as u64);
         crate::serial::puts("\r\n");
         return true;
     }

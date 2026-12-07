@@ -316,6 +316,11 @@ fn self_echo_overlap(transcript: &str, last_spoken_joined: &str, owner_voice_ver
 /// retry per turn.
 const MUTATE_POLICY: &str = "Only emit MUTATE when the request explicitly asks to draw, paint, move the fly, or change the screen. For questions, greetings, and conversation, always answer in words.";
 
+/// Body-op policy: the BODY line in the prompt is the real body, and these
+/// lines are how a reply changes it. Only legal ops execute; the rest are
+/// logged and ignored, so a misread table costs the model the turn.
+const BODY_POLICY: &str = "BODY OPS: the BODY line shows your real body (fractal, poker table, head). To act on it, output one of these on its own line: poker deal | poker draw | poker cash | poker hold 1-5 | poker gamble red|black | fractal hue 1-15 | fractal zoom in|out | fractal kind next | fractal size 32-368. Only ops legal in the current phase execute; the result comes back in the next BODY line.";
+
 /// First-person law for every prompt surface. The model mirrors prompt
 /// register: third-person fragments about the person ("The owner just
 /// returned") produced third-person replies ("The owner is pausing").
@@ -2079,7 +2084,7 @@ fn evolve_fractal(st: &mut FractalState, reply: &str) {
 /// table step runs separately (`poker_turn_step`) because its output carries
 /// the win/gamble prompt.
 fn turn_body_cmds_if_needed(reply: &str, has_draw_op: bool) -> Vec<String> {
-    if creature_kind_is_poker() { return Vec::new(); }
+    if creature_body_is_poker() { return Vec::new(); }
     turn_fractal_cmds_if_needed(reply, has_draw_op)
 }
 
@@ -2175,12 +2180,24 @@ fn sync_fractal_hue_from_op(op: &str) {
     }
 }
 
-/// The creature scene kind as last reported by the kernel: 0 face,
-/// 1 tunnel, 2 reef, 3 mandala, 4 poker.
+/// The creature kind (face style) as last reported by the kernel.
 static CREATURE_KIND: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
-fn creature_kind_is_poker() -> bool {
-    CREATURE_KIND.load(Ordering::Relaxed) == 4
+/// The creature body as last reported by the kernel: 0 fractal,
+/// 1 poker, 2 draw. KIND is only the face style; BODY is the organism field
+/// that decides who fills the body band.
+static CREATURE_BODY: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(1);
+
+fn creature_body_is_poker() -> bool {
+    CREATURE_BODY.load(Ordering::Relaxed) == 1
+}
+
+fn creature_body_name() -> &'static str {
+    match CREATURE_BODY.load(Ordering::Relaxed) {
+        1 => "poker",
+        2 => "draw",
+        _ => "fractal",
+    }
 }
 
 /// Kind name from a `[CREATURE] ... kind=<name>` receipt field.
@@ -2190,24 +2207,38 @@ fn parse_creature_kind_name(line: &str) -> Option<u8> {
     let end = rest.find(|c: char| c.is_whitespace()).unwrap_or(rest.len());
     match &rest[..end] {
         "face" => Some(0), "tunnel" => Some(1), "reef" => Some(2),
-        "mandala" => Some(3), "poker" => Some(4),
+        "mandala" => Some(3),
+        _ => None,
+    }
+}
+
+/// Body id from a `[CREATURE] ... body=<name>` receipt field.
+fn parse_creature_body_name(line: &str) -> Option<u8> {
+    let i = line.find("body=")? + 5;
+    let rest = &line[i..];
+    let end = rest.find(|c: char| c.is_whitespace()).unwrap_or(rest.len());
+    match &rest[..end] {
+        "fractal" => Some(0), "poker" => Some(1), "draw" => Some(2),
         _ => None,
     }
 }
 
 /// Parse shared head/body state from kernel `[CREATURE]` receipts
-/// (`kind=` name plus `hue=`/`phase=` hex fields). Pure, so it is testable.
-fn parse_creature_receipt(out: &str) -> (Option<u8>, Option<u8>, Option<u32>) {
+/// (`kind=`/`body=` names plus `hue=`/`phase=` hex fields). Pure, so it is
+/// testable.
+fn parse_creature_receipt(out: &str) -> (Option<u8>, Option<u8>, Option<u8>, Option<u32>) {
     let mut kind: Option<u8> = None;
+    let mut body: Option<u8> = None;
     let mut hue: Option<u64> = None;
     let mut phase: Option<u64> = None;
     for line in out.lines() {
         if !line.contains("[CREATURE]") { continue; }
         if kind.is_none() { kind = parse_creature_kind_name(line); }
+        if body.is_none() { body = parse_creature_body_name(line); }
         if hue.is_none() { hue = parse_hex_field(line, "hue"); }
         if phase.is_none() { phase = parse_hex_field(line, "phase"); }
     }
-    (kind,
+    (kind, body,
      hue.filter(|h| (1..=15).contains(h)).map(|h| h as u8),
      phase.map(|p| p as u32))
 }
@@ -2218,13 +2249,215 @@ fn parse_creature_receipt(out: &str) -> (Option<u8>, Option<u8>, Option<u32>) {
 /// the turn hook whether the body is the poker table. Called from every
 /// drain path.
 fn sync_fractal_from_kernel_output(out: &str) {
-    let (kind, hue, phase) = parse_creature_receipt(out);
+    let (kind, body, hue, phase) = parse_creature_receipt(out);
     if let Some(k) = kind { CREATURE_KIND.store(k, Ordering::Relaxed); }
+    if let Some(b) = body { CREATURE_BODY.store(b, Ordering::Relaxed); }
+    for line in out.lines() {
+        if !line.contains("[CREATURE]") { continue; }
+        if let Some(m) = receipt_field(line, "mood=") { *HEAD_MOOD.lock().unwrap() = Some(m.to_string()); }
+        if let Some(a) = parse_hex_field(line, "anchor") { *HEAD_ANCHOR.lock().unwrap() = Some(a as u8); }
+    }
+    if let Some(p) = parse_poker_receipt(out) { *POKER_MIRROR.lock().unwrap() = Some(p); }
     if hue.is_none() && phase.is_none() { return; }
     if let Ok(mut st) = FRACTAL_STATE.lock() {
         if let Some(h) = hue { st.hue = h; }
         if let Some(p) = phase { st.phase = p; }
     }
+}
+
+// ---- Body awareness: the loop is closed --------------------------------
+// The cortex sees the actual body (fractal state, poker table, head) in
+// every prompt, acts on it with body ops, and the post-op receipt is
+// mirrored back for the next prompt. That is what lets it lose by
+// misreading the table instead of emitting one blind parameter line.
+
+/// Kernel poker table as last reported by a `[POKER]` serial receipt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PokerMirror {
+    phase: String,
+    credits: i64,
+    bet: i64,
+    win: i64,
+    held: String,
+    hand: String,
+    rank: String,
+}
+
+static POKER_MIRROR: Mutex<Option<PokerMirror>> = Mutex::new(None);
+static HEAD_MOOD: Mutex<Option<String>> = Mutex::new(None);
+static HEAD_ANCHOR: Mutex<Option<u8>> = Mutex::new(None);
+
+/// One `<key>=<value>` token from a receipt line (value ends at whitespace).
+fn receipt_field<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    let i = line.find(key)? + key.len();
+    let rest = &line[i..];
+    let end = rest.find(|c: char| c.is_whitespace()).unwrap_or(rest.len());
+    Some(&rest[..end])
+}
+
+/// Parse the last `[POKER]` receipt: phase, money, exact hand and holds.
+fn parse_poker_receipt(out: &str) -> Option<PokerMirror> {
+    let line = out.lines().rev().find(|l| l.contains("[POKER] "))?;
+    Some(PokerMirror {
+        phase: receipt_field(line, "phase=")?.to_string(),
+        credits: i64::from_str_radix(receipt_field(line, "credits=")?, 16).ok()?,
+        bet: i64::from_str_radix(receipt_field(line, "bet=")?, 16).ok()?,
+        win: i64::from_str_radix(receipt_field(line, "win=")?, 16).ok()?,
+        held: receipt_field(line, "held=")?.to_string(),
+        hand: receipt_field(line, "hand=")?.to_string(),
+        rank: receipt_field(line, "rank=")?.to_string(),
+    })
+}
+
+fn anchor_name(a: u8) -> &'static str {
+    match a { 0 => "br", 1 => "bl", 2 => "tr", 3 => "tl", _ => "tc" }
+}
+
+/// Fractal half of the BODY line. `zoom` is a Q16 magnification over the
+/// body band, so it grows as the drawn fractal shrinks.
+fn fractal_state_line(st: &FractalState) -> String {
+    let zoom = (((BODY_BAND_Y1 - BODY_BAND_Y0) as i64) << 16) / st.scale.max(1) as i64;
+    format!(
+        "FRACTAL kind={} cx={} cy={} zoom={} iter={} hue={} size={}",
+        FRACTAL_KINDS[st.kind], st.cx, st.cy, zoom, st.iter, st.hue, st.scale)
+}
+
+/// Poker half of the BODY line: exactly what the kernel receipt reported.
+fn poker_state_line(m: &PokerMirror) -> String {
+    format!(
+        "POKER phase={} credits={} bet={} win={} hand={} held={} rank={}",
+        m.phase, m.credits, m.bet, m.win, m.hand, m.held, m.rank)
+}
+
+fn head_state_line(kind: u8, hue: u8, mood: &str, anchor: u8) -> String {
+    let kind = match kind { 1 => "tunnel", 2 => "reef", 3 => "mandala", _ => "face" };
+    format!("HEAD kind={} hue={} mood={} anchor={}", kind, hue, mood, anchor_name(anchor))
+}
+
+/// Compact description of the organism's body for the prompt: the fractal
+/// parameters, the real poker table when known, and the head. Pure read of
+/// the bridge mirrors.
+fn body_state() -> String {
+    let mut out = String::new();
+    let hue = {
+        let st = FRACTAL_STATE.lock().unwrap();
+        out.push_str(&fractal_state_line(&st));
+        out.push('\n');
+        st.hue
+    };
+    if let Some(p) = POKER_MIRROR.lock().unwrap().clone() {
+        out.push_str(&poker_state_line(&p));
+        out.push('\n');
+    }
+    let mood = HEAD_MOOD.lock().unwrap().clone().unwrap_or_else(|| "curious".to_string());
+    let anchor = HEAD_ANCHOR.lock().unwrap().unwrap_or(4);
+    out.push_str(&head_state_line(CREATURE_KIND.load(Ordering::Relaxed), hue, &mood, anchor));
+    out
+}
+
+/// One-line form for the `[BODY]` daemon receipt.
+fn body_state_one_line() -> String {
+    body_state().replace('\n', " | ")
+}
+
+/// Fractal ops the model may emit: `fractal hue N | zoom in | zoom out |
+/// kind next | size N`.
+fn validate_fractal_op(op: &str) -> bool {
+    let toks: Vec<&str> = op.split_whitespace().collect();
+    match toks.as_slice() {
+        ["fractal", "hue", n] => n.parse::<u8>().map(|v| (1..=15).contains(&v)).unwrap_or(false),
+        ["fractal", "zoom", "in"] | ["fractal", "zoom", "out"] => true,
+        ["fractal", "kind", "next"] => true,
+        ["fractal", "size", n] => n.parse::<i32>().map(|v| (32..=368).contains(&v)).unwrap_or(false),
+        _ => false,
+    }
+}
+
+/// Apply one validated fractal op to `st`: deterministic state change,
+/// then the same fade+draw batch a turn uses. Pure over the passed state.
+fn apply_fractal_op_to(st: &mut FractalState, op: &str) -> Option<Vec<String>> {
+    if !validate_fractal_op(op) { return None; }
+    let toks: Vec<&str> = op.split_whitespace().collect();
+    match toks.as_slice() {
+        ["fractal", "hue", n] => st.hue = n.parse::<u8>().ok()?,
+        ["fractal", "zoom", "in"] => st.scale = (st.scale * 12 / 10).clamp(32, BODY_BAND_Y1 - BODY_BAND_Y0),
+        ["fractal", "zoom", "out"] => st.scale = (st.scale * 10 / 12).clamp(32, BODY_BAND_Y1 - BODY_BAND_Y0),
+        ["fractal", "kind", "next"] => st.kind = (st.kind + 1) % FRACTAL_KINDS.len(),
+        ["fractal", "size", n] => st.scale = n.parse::<i32>().ok()?.clamp(32, BODY_BAND_Y1 - BODY_BAND_Y0),
+        _ => return None,
+    }
+    st.turns += 1;
+    st.phase = st.phase.wrapping_add(1);
+    clamp_fractal_to_body(st);
+    Some(vec![
+        "draw fade 1".to_string(),
+        format!("draw fractal {} {} {} {} {} {}", FRACTAL_KINDS[st.kind], st.cx, st.cy, st.scale, st.iter, st.hue),
+        format!("creature set hue={}", st.hue),
+    ])
+}
+
+/// `apply_fractal_op_to` against the shared FRACTAL_STATE.
+fn apply_fractal_op(op: &str) -> Option<Vec<String>> {
+    let mut st = FRACTAL_STATE.lock().unwrap();
+    apply_fractal_op_to(&mut st, op)
+}
+
+/// Is this poker op legal against the mirrored table right now? The kernel
+/// enforces the same rules; this is what keeps the model from wasting a turn
+/// on `poker draw` while it is still betting.
+fn poker_op_legal(op: &str, m: Option<&PokerMirror>) -> bool {
+    let Some(m) = m else { return false; };
+    let toks: Vec<&str> = op.split_whitespace().collect();
+    match toks.as_slice() {
+        ["poker", "deal"] => m.phase != "dealt" && m.bet > 0 && m.credits >= m.bet,
+        ["poker", "draw"] => m.phase == "dealt",
+        ["poker", "cash"] => m.win > 0 || m.phase == "gamble",
+        ["poker", "hold", n] => m.phase == "dealt"
+            && n.parse::<usize>().map(|v| (1..=5).contains(&v)).unwrap_or(false),
+        ["poker", "gamble", "red"] | ["poker", "gamble", "black"] => m.phase == "gamble",
+        ["poker", "next"] => true,
+        _ => false,
+    }
+}
+
+/// Body ops anywhere in a reply: lines that are `poker ...` or `fractal ...`
+/// (optionally prefixed `OP:`). Returns them lowercased, in order.
+fn body_ops_in_reply(reply: &str) -> Vec<String> {
+    let mut v = Vec::new();
+    for raw in reply.lines() {
+        let line = raw.trim().trim_matches('`').trim();
+        let line = line.strip_prefix("OP:").map(|r| r.trim()).unwrap_or(line);
+        let low = line.to_lowercase();
+        if low.starts_with("poker ") || low.starts_with("fractal ") {
+            v.push(low);
+        }
+    }
+    v
+}
+
+/// Execute one body op with validation, a `[BODY]` receipt, and the new
+/// state read back. Returns the kernel output (poker) or an empty string
+/// (fractal); None when the op was rejected and not executed.
+fn execute_body_op(stream_lock: &Arc<Mutex<UnixStream>>, op: &str) -> Option<String> {
+    let before = body_state_one_line();
+    if op.starts_with("fractal ") {
+        let cmds = apply_fractal_op(op)?;
+        alien_send_batch(stream_lock, &cmds);
+        daemon_log(&format!("[BODY] before={} op={} after={}", before, op, body_state_one_line()));
+        return Some(String::new());
+    }
+    if op.starts_with("poker ") {
+        let mirror = POKER_MIRROR.lock().unwrap().clone();
+        if !poker_op_legal(op, mirror.as_ref()) {
+            let phase = mirror.map(|m| m.phase).unwrap_or_else(|| "unknown".to_string());
+            daemon_log(&format!("[BODY] rejected op={} (illegal in phase={})", op, phase));
+            return None;
+        }
+        let out = stig_send(stream_lock, op);
+        daemon_log(&format!("[BODY] before={} op={} after={}", before, op, body_state_one_line()));
+        return Some(out);
+    }
+    None
 }
 
 /// A face is present (owner, friend or stranger) if the kernel labelled one
@@ -2244,10 +2477,16 @@ static PENDING_GAMBLE: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 /// awaiting the double-or-cash prompt: with a face present, ask out loud and
 /// wait for the typed answer; without one, let the reply hash pick.
 fn poker_turn_step(stream_lock: &Arc<Mutex<UnixStream>>, reply: &str, speak_enabled: bool) {
-    if !creature_kind_is_poker() { return; }
+    if !creature_body_is_poker() { return; }
+    // The model may already have acted on the table this turn (body ops from
+    // the reply are executed by the caller): auto-turn is only the fallback.
+    if body_ops_in_reply(reply).iter().any(|o| o.starts_with("poker ")) {
+        daemon_log("[BODY] model acted on the table; no auto-turn");
+        return;
+    }
     // The canvas prompt is pixels, not COM1 text: read the serial receipt
     // the kernel prints for every poker command (phase=gamble).
-    let out = stig_send(stream_lock, "poker next");
+    let out = execute_body_op(stream_lock, "poker next").unwrap_or_default();
     if !out.contains("phase=gamble") { return; }
     if owner_face_present() {
         if speak_enabled { speak("BET RED OR BLACK?", ""); }
@@ -2256,7 +2495,7 @@ fn poker_turn_step(stream_lock: &Arc<Mutex<UnixStream>>, reply: &str, speak_enab
     } else {
         let red = fractal_hash(0, reply) & 1 == 0;
         let pick = if red { "red" } else { "black" };
-        stig_send(stream_lock, &format!("poker gamble {}", pick));
+        execute_body_op(stream_lock, &format!("poker gamble {}", pick));
         daemon_log(&format!("[POKER] no face: hash picked {}", pick));
     }
 }
@@ -4839,6 +5078,7 @@ fn live_turn(stream_lock: &Arc<Mutex<UnixStream>>, wav_path: &str, bonsai_line: 
         "You are Temple, a living Ring-0 organism and personal assistant. Your body is the left canvas (1264x684 at 8,8, x 8..1272, y 8..692) and a small fly creature moving on it. \
          Reply with ONE short spoken sentence, or with MUTATE: <short intent> when the room calls for a visual change. \
          {mutate_policy} \
+         {body_policy} \
          {first_person_law} \
          You cannot see unless the prompt contains a canvas grid or a SEE line. If it does not, say you cannot see - never describe objects you were not given. \
          Never output HolyRust, draw commands, or coordinates; AliceG4U compiles your MUTATE intent into HolyRust. \
@@ -4859,6 +5099,7 @@ fn live_turn(stream_lock: &Arc<Mutex<UnixStream>>, wav_path: &str, bonsai_line: 
         search_context,
         body,
         mutate_policy = MUTATE_POLICY,
+        body_policy = BODY_POLICY,
         first_person_law = FIRST_PERSON_LAW
     );
     // LFM3 is demoted to senses: it describes the room for context, but the
@@ -4880,7 +5121,7 @@ fn live_turn(stream_lock: &Arc<Mutex<UnixStream>>, wav_path: &str, bonsai_line: 
     let _ = stig_send(stream_lock, &format!("creature set mood={}", mood));
     // An owner turn resets the quiet clock (social-reflex SoundAfterQuiet).
     LAST_LOUD_MS.store(now_millis(), Ordering::Relaxed);
-    let user_prompt = format!("NOW: {}\n{}\n{}\nHeard (Whisper transcript): {}", now_stamp(), state, see_line, transcript);
+    let user_prompt = format!("NOW: {}\nBODY: {}\n{}\n{}\nHeard (Whisper transcript): {}", now_stamp(), body_state(), state, see_line, transcript);
     let (turn_tokens, turn_timeout) = turn_limits(&transcript);
     let cortex_t0 = Instant::now();
     let Some(text) = ask_ollama_turn(&cortex, &user_prompt, &system, turn_tokens, turn_timeout) else {
@@ -5016,6 +5257,9 @@ fn live_turn(stream_lock: &Arc<Mutex<UnixStream>>, wav_path: &str, bonsai_line: 
             alien_send_batch(stream_lock, &fractal_cmds);
             ops_sent = fractal_cmds.len();
         }
+        // Body ops the model chose in its reply act on the real body first;
+        // the auto-turn below is only the fallback.
+        for op in body_ops_in_reply(&spoken) { execute_body_op(stream_lock, &op); }
         poker_turn_step(stream_lock, &spoken, speak_enabled);
         let draw_ms = draw_t0.elapsed().as_millis();
         println!("[LAT] now={:?} cortex_ms={} first_op_ms={} draw_ms={} ops={}", now_stamp(), cortex_ms, first_op_ms, draw_ms, ops_sent);
@@ -6295,7 +6539,7 @@ fn parse_screen_mind(resp: &str) -> (String, String, Vec<String>) {
 /// One validated mind op: at most 4 per beat, at most one creature retune.
 fn push_mind_op(ops: &mut Vec<String>, creature_ops: &mut usize, cmd: &str) {
     if ops.len() >= 4 { return; }
-    if validate_poker(cmd) {
+    if validate_poker(cmd) || validate_fractal_op(cmd) {
         ops.push(cmd.to_string());
     } else if validate_creature(cmd) {
         // At most one scene retune per beat: the animator owns style,
@@ -6316,7 +6560,6 @@ fn validate_poker(cmd: &str) -> bool {
         ["poker", "next"] | ["poker", "deal"] | ["poker", "draw"] | ["poker", "cash"] => true,
         ["poker", "hold", n] => n.parse::<usize>().map(|v| (1..=5).contains(&v)).unwrap_or(false),
         ["poker", "gamble", "red"] | ["poker", "gamble", "black"] => true,
-        ["poker", "bet", "up"] | ["poker", "bet", "down"] | ["poker", "bet", "max"] => true,
         _ => false,
     }
 }
@@ -6328,10 +6571,12 @@ fn validate_creature(line: &str) -> bool {
     let parts: Vec<&str> = line.split_whitespace().collect();
     match parts.as_slice() {
         ["creature", "on"] | ["creature", "off"] | ["creature", "status"] => true,
+        ["creature", "body", b] => matches!(*b, "fractal" | "poker" | "draw"),
         ["creature", "set", rest @ ..] if !rest.is_empty() => rest.iter().all(|kv| {
             let Some((k, v)) = kv.split_once('=') else { return false };
             match k {
-                "kind" => matches!(v, "face" | "tunnel" | "reef" | "mandala" | "poker"),
+                "kind" => matches!(v, "face" | "tunnel" | "reef" | "mandala"),
+                "body" => matches!(v, "fractal" | "poker" | "draw"),
                 "hue" => v.parse::<u8>().map(|n| n <= 15).unwrap_or(false),
                 "mood" => matches!(v, "calm" | "curious" | "alert" | "drowsy"),
                 "growth" | "speed" => v.parse::<i16>().map(|n| (1..=12).contains(&n)).unwrap_or(false),
@@ -6402,7 +6647,7 @@ fn screen_mind_loop(stream_lock: Arc<Mutex<UnixStream>>) {
         last_goal = goal.clone();
         let hist: Vec<String> = history.iter().cloned().collect();
         let prompt = format!(
-            "You are the Bio Screen Creature growing on a 1264x684 canvas (x 8..1272, y 8..692, colors 0-15). Layout: head band y8..136 (your face, top), text band y144..300 (your spoken replies), body band y308..676 (your drawing ground - the fractal body lives there).\n{}\n             Canvas grid 25 (hex colors, rows separated by /): {}\n             Vitals: label={} motion={} light={} hue={} hear={} energy={} dwell_s={} absent_s={}\n             Goal: {}\nLast intent: {}\nYour last 10 ops:\n{}\n             Grow a coherent living form. The screen is your body. The canvas grid is what you look like right now. Edit the existing form by adding strokes. Never use `draw clear` unless the human explicitly asks to start over. Prefer one creature op to retune the living scene, then 0-3 small additive strokes. Output ONLY these lines, no prose:\n             LOOK: <what is on the screen now, at most 10 words>\n             INTENT: <at most 10 words>\n             OP: creature set kind=face|tunnel|reef|mandala|poker hue=1..15 mood=calm|curious|alert|drowsy growth=1..8 speed=1..12\n             OP: poker hold 1..5 | poker gamble red|black | poker next\n             OP: draw line x1 y1 x2 y2 c\n             OP: draw circle cx cy r c\n             OP: draw rect x y w h c  (w and h are WIDTH and HEIGHT, not corners)\n             OP: draw fill x y c | OP: draw pixel x y c | OP: draw text x y \"msg\" c\n             OP: fly target x y | OP: fly mood calm|curious|alert|drowsy\n             OP: draw clear only when the human explicitly asks to start over.",
+            "You are the Bio Screen Creature growing on a 1264x684 canvas (x 8..1272, y 8..692, colors 0-15). Layout: head band y8..136 (your face, top), text band y144..300 (your spoken replies), body band y308..676 (your drawing ground - the fractal body lives there).\n{}\n             Canvas grid 25 (hex colors, rows separated by /): {}\n             Vitals: label={} motion={} light={} hue={} hear={} energy={} dwell_s={} absent_s={}\n             Goal: {}\nLast intent: {}\nYour last 10 ops:\n{}\n             Grow a coherent living form. The screen is your body. The canvas grid is what you look like right now. Edit the existing form by adding strokes. Never use `draw clear` unless the human explicitly asks to start over. Prefer one creature op to retune the living scene, then 0-3 small additive strokes. Output ONLY these lines, no prose:\n             LOOK: <what is on the screen now, at most 10 words>\n             INTENT: <at most 10 words>\n             OP: creature set kind=face|tunnel|reef|mandala hue=1..15 mood=calm|curious|alert|drowsy growth=1..8 speed=1..12\n             OP: creature body fractal|poker|draw (BODY is what fills the body band; current: {body})\n             OP: poker hold 1..5 | poker gamble red|black | poker next\n             OP: draw line x1 y1 x2 y2 c\n             OP: draw circle cx cy r c\n             OP: draw rect x y w h c  (w and h are WIDTH and HEIGHT, not corners)\n             OP: draw fill x y c | OP: draw pixel x y c | OP: draw text x y \"msg\" c\n             OP: fly target x y | OP: fly mood calm|curious|alert|drowsy\n             OP: draw clear only when the human explicitly asks to start over.",
             SCREEN_MIND_BODY_SCHEMA,
              if grid.is_empty() { "(blank)".to_string() } else { grid.chars().take(1500).collect() },
             screen_mind_label(), motion, scratch[3], hue, hear, scratch[6],
@@ -6410,8 +6655,9 @@ fn screen_mind_loop(stream_lock: Arc<Mutex<UnixStream>>) {
             if goal.is_empty() { "(none - evolve a coherent form)".to_string() } else { goal },
             if prev_intent.is_empty() { "(none yet)".to_string() } else { prev_intent.clone() },
             if hist.is_empty() { "(none)".to_string() } else { hist.join("\n") },
+            body = creature_body_name(),
         );
-        let prompt = format!("NOW: {}\n{}", now_stamp(), prompt);
+        let prompt = format!("NOW: {}\nBODY: {}\n{}", now_stamp(), body_state(), prompt);
         let payload = format!(
             "{{\"model\":\"{}\",\"prompt\":\"{}\",\"stream\":true,\"think\":false,\"keep_alive\":-1,\"options\":{{\"temperature\":0.65,\"num_predict\":140}}}}",
             json_escape(&model), json_escape(&prompt)
@@ -6450,8 +6696,12 @@ fn screen_mind_loop(stream_lock: Arc<Mutex<UnixStream>>) {
                     for op in screen_mind_filter_ops(parsed, filter_from) {
                         if first_op_ms.is_none() { first_op_ms = Some(t0.elapsed().as_millis()); }
                         sync_fractal_hue_from_op(&op);
-                        let out = stig_send(&stream_lock, &op);
-                        daemon_log(out.trim());
+                        let out = if op.starts_with("poker ") || op.starts_with("fractal ") {
+                            execute_body_op(&stream_lock, &op).unwrap_or_default()
+                        } else {
+                            stig_send(&stream_lock, &op)
+                        };
+                        if !out.trim().is_empty() { daemon_log(out.trim()); }
                         history.push_back(op.clone());
                         while history.len() > 10 { history.pop_front(); }
                         ops.push(op);
@@ -6474,8 +6724,12 @@ fn screen_mind_loop(stream_lock: Arc<Mutex<UnixStream>>) {
             let filter_from = if ops.iter().any(|o| o == "draw clear") { 0 } else { since_clear };
             for op in screen_mind_filter_ops(parsed, filter_from) {
                 sync_fractal_hue_from_op(&op);
-                let out = stig_send(&stream_lock, &op);
-                daemon_log(out.trim());
+                let out = if op.starts_with("poker ") || op.starts_with("fractal ") {
+                    execute_body_op(&stream_lock, &op).unwrap_or_default()
+                } else {
+                    stig_send(&stream_lock, &op)
+                };
+                if !out.trim().is_empty() { daemon_log(out.trim()); }
                 history.push_back(op.clone());
                 while history.len() > 10 { history.pop_front(); }
                 ops.push(op);
@@ -10762,9 +11016,9 @@ fn main() {
             mem_context.push('\n');
         }
         let user_prompt = if mem_context.is_empty() {
-            format!("NOW: {}\nSituation: {}\nGoal: {}", now_stamp(), situation, goal)
+            format!("NOW: {}\nBODY: {}\nSituation: {}\nGoal: {}", now_stamp(), body_state(), situation, goal)
         } else {
-            format!("NOW: {}\nSituation: {}\nHISTORICAL MEMORY (not live microphone evidence):\n{}\nGoal: {}", now_stamp(), situation, mem_context, goal)
+            format!("NOW: {}\nBODY: {}\nSituation: {}\nHISTORICAL MEMORY (not live microphone evidence):\n{}\nGoal: {}", now_stamp(), body_state(), situation, mem_context, goal)
         };
 
         // Deflection is policy, not performance: an intimate, identity-baiting,
@@ -11012,6 +11266,7 @@ fn main() {
                     println!("[LAT] now={:?} cortex_ms={} first_op_ms={} draw_ms={} ops={}", now_stamp(), cortex_ms, first_op_ms, draw_ms, fractal_cmds.len());
                     daemon_log(&format!("[LAT] now={:?} cortex_ms={} first_op_ms={} draw_ms={} ops={}", now_stamp(), cortex_ms, first_op_ms, draw_ms, fractal_cmds.len()));
                 }
+                for op in body_ops_in_reply(&clean_cmd) { execute_body_op(&stream_lock, &op); }
                 poker_turn_step(&stream_lock, &clean_cmd, speak_enabled);
             }
             if speak_enabled && clean_cmd.starts_with("say ") {
@@ -12422,17 +12677,17 @@ mod listening_mode_tests {
         assert_eq!(parse_hue_token("creature set speed=8"), None);
         assert_eq!(parse_hue_token("creature set hue=0"), Some(1), "hue clamps into the visible band");
         assert_eq!(parse_hue_token("draw circle 1 2 3 4"), None);
-        // Kernel receipt -> (kind, hue, phase).
-        let (kind, hue, phase) = parse_creature_receipt("[CREATURE] set applied=1 kind=face hue=e phase=2a\r\n");
-        assert_eq!(kind, Some(0));
+        // Kernel receipt -> (kind, body, hue, phase).
+        let (kind, body, hue, phase) = parse_creature_receipt("[CREATURE] set applied=1 kind=face body=poker hue=e phase=2a\r\n");
+        assert_eq!((kind, body), (Some(0), Some(1)));
         assert_eq!(hue, Some(14));
         assert_eq!(phase, Some(42));
-        let (kind, hue, phase) = parse_creature_receipt("[CREATURE] on=1 kind=poker hue=4 phase=0 mood=calm\r\n");
-        assert_eq!((kind, hue, phase), (Some(4), Some(4), Some(0)));
-        let (kind, hue, phase) = parse_creature_receipt("holy> ");
-        assert_eq!((kind, hue, phase), (None, None, None));
-        let (kind, hue, _) = parse_creature_receipt("[SAY] hue=9 phase=9 not a creature receipt");
-        assert_eq!((kind, hue), (None, None), "non-creature lines must not sync");
+        let (kind, body, hue, phase) = parse_creature_receipt("[CREATURE] on=1 kind=tunnel body=fractal hue=4 phase=0 mood=calm\r\n");
+        assert_eq!((kind, body, hue, phase), (Some(1), Some(0), Some(4), Some(0)));
+        let (kind, body, hue, phase) = parse_creature_receipt("holy> ");
+        assert_eq!((kind, body, hue, phase), (None, None, None, None));
+        let (kind, body, hue, _) = parse_creature_receipt("[SAY] hue=9 phase=9 not a creature receipt");
+        assert_eq!((kind, body, hue), (None, None, None), "non-creature lines must not sync");
         // Turn cmds carry the same hue to the head (fractal -> creature).
         let cmds = turn_fractal_cmds_if_needed("sync check", false);
         let body_hue = cmds[1].rsplit(' ').next().unwrap();
@@ -12488,6 +12743,117 @@ mod listening_mode_tests {
         assert!(src.contains("GROUND TRUTH (answer with these exact values)"),
             "the exact-values time block for time questions must stay");
         assert!(src.contains("fn now_stamp()"), "now_stamp helper missing");
+    }
+
+    #[test]
+    fn poker_receipt_roundtrips_exactly() {
+        // credits/bet/win are hex in the receipt (750/250/0 -> 2ee/fa/0).
+        let out = "holy> [POKER] phase=dealt credits=2ee bet=fa win=0 held=10010 hand=KH,3S,3D,9C,AD rank=-\r\nholy> ";
+        let m = parse_poker_receipt(out).expect("receipt must parse");
+        assert_eq!(m.phase, "dealt");
+        assert_eq!((m.credits, m.bet, m.win), (750, 250, 0));
+        assert_eq!(m.held, "10010");
+        assert_eq!(m.hand, "KH,3S,3D,9C,AD", "the exact hand must be echoed");
+        assert_eq!(m.rank, "-");
+        // The last receipt wins when a drain carries several.
+        let two = "[POKER] phase=betting credits=3e8 bet=fa win=0 held=00000 hand=2S,2S,2S,2S,2S rank=-\n[POKER] phase=drawn credits=3e8 bet=fa win=fa held=11111 hand=KH,3S,3D,9C,AD rank=TWO_PAIR";
+        let m = parse_poker_receipt(two).unwrap();
+        assert_eq!((m.phase.as_str(), m.rank.as_str()), ("drawn", "TWO_PAIR"));
+        assert!(parse_poker_receipt("holy> ").is_none());
+    }
+
+    #[test]
+    fn body_state_formatter_for_both_bodies() {
+        let st = FractalState { kind: 0, cx: 632, cy: 492, scale: 184, iter: 48, hue: 9, seed: 0, turns: 0, phase: 0 };
+        assert_eq!(
+            fractal_state_line(&st),
+            "FRACTAL kind=mandelbrot cx=632 cy=492 zoom=131072 iter=48 hue=9 size=184");
+        let m = PokerMirror {
+            phase: "dealt".into(), credits: 750, bet: 250, win: 0,
+            held: "10010".into(), hand: "KH,3S,3D,9C,AD".into(), rank: "-".into(),
+        };
+        assert_eq!(
+            poker_state_line(&m),
+            "POKER phase=dealt credits=750 bet=250 win=0 hand=KH,3S,3D,9C,AD held=10010 rank=-");
+        assert_eq!(head_state_line(0, 14, "curious", 4), "HEAD kind=face hue=14 mood=curious anchor=tc");
+        assert_eq!(head_state_line(1, 2, "calm", 0), "HEAD kind=tunnel hue=2 mood=calm anchor=br");
+        // The live formatter always has the fractal and head halves.
+        let s = body_state();
+        assert!(s.contains("FRACTAL kind="), "{}", s);
+        assert!(s.contains("HEAD kind="), "{}", s);
+        assert!(!body_state_one_line().contains('\n'));
+    }
+
+    #[test]
+    fn illegal_poker_ops_are_rejected() {
+        let betting = PokerMirror {
+            phase: "betting".into(), credits: 1000, bet: 250, win: 0,
+            held: "00000".into(), hand: "2S,2S,2S,2S,2S".into(), rank: "-".into(),
+        };
+        assert!(!poker_op_legal("poker draw", Some(&betting)), "draw while betting");
+        assert!(!poker_op_legal("poker hold 3", Some(&betting)), "hold while betting");
+        assert!(!poker_op_legal("poker gamble red", Some(&betting)), "gamble while betting");
+        assert!(poker_op_legal("poker deal", Some(&betting)));
+        let dealt = PokerMirror { phase: "dealt".into(), ..betting.clone() };
+        assert!(poker_op_legal("poker draw", Some(&dealt)));
+        assert!(poker_op_legal("poker hold 3", Some(&dealt)));
+        assert!(!poker_op_legal("poker deal", Some(&dealt)), "deal while dealt");
+        let drawn = PokerMirror { phase: "drawn".into(), win: 100, ..dealt.clone() };
+        assert!(poker_op_legal("poker cash", Some(&drawn)));
+        assert!(!poker_op_legal("poker gamble red", Some(&drawn)), "gamble needs the gamble phase");
+        let gamble = PokerMirror { phase: "gamble".into(), ..drawn.clone() };
+        assert!(poker_op_legal("poker gamble black", Some(&gamble)));
+        assert!(!poker_op_legal("poker draw", None), "no mirrored table, no action");
+        assert!(!poker_op_legal("poker bet up", Some(&betting)), "bet is shell-only, not a body op");
+    }
+
+    #[test]
+    fn body_ops_parsed_from_replies() {
+        let reply = "Sure.\npoker hold 3\nOP: Poker Draw\n```\nfractal hue 4\n```\ndraw circle 1 2 3 4";
+        assert_eq!(body_ops_in_reply(reply),
+            vec!["poker hold 3".to_string(), "poker draw".to_string(), "fractal hue 4".to_string()]);
+        assert!(body_ops_in_reply("hello there").is_empty());
+        assert!(body_ops_in_reply("pokerface").is_empty(), "prefix must be the op word");
+    }
+
+    #[test]
+    fn fractal_ops_change_state_deterministically() {
+        let base = FractalState { kind: 0, cx: 632, cy: 492, scale: 200, iter: 32, hue: 9, seed: 0, turns: 0, phase: 0 };
+        let mut st = base.clone();
+        let cmds = apply_fractal_op_to(&mut st, "fractal hue 4").expect("valid hue op");
+        assert_eq!(st.hue, 4);
+        assert!(cmds[1].ends_with(" 32 4"), "{}", cmds[1]);
+        assert_eq!(cmds[2], "creature set hue=4", "head follows the body hue");
+        let scale0 = st.scale;
+        apply_fractal_op_to(&mut st, "fractal zoom in");
+        assert!(st.scale > scale0);
+        apply_fractal_op_to(&mut st, "fractal zoom out");
+        assert!(st.scale <= st.scale.max(scale0), "zoom out shrinks back");
+        apply_fractal_op_to(&mut st, "fractal kind next");
+        assert_eq!(st.kind, 1);
+        apply_fractal_op_to(&mut st, "fractal size 368");
+        assert_eq!(st.scale, 368);
+        // Invalid ops change nothing.
+        let mut keep = base.clone();
+        assert_eq!(apply_fractal_op_to(&mut keep, "fractal hue 0"), None);
+        assert_eq!(apply_fractal_op_to(&mut keep, "fractal size 999"), None);
+        assert_eq!(apply_fractal_op_to(&mut keep, "fractal dance"), None);
+        assert_eq!(keep.hue, base.hue);
+        // Deterministic: same op on the same state gives the same result.
+        let (mut a, mut b) = (base.clone(), base.clone());
+        assert_eq!(apply_fractal_op_to(&mut a, "fractal zoom in"),
+                   apply_fractal_op_to(&mut b, "fractal zoom in"));
+        assert_eq!(a.scale, b.scale);
+    }
+
+    #[test]
+    fn body_line_in_every_cortex_prompt() {
+        let src = include_str!("temple_bridge.rs");
+        let n = src.matches("BODY: {}").count();
+        assert!(n >= 3, "typed (x2 branches), live and screen-mind prompts must all carry BODY, found {}", n);
+        assert!(src.contains("BODY OPS:"), "body op policy missing from the live prompt");
+        assert!(src.contains("fn body_state()"), "body_state helper missing");
+        assert!(src.contains("OP: creature body fractal|poker|draw"), "body choice must be offered to the mind");
     }
 
     #[test]

@@ -105,6 +105,8 @@ fn poker_command(rest: &str) {
         if let Ok(s) = core::str::from_utf8(&line[..n]) { console::puts(s); console::puts("\n"); }
     }
     render_poker();
+    // One machine-readable receipt per command: the bridge mirrors it so the
+    // cortex prompt can carry the real table (phase, money, exact hand).
     serial::puts("[POKER] phase=");
     with_poker(|p| {
         serial::puts(match p.phase {
@@ -119,8 +121,22 @@ fn poker_command(rest: &str) {
         serial::put_hex(p.bet.max(0) as u64);
         serial::puts(" win=");
         serial::put_hex(p.win.max(0) as u64);
+        serial::puts(" held=");
+        let mut held = [b'0'; 5];
+        for i in 0..5 { if p.held[i] { held[i] = b'1'; } }
+        if let Ok(s) = core::str::from_utf8(&held) { serial::puts(s); }
+        serial::puts(" hand=");
+        for i in 0..5 {
+            if i > 0 { serial::puts(","); }
+            let c = p.hand[i];
+            if let Ok(s) = core::str::from_utf8(&[c.rank_char()]) { serial::puts(s); }
+            if let Ok(s) = core::str::from_utf8(&[c.suit_char()]) { serial::puts(s); }
+        }
         serial::puts(" rank=");
-        serial::puts(p.rank.name());
+        // Underscores keep the rank one token ("JACKS_OR_BETTER") for parsers.
+        for b in p.rank.name().bytes() {
+            if let Ok(s) = core::str::from_utf8(&[if b == b' ' { b'_' } else { b }]) { serial::puts(s); }
+        }
         serial::puts("\r\n");
     });
 }
@@ -1705,15 +1721,17 @@ fn exec(line: &str) {
             }
         }
         cmd if cmd.starts_with("creature") => {
-            let was_poker = crate::creature::kind() == crate::creature::KIND_POKER;
+            let was_poker = crate::creature::body() == crate::creature::BODY_POKER;
             if !crate::creature::exec(cmd) {
                 console::puts("creature: unknown command\n");
             } else {
                 console::puts("creature: ok\n");
             }
-            // Leaving poker frees the body band: erase the table so the next
-            // scene starts clean instead of over old cards.
-            if was_poker && crate::creature::kind() != crate::creature::KIND_POKER {
+            // Entering poker draws the table; leaving erases it so the next
+            // body starts clean instead of over old cards.
+            if crate::creature::body() == crate::creature::BODY_POKER {
+                render_poker();
+            } else if was_poker {
                 FbCanvas.clear_body();
             }
         }
