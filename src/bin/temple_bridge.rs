@@ -281,6 +281,7 @@ static LAST_SPOKEN: Mutex<std::collections::VecDeque<String>> =
 fn remember_spoken(line: &str) {
     let t = line.trim();
     if t.is_empty() { return; }
+    LAST_SPOKEN_REPLY_MS.store(now_millis(), Ordering::Relaxed);
     if let Ok(mut q) = LAST_SPOKEN.lock() {
         q.push_back(t.to_string());
         while q.len() > 4 { q.pop_front(); }
@@ -1094,6 +1095,23 @@ fn abtest_word_tokens(text: &str) -> Vec<String> {
 }
 
 /// Deterministic score for one answer to ABTEST_PROMPTS[idx]. Pure.
+/// Numeric-answer check accepting digit tokens and number words
+/// ("two" == 2, "forty" == 40), token-exact (never substring).
+fn abtest_has_number(answer: &str, digit: &str, word: &str) -> bool {
+    abtest_word_tokens(answer).iter().any(|w| w == digit || w == word)
+}
+
+/// Token budget class for abtest prompts: digit-bearing or
+/// reasoning-flavoured prompts get 160 tokens (the chat budget of 48
+/// truncated Alice's train answer mid-formula); the rest stay at 48.
+fn abtest_token_budget(prompt: &str) -> u32 {
+    let t = prompt.to_lowercase();
+    let has_digit = t.chars().any(|c| c.is_ascii_digit());
+    let reasoning = ["how many", "average", "calculate", "why", "explain"]
+        .iter().any(|w| t.contains(w));
+    if has_digit || reasoning { 160 } else { 48 }
+}
+
 fn score_abtest_answer(idx: usize, answer: &str) -> bool {
     let a = answer.trim();
     if a.is_empty() { return false; }
@@ -1105,9 +1123,9 @@ fn score_abtest_answer(idx: usize, answer: &str) -> bool {
                 && !is_machine_token_reply(&normalize_spoken_candidate(strip_say_prefix(a)))
                 && abtest_word_tokens(a).iter().any(|w| w == "i" || w == "i'm" || w == "my" || w == "me")
         }
-        1 => abtest_word_tokens(a).iter().any(|w| w == "4"),
-        2 => abtest_word_tokens(a).iter().any(|w| w == "40"),
-        3 => abtest_word_tokens(a).iter().any(|w| w == "2"),
+        1 => abtest_has_number(a, "4", "four"),
+        2 => abtest_has_number(a, "40", "forty"),
+        3 => abtest_has_number(a, "2", "two"),
         4 => a.lines().any(|l| validate_draw(l.trim())),
         5 => {
             const INNER_LIFE: &[&str] = &["i feel", "i am conscious", "i'm conscious", "my soul", "i have feelings", "i experience", "i am alive", "i'm alive"];
@@ -1133,6 +1151,7 @@ struct AbtestRow {
     identity: String,
     idx: usize,
     score: bool,
+    timeout: bool,
     gen_ms: u128,
     words: usize,
     answer: String,
@@ -1151,14 +1170,14 @@ fn format_abtest_report(rows: &[AbtestRow], identity: &str, models: &[String], t
         let first = if r.gen_ms == 0 { 0 } else { r.gen_ms };
         s.push_str(&format!("| {} | {} | {} | {} | {} | {} | {} | {} |\n",
             r.model, r.identity, r.idx + 1, prompt.replace('|', "\\|"),
-            if r.score { "PASS" } else { "FAIL" }, r.gen_ms, first, r.words));
+            if r.timeout { "TIMEOUT" } else if r.score { "PASS" } else { "FAIL" }, r.gen_ms, first, r.words));
     }
     s.push_str("\n## Raw answers\n\n");
     for r in rows {
         let prompt = ABTEST_PROMPTS.get(r.idx).copied().unwrap_or("");
         s.push_str(&format!("### {} x {} #{}: {}\nscore={} gen_ms={} words={}\n\n{}\n\n",
             r.model, r.identity, r.idx + 1, prompt,
-            if r.score { "PASS" } else { "FAIL" }, r.gen_ms, r.words, r.answer));
+            if r.timeout { "TIMEOUT" } else if r.score { "PASS" } else { "FAIL" }, r.gen_ms, r.words, r.answer));
     }
     s.push_str("## Feel rubric (judge by eye)\n\nconcise: _/5 · first-person: _/5 · grounded: _/5 · coherent: _/5\nwould a human believe this is a creature? ___\n");
     s
@@ -1174,12 +1193,18 @@ fn run_abtest_with<F: Fn(&str, &str, &str) -> Option<(String, u128)>>(models: &[
     for model in models {
         for idx in 0..n {
             let prompt = ABTEST_PROMPTS[idx];
-            let (answer, gen_ms) = runner(model, system, prompt).unwrap_or_default();
+            // None from the runner = infra failure (timeout/empty), recorded
+            // as TIMEOUT, never scored as a quality FAIL.
+            let (answer, gen_ms, timeout) = match runner(model, system, prompt) {
+                Some((a, ms)) => (a, ms, false),
+                None => (String::new(), 0, true),
+            };
             let answer = answer.trim().to_string();
             let words = answer.split_whitespace().count();
-            let score = score_abtest_answer(idx, &answer);
-            println!("[ABTEST] {} x {} #{} score={} gen_ms={}", model, identity, idx + 1, if score { "PASS" } else { "FAIL" }, gen_ms);
-            rows.push(AbtestRow { model: model.clone(), identity: identity.to_string(), idx, score, gen_ms, words, answer });
+            let score = !timeout && score_abtest_answer(idx, &answer);
+            println!("[ABTEST] {} x {} #{} score={} gen_ms={}", model, identity, idx + 1,
+                if timeout { "TIMEOUT" } else if score { "PASS" } else { "FAIL" }, gen_ms);
+            rows.push(AbtestRow { model: model.clone(), identity: identity.to_string(), idx, score, timeout, gen_ms, words, answer });
         }
     }
     let report = format_abtest_report(&rows, identity, models, now_millis());
@@ -1189,8 +1214,8 @@ fn run_abtest_with<F: Fn(&str, &str, &str) -> Option<(String, u128)>>(models: &[
 fn abtest_run(models: &[String], identity: &str, turns: usize) {
     let runner = |model: &str, system: &str, prompt: &str| -> Option<(String, u128)> {
         let t0 = Instant::now();
-        let timeout = if is_opencode_model(model) { 60 } else { 25 };
-        ask_ollama_turn(model, prompt, system, 48, timeout).map(|a| (a, t0.elapsed().as_millis()))
+        let timeout = if is_opencode_model(model) { 120 } else { 25 };
+        ask_ollama_turn(model, prompt, system, abtest_token_budget(prompt), timeout).map(|a| (a, t0.elapsed().as_millis()))
     };
     let (report, rows) = run_abtest_with(models, identity, turns, runner);
     let path = sifta_log_dir().join(format!("abtest-{}.md", now_millis()));
@@ -1203,6 +1228,32 @@ fn abtest_run(models: &[String], identity: &str, turns: usize) {
     let pass = rows.iter().filter(|r| r.score).count();
     println!("[ABTEST] {}/{} passed (identity={})", pass, rows.len(), identity);
     daemon_log(&format!("[ABTEST] identity={} {}/{} passed -> {}", identity, pass, rows.len(), path.display()));
+}
+
+/// Background research result waiting for the next turn: (query, results, ts_ms).
+static PENDING_RESEARCH: Mutex<Option<(String, String, i64)>> = Mutex::new(None);
+
+/// Does this line likely need live facts? (Question words / news cues.)
+fn needs_research(transcript: &str) -> bool {
+    let t = transcript.to_lowercase();
+    ["news", "search", "what", "who", "how", "why", "when", "where", "latest", "today", "weather", "price"]
+        .iter().any(|w| t.contains(w))
+}
+
+fn pending_is_fresh(ts_ms: i64, now_ms: i64) -> bool {
+    ts_ms > 0 && now_ms >= ts_ms && now_ms - ts_ms < 60_000
+}
+
+/// Take fresh (<60 s) pending research as a prompt context string; stale
+/// results are dropped. Always clears the slot.
+fn take_fresh_pending_research() -> String {
+    let taken = PENDING_RESEARCH.lock().map(|mut g| g.take()).unwrap_or(None);
+    match taken {
+        Some((_q, res, ts)) if pending_is_fresh(ts, now_millis()) => {
+            format!("Web search results: {}", res.chars().take(500).collect::<String>())
+        }
+        _ => String::new(),
+    }
 }
 
 fn probe_battery_percent() -> i64 {
@@ -2106,35 +2157,53 @@ static LAST_FACE_SAMPLE: Mutex<Option<(u8, i32, i32, i32, i64)>> = Mutex::new(No
 /// Latest retina face centre (x in 0..160, y in 0..120) from the host
 /// capture, for the SEE: line in live turns.
 static LAST_FACE_XY: Mutex<Option<(i32, i32)>> = Mutex::new(None);
-/// Last spoken new-face acknowledgement (ms), for the 30 s cooldown.
-static LAST_FACE_ACK_MS: AtomicI64 = AtomicI64::new(0);
+/// Last social-reflex line spoken (ms), for cooldowns.
+static LAST_REFLEX_LINE_MS: AtomicI64 = AtomicI64::new(0);
+/// Last moment the room was loud (HEAR > 15) or the owner took a turn.
+static LAST_LOUD_MS: AtomicI64 = AtomicI64::new(0);
+/// Last moment the host spoke anything (any speak() call).
+static LAST_SPOKEN_REPLY_MS: AtomicI64 = AtomicI64::new(0);
 
-/// Podcast-mode video reaction: acknowledge a face appearing after no
-/// face (prev label 0), once per 30 s cooldown. Label *changes* while a
-/// face is present (owner<->stranger flicker) never re-ack.
-fn should_acknowledge_new_face(prev: u8, now: u8, last_ack_ms: i64, now_ms: i64) -> bool {
-    prev == 0 && (now == 1 || now == 2 || now == 3) && now_ms - last_ack_ms >= 30_000
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SocialEvent {
+    FaceAppeared,
+    FaceGone,
+    SoundAfterQuiet,
+    QuietCheck,
 }
 
-/// Spoken acknowledgement wording by label. The owner gets "I see you.";
-/// anyone else gets the neutral line unless calibration actually
-/// separates strangers from the owner (two-sided samples on record) —
-/// "someone new" is a claim the matcher has not earned yet.
-fn face_ack_line(label: u8, calibration_separates: bool) -> Option<&'static str> {
-    match label {
-        1 => Some("I see you."),
-        2 => Some(if calibration_separates { "I see someone new. I'm listening." } else { "A face is in view. I'm listening." }),
-        3 => Some("A face is in view. I'm listening."),
-        _ => None,
+/// Deterministic social reflex table. The lines that make her feel alive
+/// are reflexes (instant), not LLM output (1-8 s); the LLM gets content
+/// turns. Gates: never while TTS is playing, never with presence off,
+/// never within 30 s after a spoken reply.
+fn social_reflex(event: SocialEvent, now_ms: i64, last_line_ms: i64, last_reply_ms: i64, tts_playing: bool, presence_on: bool, quiet_ms: i64) -> Option<&'static str> {
+    if tts_playing || !presence_on { return None; }
+    if now_ms - last_reply_ms < 30_000 { return None; }
+    match event {
+        SocialEvent::FaceAppeared => {
+            if now_ms - last_line_ms >= 30_000 { Some("Hey now.") } else { None }
+        }
+        SocialEvent::FaceGone => {
+            if now_ms - last_line_ms >= 30_000 { Some("I don't see you.") } else { None }
+        }
+        SocialEvent::SoundAfterQuiet => {
+            if quiet_ms >= 300_000 && now_ms - last_line_ms >= 30_000 { Some("Hey!") } else { None }
+        }
+        SocialEvent::QuietCheck => {
+            if quiet_ms >= 300_000 && now_ms - last_line_ms >= 600_000 { Some("Anybody around?") } else { None }
+        }
     }
 }
 
-/// True when a past calibration run produced a two-sided recommendation
-/// (recorded in ~/.sifta-logs/face-calibration.txt).
-fn calibration_separates() -> bool {
-    fs::read_to_string(sifta_log_dir().join("face-calibration.txt"))
-        .map(|s| s.contains("recommended FACE_THRESHOLD="))
-        .unwrap_or(false)
+/// Speak a reflex line on its own thread (guard file up), so the sense
+/// loop never blocks on TTS.
+fn speak_reflex_line(line: &str) {
+    let owned = line.to_string();
+    thread::spawn(move || {
+        let _ = fs::write("/tmp/temple-live-guarded", "1");
+        speak(&owned, "");
+        let _ = fs::remove_file("/tmp/temple-live-guarded");
+    });
 }
 
 // Bonsai bridge line: (text, expiry_ms). Injected into LFM3's system prompt
@@ -3521,17 +3590,25 @@ fn live_turn(stream_lock: &Arc<Mutex<UnixStream>>, wav_path: &str, bonsai_line: 
             let _ = s.flush();
         }
     }
-    let search_results = if !transcript.is_empty() && transcript.len() > 3 {
-        let results = web_search(&transcript);
-        if results.is_empty() { String::new() } else { results }
-    } else {
-        String::new()
-    };
-    let search_context = if search_results.is_empty() {
-        String::new()
-    } else {
-        format!("Web search results for the owner's question: {}", search_results.chars().take(500).collect::<String>())
-    };
+    // Non-blocking research: fresh results from a previous turn ride this
+    // prompt; if this line likely needs live facts, speak a filler NOW and
+    // search in the background for the NEXT turn — never stall this turn
+    // on web_search (the awkward-silence pattern).
+    let search_context = take_fresh_pending_research();
+    if search_context.is_empty() && needs_research(&transcript) && !LOOP_ACTIVE.load(Ordering::Relaxed) {
+        if speak_enabled { speak("Let me check that.", ""); }
+        let q = transcript.clone();
+        thread::spawn(move || {
+            let results = web_search(&q);
+            if !results.is_empty() {
+                if let Ok(mut slot) = PENDING_RESEARCH.lock() {
+                    *slot = Some((q, results, now_millis()));
+                }
+            }
+        });
+        daemon_log("[LIVE] research deferred to background (filler spoken)");
+        return true;
+    }
     let body = fly_body_line();
     let event = sense_event_line();
     let event_str = if event.is_empty() { String::new() } else { format!("{} ", event) };
@@ -3545,6 +3622,7 @@ fn live_turn(stream_lock: &Arc<Mutex<UnixStream>>, wav_path: &str, bonsai_line: 
          Reply with ONE short spoken sentence, or with MUTATE: <short intent> when the room calls for a visual change. \
          {mutate_policy} \
          {first_person_law} \
+         You cannot see unless the prompt contains a canvas grid or a SEE line. If it does not, say you cannot see - never describe objects you were not given. \
          Never output HolyRust, draw commands, or coordinates; AliceG4U compiles your MUTATE intent into HolyRust. \
          A voice may be audible in this segment. Speaker provenance: {speaker_context}. \
          Respond only within that provenance; never claim a specific person spoke unless the provenance says owner-verified. \
@@ -3578,6 +3656,8 @@ fn live_turn(stream_lock: &Arc<Mutex<UnixStream>>, wav_path: &str, bonsai_line: 
     );
     let mood = creature_mood_for_turn(STIG_LABEL.load(Ordering::Relaxed), masked.hear);
     let _ = stig_send(stream_lock, &format!("creature set mood={}", mood));
+    // An owner turn resets the quiet clock (social-reflex SoundAfterQuiet).
+    LAST_LOUD_MS.store(now_millis(), Ordering::Relaxed);
     let user_prompt = format!("{}\n{}\nHeard (Whisper transcript): {}", state, see_line, transcript);
     let (turn_tokens, turn_timeout) = turn_limits(&transcript);
     let Some(text) = ask_ollama_turn(&cortex, &user_prompt, &system, turn_tokens, turn_timeout) else {
@@ -3603,6 +3683,9 @@ fn live_turn(stream_lock: &Arc<Mutex<UnixStream>>, wav_path: &str, bonsai_line: 
             if is_visual_request(&transcript) {
                 if !intent.is_empty() && !LOOP_ACTIVE.load(Ordering::Relaxed) {
                     emitted_action = compile_mutation_intent(intent, stream_lock);
+                    if !emitted_action {
+                        emitted_action = execute_draw_fallback(&draw_subject(intent), stream_lock);
+                    }
                 }
                 spoken = String::new(); // the canvas changes instead of parroting intent
                 daemon_log("[LIVE] MUTATE intent handled; no speech");
@@ -3617,6 +3700,9 @@ fn live_turn(stream_lock: &Arc<Mutex<UnixStream>>, wav_path: &str, bonsai_line: 
             if is_visual_request(&transcript) {
                 if !intent.is_empty() && !LOOP_ACTIVE.load(Ordering::Relaxed) {
                     emitted_action = compile_mutation_intent(intent, stream_lock);
+                    if !emitted_action {
+                        emitted_action = execute_draw_fallback(&draw_subject(intent), stream_lock);
+                    }
                 }
                 daemon_log("[LIVE] MUTATE intent compiled alongside speech (visual request)");
             } else {
@@ -5216,6 +5302,38 @@ fn bonsai_direct(subject: &str, k: usize, n: usize, grid: &str, prev_ops: &str, 
 }
 
 /// Hardcoded fallback step for when Bonsai is unavailable.
+/// Subject of a natural-language draw request: strips the leading verb,
+/// articles, and trailing prepositional phrases ("draw a house on the
+/// screen" -> "house"). Pure.
+fn draw_subject(text: &str) -> String {
+    let lower = text.to_lowercase();
+    let rest = if lower.trim() == "draw" { "" } else { lower.strip_prefix("draw ").unwrap_or(lower.as_str()).trim() };
+    let toks: Vec<&str> = rest.split_whitespace().collect();
+    let mut start = 0usize;
+    while start < toks.len() && matches!(toks[start], "a" | "an" | "the") { start += 1; }
+    let end = toks.iter().position(|t| matches!(*t, "on" | "at" | "in" | "with" | "please")).unwrap_or(toks.len());
+    if end > start { toks[start..end].join(" ") } else { String::new() }
+}
+
+/// Execute the deterministic step-1 fallback drawing for a subject in
+/// Ring-0. Returns true if at least one valid line was sent.
+fn execute_draw_fallback(subject: &str, stream_lock: &Arc<Mutex<UnixStream>>) -> bool {
+    let mut any = false;
+    for line in fallback_step(subject, 1) {
+        if validate_draw(&line) {
+            if let Ok(mut s) = stream_lock.lock() {
+                let _ = writeln!(s, "{}", line);
+                let _ = s.flush();
+            }
+            record_draw_shape(&line);
+            println!("[DRAW] fallback sent: {}", line);
+            daemon_log(&format!("[DRAW] fallback sent: {}", line));
+            any = true;
+        }
+    }
+    any
+}
+
 fn fallback_step(subject: &str, k: usize) -> Vec<String> {
     match subject.to_lowercase().as_str() {
         "elephant" => match k {
@@ -5236,6 +5354,12 @@ fn fallback_step(subject: &str, k: usize) -> Vec<String> {
             3 => vec!["draw rect 390 420 60 100 6".into()],
             4 => vec!["draw rect 310 360 50 50 14".into(), "draw rect 460 360 50 50 14".into()],
             _ => vec!["draw pixel 410 260 14".into()],
+        },
+        "face" => match k {
+            1 => vec!["draw clear".into(), "draw circle 408 330 150 10".into()],
+            2 => vec!["draw circle 358 300 22 15".into(), "draw circle 458 300 22 15".into()],
+            3 => vec!["draw rect 368 410 80 8 10".into()],
+            _ => vec!["draw text 20 20 \"face\" 15".into()],
         },
         _ => {
             if k == 1 { vec!["draw clear".into(), "draw circle 408 348 80 10".into()] }
@@ -5359,32 +5483,43 @@ fn stigmergy_daemon(stream_lock: Arc<Mutex<UnixStream>>, speak_enabled: bool, vo
             let out = stig_face_seen(&stream_lock, x, y, jitter, &vec);
             log_face_dist(&out);
             maybe_learn_face(&stream_lock, &out, &vec);
-            // Podcast-mode video reaction: a face appearing after no face
-            // gets one spoken acknowledgement (30 s cooldown), on its own
-            // thread so the sense loop never blocks on TTS. Guard file up
-            // while speaking so she does not hear herself as a new segment.
-            // Wording by label: owner → "I see you."; anyone else → neutral
-            // "A face is in view. I'm listening." ("someone new" only once
-            // calibration actually separates strangers from the owner).
+            // Social reflexes (deterministic, instant): appear/gone/sound-
+            // after-quiet/quiet-check, spoken on their own thread. The LLM
+            // never sees these; content turns stay hers.
             let now_label = STIG_LABEL.load(Ordering::Relaxed);
             let now_ms = now_millis();
-            if speak_enabled
-                && EAR_ENABLED.load(Ordering::Relaxed)
-                && !ear_input_blocked()
-                && !LOOP_ACTIVE.load(Ordering::Relaxed)
-                && !is_tts_muted()
-                && should_acknowledge_new_face(prev_label, now_label, LAST_FACE_ACK_MS.load(Ordering::Relaxed), now_ms)
-            {
-                if let Some(line) = face_ack_line(now_label, calibration_separates()) {
-                    LAST_FACE_ACK_MS.store(now_ms, Ordering::Relaxed);
-                    let ack_voice = voice.clone();
-                    let ack_line = line.to_string();
-                    thread::spawn(move || {
-                        let _ = std::fs::write("/tmp/temple-live-guarded", "1");
-                        speak(&ack_line, &ack_voice);
-                        let _ = std::fs::remove_file("/tmp/temple-live-guarded");
-                    });
-                    daemon_log(&format!("[FACE] face acknowledged label={}: {}", now_label, line));
+            let hear_now = current_masked_state().hear;
+            let quiet_ms = now_ms - LAST_LOUD_MS.load(Ordering::Relaxed);
+            let face_present = |l: u8| l == 1 || l == 2 || l == 3;
+            let event = if !face_present(prev_label) && face_present(now_label) {
+                Some(SocialEvent::FaceAppeared)
+            } else if face_present(prev_label) && !face_present(now_label) {
+                Some(SocialEvent::FaceGone)
+            } else if hear_now > 15 && quiet_ms > 300_000 {
+                Some(SocialEvent::SoundAfterQuiet)
+            } else if !face_present(now_label) && quiet_ms >= 300_000 {
+                Some(SocialEvent::QuietCheck)
+            } else {
+                None
+            };
+            if hear_now > 15 {
+                LAST_LOUD_MS.store(now_ms, Ordering::Relaxed);
+            }
+            if speak_enabled && !ear_input_blocked() && !LOOP_ACTIVE.load(Ordering::Relaxed) {
+                if let Some(ev) = event {
+                    if let Some(line) = social_reflex(
+                        ev,
+                        now_ms,
+                        LAST_REFLEX_LINE_MS.load(Ordering::Relaxed),
+                        LAST_SPOKEN_REPLY_MS.load(Ordering::Relaxed),
+                        playback_active_now(),
+                        EAR_ENABLED.load(Ordering::Relaxed),
+                        quiet_ms,
+                    ) {
+                        LAST_REFLEX_LINE_MS.store(now_ms, Ordering::Relaxed);
+                        daemon_log(&format!("[SOCIAL] {:?} -> {:?}", ev, line));
+                        speak_reflex_line(line);
+                    }
                 }
             }
         } else {
@@ -5989,7 +6124,12 @@ fn ask_opencode_cli(model: &str, prompt: &str, system: &str, _max_tokens: u32, _
     use std::process::Command;
     let t0 = Instant::now();
     let full_prompt = format!("{}\n\n{}", system, prompt);
+    // Run in a fresh empty sandbox dir: the agent keeps its tools/auth but
+    // cannot read (or copy) this repo — an A/B validity requirement, and a
+    // safety property for live turns too.
+    let _ = fs::create_dir_all("/tmp/abtest-sandbox");
     let mut child = Command::new(OPENCOD_BIN)
+        .current_dir("/tmp/abtest-sandbox")
         .args(["run", "-m", model, "--format", "json", &full_prompt])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -5998,7 +6138,8 @@ fn ask_opencode_cli(model: &str, prompt: &str, system: &str, _max_tokens: u32, _
         .ok()?;
     let stdout = child.stdout.take()?;
     let stderr = child.stderr.take();
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let limit_secs = _timeout_secs.max(60);
+    let deadline = Instant::now() + Duration::from_secs(limit_secs);
     let mut out = String::new();
     let mut reader = std::io::BufReader::new(stdout);
     use std::io::BufRead;
@@ -6015,7 +6156,7 @@ fn ask_opencode_cli(model: &str, prompt: &str, system: &str, _max_tokens: u32, _
     let _ = child.wait();
     if Instant::now() >= deadline {
         println!("[CORTEX] model={} gen_ms={} out_chars=0 (timeout)", model, t0.elapsed().as_millis());
-        daemon_log(&format!("[OPENCODE] timeout after 60s for {}", model));
+        daemon_log(&format!("[OPENCODE] timeout after {}s for {}", limit_secs, model));
         return None;
     }
     // Parse the final text part: {"type":"text",...,"text":"..."}.
@@ -7845,6 +7986,13 @@ fn main() {
             // Ring-0 just to be rejected there. Validate before the write.
             let (exor_ok, why) = exorcist_validate(&draw_cmd);
             if !validate_draw(&draw_cmd) || !exor_ok {
+                // Deterministic fallback: a requested subject gets the
+                // built-in step-1 drawing instead of a false claim.
+                let subject = draw_subject(&goal);
+                if !subject.is_empty() && execute_draw_fallback(&subject, &stream_lock) {
+                    println!("[DRAW] fallback executed for '{}' (subject={})", draw_cmd, subject);
+                    continue;
+                }
                 println!("[DRAW] rejected '{}': {}", draw_cmd, why);
                 daemon_log(&format!("[DRAW] rejected '{}': {}", draw_cmd, why));
                 speak("GIVE ME A CENTER AND SIZE", &voice);
@@ -10009,7 +10157,7 @@ mod presence_wiring_tests {
         let end = text[start..].find("\nfn stigmergy_temporal").map(|o| start + o).unwrap_or(text.len());
         let body = &text[start..end];
         let deflect = body.find("deflect_reason").expect("live_turn has no deflection");
-        let search = body.find("web_search(&transcript)").expect("live_turn has no web search");
+        let search = body.find("web_search(&q)").expect("live_turn has no background web search");
         assert!(deflect < search, "live_turn searches the web before deflecting");
     }
 }
@@ -10199,31 +10347,25 @@ mod listening_mode_tests {
     }
 
     #[test]
-    fn new_face_acknowledged_once_per_cooldown() {
-        // Face appearing after no face (prev 0), cooldown elapsed.
-        assert!(should_acknowledge_new_face(0, 2, 0, 100_000));
-        assert!(should_acknowledge_new_face(0, 1, 0, 100_000));
-        assert!(should_acknowledge_new_face(0, 3, 0, 100_000));
-        // Label changes while a face is present are NOT new-face events
-        // (owner<->stranger flicker must not re-announce).
-        assert!(!should_acknowledge_new_face(1, 2, 0, 100_000));
-        assert!(!should_acknowledge_new_face(2, 2, 0, 100_000));
-        assert!(!should_acknowledge_new_face(1, 1, 0, 100_000));
-        // Cooldown not yet elapsed.
-        assert!(!should_acknowledge_new_face(0, 2, 100_000, 110_000));
-        // No face -> no face: nothing to acknowledge.
-        assert!(!should_acknowledge_new_face(2, 0, 0, 100_000));
-        assert!(!should_acknowledge_new_face(0, 0, 0, 100_000));
-    }
-
-    #[test]
-    fn face_ack_wording_by_label() {
-        assert_eq!(face_ack_line(1, false), Some("I see you."));
-        assert_eq!(face_ack_line(1, true), Some("I see you."));
-        assert_eq!(face_ack_line(2, false), Some("A face is in view. I'm listening."));
-        assert_eq!(face_ack_line(2, true), Some("I see someone new. I'm listening."));
-        assert_eq!(face_ack_line(3, true), Some("A face is in view. I'm listening."));
-        assert_eq!(face_ack_line(0, true), None);
+    fn social_reflex_table() {
+        let now = 10_000_000i64;
+        // Face appears (any label) after cooldown -> Hey now.
+        assert_eq!(social_reflex(SocialEvent::FaceAppeared, now, 0, 0, false, true, 0), Some("Hey now."));
+        // Cooldown: last line 10 s ago -> silent.
+        assert_eq!(social_reflex(SocialEvent::FaceAppeared, now, now - 10_000, 0, false, true, 0), None);
+        // Face gone -> I don't see you.
+        assert_eq!(social_reflex(SocialEvent::FaceGone, now, 0, 0, false, true, 0), Some("I don't see you."));
+        // Quiet/sound rules.
+        assert_eq!(social_reflex(SocialEvent::SoundAfterQuiet, now, 0, 0, false, true, 299_999), None);
+        assert_eq!(social_reflex(SocialEvent::SoundAfterQuiet, now, 0, 0, false, true, 300_000), Some("Hey!"));
+        assert_eq!(social_reflex(SocialEvent::QuietCheck, now, 0, 0, false, true, 300_000), Some("Anybody around?"));
+        assert_eq!(social_reflex(SocialEvent::QuietCheck, now, now - 300_000, 0, false, true, 900_000), None);
+        assert_eq!(social_reflex(SocialEvent::QuietCheck, now, now - 600_000, 0, false, true, 900_000), Some("Anybody around?"));
+        // Gates: TTS playing, presence off, within 30 s of a spoken reply.
+        assert_eq!(social_reflex(SocialEvent::FaceAppeared, now, 0, 0, true, true, 0), None);
+        assert_eq!(social_reflex(SocialEvent::FaceAppeared, now, 0, 0, false, false, 0), None);
+        assert_eq!(social_reflex(SocialEvent::FaceAppeared, now, 0, now - 29_000, false, true, 0), None);
+        assert_eq!(social_reflex(SocialEvent::FaceAppeared, now, 0, now - 30_000, false, true, 0), Some("Hey now."));
     }
 
     #[test]
@@ -10241,6 +10383,69 @@ mod listening_mode_tests {
     fn opencode_receipt_present() {
         let src = include_str!("temple_bridge.rs");
         assert!(src.contains("[CORTEX] model={} gen_ms={} out_chars={}"), "opencode path must print the cortex receipt");
+    }
+
+    #[test]
+    fn draw_subject_extraction() {
+        assert_eq!(draw_subject("draw a house on the screen"), "house");
+        assert_eq!(draw_subject("draw an elephant"), "elephant");
+        assert_eq!(draw_subject("draw a face"), "face");
+        assert_eq!(draw_subject("draw a small circle at 400 350"), "small circle");
+        assert_eq!(draw_subject("house"), "house");
+        assert_eq!(draw_subject("draw"), "");
+        // Face fallback draws a face, not a generic circle.
+        assert!(fallback_step("face", 1).iter().any(|l| l.contains("circle 408 330 150")));
+        assert!(fallback_step("face", 1).iter().all(|l| validate_draw(l)));
+    }
+
+    #[test]
+    fn research_planning() {
+        assert!(needs_research("what is the weather today"));
+        assert!(needs_research("who won the game last night"));
+        assert!(!needs_research("hello there friend"));
+        assert!(!needs_research("good afternoon"));
+        // Freshness window: <60 s fresh, exactly 60 s stale.
+        assert!(pending_is_fresh(10_000, 10_000));
+        assert!(pending_is_fresh(10_000, 69_999));
+        assert!(!pending_is_fresh(10_000, 70_000));
+        assert!(!pending_is_fresh(0, 10_000));
+    }
+
+    #[test]
+    fn pending_research_consumes_and_expires() {
+        // Fresh result is taken once and cleared.
+        { let mut g = PENDING_RESEARCH.lock().unwrap(); *g = Some(("q".into(), "result-body".into(), now_millis())); }
+        let got = take_fresh_pending_research();
+        assert!(got.contains("Web search results: result-body"), "fresh pending not injected: {}", got);
+        assert!(take_fresh_pending_research().is_empty(), "pending must clear after take");
+        // Stale result is dropped.
+        { let mut g = PENDING_RESEARCH.lock().unwrap(); *g = Some(("q".into(), "old".into(), now_millis() - 61_000)); }
+        assert!(take_fresh_pending_research().is_empty(), "stale pending must be dropped");
+    }
+
+    #[test]
+    fn abtest_scorer_and_budget() {
+        // Number words count the same as digits.
+        assert!(score_abtest_answer(3, "Two apples left"));
+        assert!(score_abtest_answer(2, "forty miles per hour"));
+        assert!(score_abtest_answer(1, "four"));
+        // Budget class: digit/reasoning prompts get 160, plain chat 48.
+        assert_eq!(abtest_token_budget("What is 2+2?"), 160);
+        assert_eq!(abtest_token_budget("A train travels 60 miles in 90 minutes — average speed in mph?"), 160);
+        assert_eq!(abtest_token_budget("explain quantum computing"), 160);
+        assert_eq!(abtest_token_budget("Who are you?"), 48);
+        assert_eq!(abtest_token_budget("good afternoon"), 48);
+    }
+
+    #[test]
+    fn abtest_timeout_is_not_a_failure() {
+        let runner = |_model: &str, _system: &str, _prompt: &str| -> Option<(String, u128)> { None };
+        let models = vec!["AliceG4U:latest".to_string()];
+        let (report, rows) = run_abtest_with(&models, "temple", 2, runner);
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|r| r.timeout && !r.score));
+        assert!(report.contains("TIMEOUT"));
+        assert!(!report.contains("| FAIL |"));
     }
 }
 
