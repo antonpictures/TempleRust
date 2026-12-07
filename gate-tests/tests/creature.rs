@@ -204,21 +204,39 @@ fn hear_widens_the_face_mouth() {
 }
 
 #[test]
-fn shrinking_mouth_blit_covers_previous_rect() {
-    // Regression: erase_old used to clear has_dirty, so blit_union blitted
-    // only the NEW bounds and the erased ends of last frame's wider mouth
-    // stayed on the framebuffer as ghost rectangles.
+fn wandering_face_blit_covers_previous_bounds() {
+    // Regression (erase_old must not clear has_dirty, or blit_union would
+    // blit only the NEW bounds and ghost the previous frame's edges).
+    // The small face's mouth no longer extends past the sockets, so the
+    // wander drift is what changes bounds between renders: when the
+    // wander steps, the fixed blit covers the UNION (old bounds included),
+    // which is strictly larger than any single frame's bounds. With the
+    // bug every render blits exactly its own bounds (constant area).
     let _g = fresh("face");
-    jit::SCRATCH5.store(100, Ordering::Relaxed); // widest mouth (capped)
-    run(4);
-    console::reset();
-    jit::SCRATCH5.store(0, Ordering::Relaxed); // narrow mouth
-    run(2); // exactly one render at EVERY_SMALL=2
-    assert_eq!(console::BLIT_CALLS.load(Ordering::Relaxed), 1, "expected one render");
-    let px = console::BLIT_PIXELS.load(Ordering::Relaxed) as usize;
-    // Narrow-bounds-only would be ~492x342=168k px (eyes + narrow mouth).
-    // The union with the previous wide frame must be well above that.
-    assert!(px > 185_000, "shrinking frame blit missed the old rect: {} px", px);
+    run(2); // first render: no previous frame, blit = own bounds
+    let first_px = console::BLIT_PIXELS.load(Ordering::Relaxed) as usize;
+    assert!(first_px > 0);
+    let mut max_px = first_px;
+    for _ in 0..40 {
+        console::reset();
+        run(2); // one render per 2 ticks
+        let px = console::BLIT_PIXELS.load(Ordering::Relaxed) as usize;
+        if px > max_px { max_px = px; }
+    }
+    assert!(max_px > first_px,
+        "no render ever covered the previous bounds (first={} max={}) — erase/blit union broken",
+        first_px, max_px);
+}
+
+#[test]
+fn wander_stays_on_screen() {
+    // The face roams via wander(); every sampled phase must keep the
+    // (small) face fully inside the 1264x684 canvas with gaze lean room.
+    for phase in (0u16..4000).step_by(37) {
+        let (wx, wy) = creature::wander(phase);
+        assert!(wx.abs() <= 120, "wander x {} out of range", wx);
+        assert!(wy.abs() <= 56, "wander y {} out of range", wy);
+    }
 }
 
 #[test]

@@ -1517,17 +1517,25 @@ fn alien_send_batch(stream_lock: &Arc<Mutex<UnixStream>>, ops: &[String]) -> boo
     out.contains("holy> ")
 }
 
-fn alien_fallback_feedback(correct: bool, concept: &str) -> Vec<String> {
-    if correct {
-        vec!["draw circle 632 342 140 2".to_string()]
-    } else {
-        let mut v = vec![
-            "draw line 560 270 704 414 4".to_string(),
-            "draw line 704 270 560 414 4".to_string(),
-        ];
-        v.extend(fallback_step(&concept.to_lowercase(), 2));
-        v.into_iter().filter(|l| validate_draw(l)).take(4).collect()
+/// Deterministic feedback drawing in a reserved top-left box (160x80,
+/// bordered), never over the artwork: scrub the box interior, border it,
+/// then green circle (correct) or red X + 2 concept detail strokes (wrong).
+fn alien_feedback_cmds(correct: bool, concept: &str) -> Vec<String> {
+    let mut v: Vec<String> = Vec::new();
+    let mut y = 24;
+    while y < 88 {
+        v.push(format!("draw line 24 {} 168 {} 0", y, y));
+        y += 8;
     }
+    v.push("draw rect 16 16 160 80 15".to_string());
+    if correct {
+        v.push("draw circle 96 56 28 2".to_string());
+    } else {
+        v.push("draw line 56 32 136 80 4".to_string());
+        v.push("draw line 136 32 56 80 4".to_string());
+        v.extend(fallback_step(&concept.to_lowercase(), 2).into_iter().filter(|l| validate_draw(l)).take(2));
+    }
+    v
 }
 
 #[derive(Clone)]
@@ -1589,21 +1597,19 @@ fn run_alien_with<F: FnMut(&str, &str, &str) -> AlienGen, S: FnMut(&[String]), G
         } else {
             gen.ops.clone()
         };
+        // Fresh canvas per round: no accumulation from previous rounds.
+        sender(&["draw clear".to_string()]);
         sender(&draw_ops);
-        print!("[ALIEN] what is it? > ");
+        print!("[ALIEN] round {}/{} — {} letters. what is it? > ", i + 1, rounds, concept.len());
         let _ = std::io::stdout().flush();
         let guess_raw = read_guess();
         let guess = normalize_guess(&guess_raw);
         let correct = guess == concept.to_lowercase();
         if correct { report.score += 1; }
 
-        let fb_prompt = alien_feedback_prompt(guess_raw.trim(), concept);
-        let fb_gen = runner(model, ALIEN_SYSTEM, &fb_prompt);
-        let feedback_ops: Vec<String> = if fb_gen.ops.is_empty() {
-            alien_fallback_feedback(correct, concept)
-        } else {
-            fb_gen.ops
-        };
+        // Feedback is deterministic and boxed — never the model's freehand
+        // over the artwork (and never a wasted generation call).
+        let feedback_ops = alien_feedback_cmds(correct, concept);
         sender(&feedback_ops);
         println!("[ALIEN] round {}: concept={} guess={:?} correct={} first_op_ms={}", i + 1, concept, guess, correct, gen.first_op_ms);
         report.rounds.push(AlienRound {
@@ -6559,7 +6565,7 @@ const CORTEX_CODE_MAX_TOKENS: u32 = 300;
 /// Pure and deterministic so it can be unit-tested without a model.
 fn turn_limits(goal: &str) -> (u32, u64) {
     let g = goal.to_lowercase();
-    for kw in ["save", "jit", "patch", "frame", "draw", "paint", "code", "impress"] {
+    for kw in ["save", "jit", "patch", "frame", "draw", "paint", "code", "impress", "animat", "graphic", "visual"] {
         if g.contains(kw) {
             return (CORTEX_CODE_MAX_TOKENS, CORTEX_CODE_TIMEOUT_SECS);
         }
@@ -10004,7 +10010,30 @@ fn main() {
             }
             { let mut lc = LAST_CORTEX_ACTION.lock().unwrap(); *lc = clean_cmd.clone(); }
             write_awareness_ledger(&*LAST_SCRATCH.lock().unwrap(), "cortex");
-            // Authorship: record which cortex proposed this code in the shared ledger.
+            let (mut ok, mut reason) = exorcist_validate(&clean_cmd);
+            if !ok && reason.contains("unbalanced") {
+                // Code truncated mid-expression by the chat budget: one
+                // retry at code budget with a completion instruction.
+                println!("[CORTEX] unbalanced output — retrying once at code budget");
+                daemon_log(&format!("[CORTEX] unbalanced retry: {}", reason));
+                let retry_prompt = format!("{}\nComplete the expression, keep it under 400 chars.", user_prompt);
+                if let Some(cmd2) = ask_ollama_turn(&current_model, &retry_prompt, SYSTEM_PROMPT, 300, 60) {
+                    let mut c2 = sanitize_llm_cmd(&cmd2);
+                    c2 = c2.trim().to_string();
+                    if !c2.starts_with("say ") && !c2.starts_with("jit ") && !c2.starts_with("patch ") && !c2.starts_with("save ")
+                        && !c2.starts_with("fly ") && c2 != "fly"
+                        && !c2.starts_with("draw ") && !c2.starts_with("canvas ") {
+                        c2 = say_wrap(&c2);
+                    }
+                    let (ok2, reason2) = exorcist_validate(&c2);
+                    if ok2 { clean_cmd = c2; ok = true; reason = reason2; } else { reason = reason2; }
+                }
+            }
+            if !ok {
+                println!("[EXORCIST] Pre-gate caught error: {}", reason);
+                continue;
+            }
+            // Authorship AFTER validation: broken code never enters memory.
             if clean_cmd.starts_with("save ") || clean_cmd.starts_with("patch ") {
                 let slot = if clean_cmd.starts_with("save frame ") {
                     clean_cmd[11..].split_whitespace().next().unwrap_or("frame").to_string()
@@ -10014,11 +10043,6 @@ fn main() {
                 let author = format!("cortex:{}", current_model);
                 let _ = append_mem_row("SKILL", &author, &slot, &clean_cmd, &slot, 1_048_576);
                 println!("[MEMORY] SKILL author={} slot={}", author, slot);
-            }
-            let (ok, reason) = exorcist_validate(&clean_cmd);
-            if !ok {
-                println!("[EXORCIST] Pre-gate caught error: {}", reason);
-                continue;
             }
             if is_false_action_claim(&clean_cmd) {
                 println!("[CLAIM] suppressed false action claim -> say I CANNOT DO THAT YET");
@@ -11113,6 +11137,13 @@ mod listening_mode_tests {
     }
 
     #[test]
+    fn animation_goals_get_code_budget() {
+        assert_eq!(turn_limits("make an intelligent animation"), (CORTEX_CODE_MAX_TOKENS, CORTEX_CODE_TIMEOUT_SECS));
+        assert_eq!(turn_limits("change the graphics live"), (CORTEX_CODE_MAX_TOKENS, CORTEX_CODE_TIMEOUT_SECS));
+        assert_eq!(turn_limits("who are you"), (CORTEX_TURN_MAX_TOKENS, CORTEX_TURN_TIMEOUT_SECS));
+    }
+
+    #[test]
     fn alien_guess_normalization() {
         assert_eq!(normalize_guess("an apple"), "apple");
         assert_eq!(normalize_guess("The House!"), "house");
@@ -11161,8 +11192,10 @@ mod listening_mode_tests {
         assert!(report.rounds[0].correct);
         assert!(!report.rounds[1].correct);
         let sent = sent.lock().unwrap();
-        assert_eq!(sent.len(), 4, "2 rounds x (draw + feedback) batches");
-        assert!(sent.iter().all(|b| !b.is_empty()));
+        assert_eq!(sent.len(), 6, "2 rounds x (clear + draw + feedback) batches");
+        assert_eq!(sent[0], vec!["draw clear".to_string()], "round 1 must start with draw clear");
+        assert_eq!(sent[3], vec!["draw clear".to_string()], "round 2 must start with draw clear");
+        assert!(sent.iter().enumerate().filter(|(i, _)| *i % 3 != 0).all(|(_, b)| !b.is_empty()));
         assert!(sent.iter().flatten().all(|o| validate_draw(o)));
     }
 
@@ -11189,8 +11222,13 @@ mod listening_mode_tests {
         let fb = alien_feedback_prompt("ocean", "WATER");
         assert!(fb.contains("ocean") && fb.contains("WATER") && fb.contains("green circle") && fb.contains("red X"));
         assert_eq!(alien_batch_payload(&["draw clear".into(), "draw circle 1 2 3 4".into()]), "draw clear\ndraw circle 1 2 3 4");
-        assert_eq!(alien_fallback_feedback(true, "APPLE"), vec!["draw circle 632 342 140 2".to_string()]);
-        assert!(alien_fallback_feedback(false, "APPLE").iter().any(|o| o.starts_with("draw line")));
+        let good = alien_feedback_cmds(true, "APPLE");
+        assert!(good.iter().any(|o| o == "draw circle 96 56 28 2"), "correct feedback is the boxed green circle: {:?}", good);
+        assert!(good.iter().any(|o| o == "draw rect 16 16 160 80 15"), "feedback box border missing");
+        assert!(good.iter().all(|o| validate_draw(o)));
+        let bad = alien_feedback_cmds(false, "APPLE");
+        assert!(bad.iter().any(|o| o.starts_with("draw line 56 32")), "wrong feedback must draw the X in the box");
+        assert!(bad.iter().all(|o| validate_draw(o)));
     }
 }
 

@@ -171,11 +171,22 @@ pub fn saccade(phase: u16) -> (i32, i32) {
     (x, y)
 }
 
+/// Slow deterministic drift so the face roams the screen instead of
+/// sitting centred forever. Pure function of phase (~100 s period).
+pub fn wander(phase: u16) -> (i32, i32) {
+    let wx = (sin_q8((phase / 24) as i32) * 120) >> 8;
+    let wy = (cos_q8((phase / 31) as i32) * 56) >> 8;
+    (wx, wy)
+}
+
 fn scene_face(phase: u16) {
     let hue = unsafe { C.hue };
-    let cx = (W / 2) as i32;
-    let cy = (H / 2) as i32 - 40;
-    let ex = 150i32;
+    // Small face, roaming: the creature is a presence on the screen, not
+    // the screen itself. Wander keeps it inside the canvas with margin.
+    let (wx, wy) = wander(phase);
+    let cx = (W / 2) as i32 + wx;
+    let cy = (H / 2) as i32 - 40 + wy;
+    let ex = 88i32;
     let ey = 0i32;
     let blink = unsafe { C.mood } == 3 || (phase % 180) < 8;
     let gx = unsafe { C.gaze[0] } as i32;
@@ -184,25 +195,26 @@ fn scene_face(phase: u16) {
     // what it is looking at instead of only the pupils sliding.
     let hx = gx / 3;
     let hy = gy / 3;
-    circle(cx - ex + hx, cy + ey + hy, 96, hue);
-    circle(cx + ex + hx, cy + ey + hy, 96, hue);
+    circle(cx - ex + hx, cy + ey + hy, 56, hue);
+    circle(cx + ex + hx, cy + ey + hy, 56, hue);
     if blink {
-        line(cx - ex - 90 + hx, cy + ey + hy, cx - ex + 90 + hx, cy + ey + hy, hue);
-        line(cx + ex - 90 + hx, cy + ey + hy, cx + ex + 90 + hx, cy + ey + hy, hue);
+        line(cx - ex - 52 + hx, cy + ey + hy, cx - ex + 52 + hx, cy + ey + hy, hue);
+        line(cx + ex - 52 + hx, cy + ey + hy, cx + ex + 52 + hx, cy + ey + hy, hue);
     } else {
         let (sx, sy) = saccade(phase);
-        let px = gx + sx;
-        let py = gy + sy;
-        fill_circle(cx - ex + px, cy + ey + py, 36, 15);
-        fill_circle(cx + ex + px, cy + ey + py, 36, 15);
+        // Pupil travel scaled to the smaller sockets (r=56, pupil r=20):
+        // full gaze (44) + pupil would spill past the outline.
+        let px = (gx * 2) / 3 + sx;
+        let py = (gy * 2) / 3 + sy;
+        fill_circle(cx - ex + px, cy + ey + py, 20, 15);
+        fill_circle(cx + ex + px, cy + ey + py, 20, 15);
     }
-    // Mouth width tracks HEAR: louder room, wider mouth. Capped at 300px
-    // half-width: past that the rect stops reading as a mouth and becomes a
-    // banner across the whole face.
+    // Mouth width tracks HEAR: louder room, wider mouth. Small face,
+    // small mouth: half-width 44..150 (full width 88..300).
     let hear = unsafe { C.hear }.clamp(0, 100) as i32;
-    let mw = (80 + hear * 3).min(300);
-    let my = cy + 210;
-    rect(cx - mw, my, mw * 2, 36, hue);
+    let mw = (44 + hear).min(150);
+    let my = cy + 128;
+    rect(cx - mw, my, mw * 2, 20, hue);
 }
 
 fn scene_tunnel(phase: u16) {
