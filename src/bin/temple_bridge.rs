@@ -4239,6 +4239,20 @@ fn take_failed_model_check(model: &str, failed: bool) -> Option<String> {
     if failed { Some(prev) } else { None }
 }
 
+/// Ungrounded sight claim: the reply claims to see/notice something but
+/// this turn carried no visual data (no fresh labelled face sample).
+/// Honest admissions ("I can't see") are not claims. Pure.
+fn ungrounded_sight_claim(spoken: &str, has_visual: bool) -> bool {
+    if has_visual { return false; }
+    let t = spoken.to_lowercase();
+    if ["can't see", "cannot see", "can’t see", "don't see", "do not see", "no camera", "can't look", "cannot look"]
+        .iter().any(|m| t.contains(m)) {
+        return false;
+    }
+    ["i see the", "i see a", "i see you", "i can see", "i notice", "i observe", "i'm watching", "i am watching", "i watched", "i see someone", "i see something"]
+        .iter().any(|p| t.contains(p))
+}
+
 /// Strip one leading `say ` so callers wrap the text exactly once.
 /// Byte-based prefix check: slicing `t[..4]` directly would panic if the
 /// text starts with a multi-byte character.
@@ -4362,6 +4376,9 @@ fn live_turn(stream_lock: &Arc<Mutex<UnixStream>>, wav_path: &str, bonsai_line: 
     let bridge = bonsai_line.unwrap_or("");
     // Transcribe audio for web search (Bonsai back-brain)
     let transcript = whisper_transcribe(wav_path).unwrap_or_default();
+    // Every turn's transcript in the daemon log, so TV-driven turns are
+    // visible in diagnosis instead of inferred from her replies.
+    daemon_log(&format!("[LIVE] transcript={:?}", transcript.trim()));
     // Self-echo by content: her own TTS coming back through the mic matches
     // what she just said. Deterministic and wake-word independent — with
     // listen-open on, timing/wake exceptions alone kept re-arming the loop.
@@ -4476,6 +4493,10 @@ fn live_turn(stream_lock: &Arc<Mutex<UnixStream>>, wav_path: &str, bonsai_line: 
         LAST_FACE_SAMPLE.lock().unwrap().map(|s| s.1 as i64).unwrap_or(-1),
         masked.motion, masked.light, masked.hue,
     );
+    // Fresh labelled face sample within 10 s counts as visual data this turn.
+    let has_visual = LAST_FACE_SAMPLE.lock().unwrap()
+        .map(|(label, dist, _d2, _lock, ts)| label != 0 && dist >= 0 && now_millis() - ts < 10_000)
+        .unwrap_or(false);
     let mood = creature_mood_for_turn(STIG_LABEL.load(Ordering::Relaxed), masked.hear);
     let _ = stig_send(stream_lock, &format!("creature set mood={}", mood));
     // An owner turn resets the quiet clock (social-reflex SoundAfterQuiet).
@@ -4589,6 +4610,18 @@ fn live_turn(stream_lock: &Arc<Mutex<UnixStream>>, wav_path: &str, bonsai_line: 
     if let Some(honest) = live_claim_override(&spoken, emitted_action) {
         daemon_log(&format!("[LIVE] false action claim suppressed: {:?}", spoken.chars().take(60).collect::<String>()));
         spoken = honest;
+    }
+
+    // Ungrounded sight claims: with no visual data in this turn, "I see…"
+    // is invented. Route through the ladder; if that also claims sight,
+    // speak the honest line instead.
+    if ungrounded_sight_claim(&spoken, has_visual) {
+        daemon_log(&format!("[LIVE] ungrounded sight claim suppressed: {:?}", spoken.chars().take(60).collect::<String>()));
+        let mut replacement = recovery_ladder(stream_lock, &transcript);
+        if ungrounded_sight_claim(&replacement, has_visual) {
+            replacement = "I don't have a clear view right now.".to_string();
+        }
+        spoken = replacement;
     }
 
     // Bonsai trigger: if LFM3 indicates it lacks facts, trigger Bonsai web search
@@ -11958,6 +11991,33 @@ mod feedback_loop_tests {
         assert!(ear_input_blocked(), "alien game must suspend the ear");
         ALIEN_PLAYING.store(false, Ordering::Relaxed);
         assert!(!ear_input_blocked());
+    }
+
+    #[test]
+    fn ungrounded_sight_claims() {
+        // No visual data + sight claim -> suppressed.
+        assert!(ungrounded_sight_claim("I see the upward motion persisting", false));
+        assert!(ungrounded_sight_claim("I notice you've moved closer", false));
+        assert!(ungrounded_sight_claim("I can see you there in the low light", false));
+        // With visual data -> allowed.
+        assert!(!ungrounded_sight_claim("I see you there", true));
+        // Honest admissions are not claims.
+        assert!(!ungrounded_sight_claim("I can't see anything right now", false));
+        assert!(!ungrounded_sight_claim("I don't see a face in view", false));
+        // Idiomatic non-visual "I see" is not a sight claim.
+        assert!(!ungrounded_sight_claim("I see what you mean", false));
+        assert!(!ungrounded_sight_claim("Hello, good to hear you", false));
+    }
+
+    #[test]
+    fn transcript_and_sight_gate_wiring() {
+        let src = include_str!("temple_bridge.rs");
+        let start = src.find("fn live_turn(").expect("live_turn missing");
+        let end = src[start..].find("\nfn stigmergy_temporal").map(|o| start + o).unwrap_or(src.len());
+        let body = &src[start..end];
+        assert!(body.contains("[LIVE] transcript="), "per-turn transcript must be logged");
+        assert!(body.contains("ungrounded sight claim suppressed"), "sight-claim suppression missing");
+        assert!(body.contains("recovery_ladder(stream_lock, &transcript)"), "sight claims route via ladder");
     }
 
     #[test]
