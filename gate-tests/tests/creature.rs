@@ -196,3 +196,36 @@ fn source_stays_pure() {
     }
     assert!(src.contains("static mut CANVAS: [u8; W * H]"));
 }
+
+#[test]
+fn motion_and_hear_steer_the_scenes() {
+    // Tunnel speed follows room motion.
+    let quiet = {
+        let _g = fresh("tunnel");
+        jit::SCRATCH2.store(0, Ordering::Relaxed);
+        run(20);
+        console::BLIT_HASH.load(Ordering::Relaxed)
+    };
+    let busy = {
+        let _g = fresh("tunnel");
+        jit::SCRATCH2.store(90, Ordering::Relaxed);
+        run(20);
+        console::BLIT_HASH.load(Ordering::Relaxed)
+    };
+    assert_ne!(quiet, busy, "motion does not steer the tunnel");
+
+    // Reef growth follows HEAR.
+    let hush = {
+        let _g = fresh("reef");
+        jit::SCRATCH5.store(0, Ordering::Relaxed);
+        run(30);
+        console::BLIT_HASH.load(Ordering::Relaxed)
+    };
+    let loud = {
+        let _g = fresh("reef");
+        jit::SCRATCH5.store(90, Ordering::Relaxed);
+        run(30);
+        console::BLIT_HASH.load(Ordering::Relaxed)
+    };
+    assert_ne!(hush, loud, "HEAR does not steer the reef");
+}

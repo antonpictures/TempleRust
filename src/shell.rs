@@ -621,6 +621,7 @@ fn exec(line: &str) {
             let p = if cmd.len() > 5 { cmd[6..].trim() } else { "" };
             crate::tinyllm::think(p);
         }
+        cmd if cmd == "llm" || cmd.starts_with("llm ") => { crate::llm::run(cmd); }
         cmd if cmd.starts_with("god ") => { crate::afteregypt::god_command(cmd); }
         "afteregypt" | "horeb" | "god" => { crate::afteregypt::afteregypt_loop(); }
         "sprite" | "sprite demo" => {

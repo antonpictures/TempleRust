@@ -172,3 +172,13 @@ overflow-checks = false
 
 [profile.release]
 panic = "abort"
+
+[[bin]]
+name = "convert_llm"
+path = "src/bin/convert_llm.rs"
+required-features = ["bridge"]
+
+[[bin]]
+name = "llm_check"
+path = "src/bin/llm_check.rs"
+required-features = ["bridge"]

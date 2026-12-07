@@ -167,7 +167,8 @@ fn scene_face(phase: u16) {
 }
 
 fn scene_tunnel(phase: u16) {
-    let speed = unsafe { C.speed }.max(1) as u32;
+    // Motion from the room speeds the tunnel up; `speed` is the director's base.
+    let speed = (unsafe { C.speed } + unsafe { C.motion }.max(0) / 8).max(1) as u32;
     let cx = (W / 2) as i32;
     let cy = (H / 2) as i32;
     let mut ring = 0u32;
@@ -197,7 +198,9 @@ fn branch(x: i32, y: i32, angle: i32, len: i32, depth: u8, hue: u8) {
 
 fn scene_reef(phase: u16) {
     let growth = unsafe { C.growth }.max(1) as i32;
-    let depth = (3 + (phase as i32 / 120) % 2 + growth / 4).clamp(3, 6) as u8;
+    // A louder room grows the reef faster, exactly as the brief asks.
+    let hear = unsafe { C.hear }.max(0) as i32;
+    let depth = (3 + (phase as i32 / 120) % 2 + growth / 4 + hear / 40).clamp(3, 6) as u8;
     let hue = unsafe { C.hue }.max(1);
     let breathe = (phase as i32 % 64) / 8;
     branch((W / 2) as i32, H as i32 - 12, 192 + breathe, 150 + breathe * 6, depth, hue);
@@ -210,7 +213,7 @@ fn scene_mandala(phase: u16) {
     let cy = (H / 2) as i32;
     let petals = 12i32;
     let hue = unsafe { C.hue }.max(1);
-    let spin = (phase as i32 * 2) % 256;
+    let spin = (phase as i32 * (2 + unsafe { C.motion }.max(0) as i32 / 16)) % 256;
     let mut p = 0i32;
     while p < petals {
         let base = p * 256 / petals + spin;

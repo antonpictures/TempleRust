@@ -3850,35 +3850,92 @@ fn screen_mind_loop(stream_lock: Arc<Mutex<UnixStream>>) {
             if hist.is_empty() { "(none)".to_string() } else { hist.join("\n") },
         );
         let payload = format!(
-            "{{\"model\":\"{}\",\"prompt\":\"{}\",\"stream\":false,\"think\":false,\"keep_alive\":-1,\"options\":{{\"temperature\":0.65,\"num_predict\":140}}}}",
+            "{{\"model\":\"{}\",\"prompt\":\"{}\",\"stream\":true,\"think\":false,\"keep_alive\":-1,\"options\":{{\"temperature\":0.65,\"num_predict\":140}}}}",
             json_escape(&model), json_escape(&prompt)
         );
-        let raw = http_post_json("/api/generate", &payload, 6);
-        drop(_guard);
-        let Some(raw) = raw else {
-            screen_mind_sleep(screen_mind_pace_ms(motion, hear, goal_changed));
-            continue;
-        };
-        let text = raw.find("\"response\":")
-            .and_then(|pos| extract_json_string(&raw[pos + 11..]))
-            .unwrap_or(raw);
-        let (intent, parsed) = parse_screen_mind(&text);
         let since_clear = match last_clear {
             Some(c) => beat.saturating_sub(c),
             None => usize::MAX,
         };
-        let ops = screen_mind_filter_ops(parsed, since_clear);
-        for op in &ops {
-            let out = stig_send(&stream_lock, op);
+        let t0 = Instant::now();
+        let mut first_op_ms: Option<u128> = None;
+        let mut full_text = String::new();
+        let mut pending = String::new();
+        let mut intent = String::new();
+        let mut ops: Vec<String> = Vec::new();
+        {
+            // Stream: dispatch each completed OP line the moment it arrives, so
+            // the first stroke is visible in ~1 s instead of after the whole
+            // answer. Lines are parsed exactly like the non-streaming path.
+            let mut on_chunk = |ndjson: &str| -> bool {
+                let done = ndjson.contains("\"done\":true");
+                let Some(pos) = ndjson.find("\"response\":") else { return done };
+                let Some(frag) = extract_json_string(&ndjson[pos + 11..]) else { return done };
+                full_text.push_str(&frag);
+                pending.push_str(&frag);
+                while let Some(nl) = pending.find('\n') {
+                    let complete: String = pending.drain(..=nl).collect();
+                    let (i, parsed) = parse_screen_mind(&complete);
+                    if !i.is_empty() { intent = i; }
+                    let filter_from = if ops.iter().any(|o| o == "draw clear") { 0 } else { since_clear };
+                    for op in screen_mind_filter_ops(parsed, filter_from) {
+                        if first_op_ms.is_none() { first_op_ms = Some(t0.elapsed().as_millis()); }
+                        let out = stig_send(&stream_lock, &op);
+                        daemon_log(out.trim());
+                        history.push_back(op.clone());
+                        while history.len() > 10 { history.pop_front(); }
+                        ops.push(op);
+                    }
+                }
+                done
+            };
+            let _stopped = http_post_stream("/api/generate", &payload, 6, &mut on_chunk);
+        }
+        drop(_guard);
+        // Flush the final partial line (the model often omits the last \n).
+        if !pending.trim().is_empty() {
+            let (i, parsed) = parse_screen_mind(&pending);
+            if !i.is_empty() { intent = i; }
+            let filter_from = if ops.iter().any(|o| o == "draw clear") { 0 } else { since_clear };
+            for op in screen_mind_filter_ops(parsed, filter_from) {
+                let out = stig_send(&stream_lock, &op);
+                daemon_log(out.trim());
+                history.push_back(op.clone());
+                while history.len() > 10 { history.pop_front(); }
+                ops.push(op);
+            }
+        }
+        if ops.iter().any(|o| o == "draw clear") { last_clear = Some(beat); }
+        // A creature that changes nothing is not alive. Log why, then force a
+        // deterministic retune so the screen always visibly changes.
+        if ops.is_empty() {
+            let preview: String = full_text.chars()
+                .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+                .take(200).collect();
+            println!("[MIND] zero-ops raw={}", preview);
+            daemon_log(&format!("[MIND] zero-ops raw={}", preview));
+            let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+            for b in full_text.bytes().chain(beat.to_le_bytes()) {
+                h ^= b as u64;
+                h = h.wrapping_mul(0x100_0000_01b3);
+            }
+            let kinds = ["face", "tunnel", "reef", "mandala"];
+            let moods = ["calm", "curious", "alert", "drowsy"];
+            let cmd = format!(
+                "creature set kind={} hue={} mood={} growth={} speed={}",
+                kinds[(h % 4) as usize], 1 + (h / 4) % 15,
+                moods[((h / 8) % 4) as usize], 1 + (h / 16) % 8, 1 + (h / 32) % 12
+            );
+            let _ = stig_send(&stream_lock, "creature on");
+            let out = stig_send(&stream_lock, &cmd);
             daemon_log(out.trim());
-            history.push_back(op.clone());
-            while history.len() > 10 { history.pop_front(); }
-            if op == "draw clear" { last_clear = Some(beat); }
+            ops.push(cmd);
         }
         // Persist this beat: the log is the creature's memory across reboots.
         oplog_record(&intent, &ops);
         if !intent.is_empty() { prev_intent = intent.clone(); }
-        println!("[MIND] beat={} intent={} ops={}", beat, intent, ops.len());
+        println!("[MIND] beat={} intent={} ops={} first_op_ms={}", beat, intent, ops.len(),
+                 first_op_ms.map(|v| v.to_string()).unwrap_or_else(|| "-".into()));
         daemon_log(&format!("[MIND] intent={} ops={}", intent, ops.len()));
         beat += 1;
         screen_mind_sleep(screen_mind_pace_ms(motion, hear, goal_changed));
@@ -4072,7 +4129,7 @@ fn draw_loop(stream_lock: Arc<Mutex<UnixStream>>, n: usize, subject: String, spe
 
         // Sleep between frames
         if k < n {
-            thread::sleep(Duration::from_millis(1200));
+            thread::sleep(Duration::from_millis(if fast { 250 } else { 1200 }));
         }
     }
 
