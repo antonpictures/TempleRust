@@ -1,6 +1,7 @@
 //! Ring-0 shell: framebuffer console + PS/2 keyboard, COM1 mirror.
 
 use crate::{console, keyboard, serial, slogln};
+use crate::videopoker::PokerCanvas;
 use core::sync::atomic::{AtomicU64, Ordering};
 use crate::fs::redsea::BlockDevice;
 
@@ -10,6 +11,119 @@ const PROTO_MAX: usize = 512;
 const CUBE_PRESET: &str = "host(4,0,0,0);t=host(7,0,0,0)/16;x=320;y=360;s=90;a=host(5,t,0,0);b=host(6,t,0,0);x0=x-s;y0=y-s;x1=x+s;y1=y-s;x2=x+s;y2=y+s;x3=x-s;y3=y+s;host(3,x0,y0,x1,14);host(3,x1,y0,x2,14);host(3,x2,y0,x3,14);host(3,x3,y0,x0,14);0";
 static mut TICK: u64 = 0;
 pub fn tick_count() -> u64 { unsafe { TICK } }
+
+// ---- Video poker: the creature's body table --------------------------------
+// Lazily seeded from the god bits: deterministic per boot (same seed -> same
+// deck -> a session can be replayed), different across boots.
+
+static mut POKER: Option<crate::videopoker::Poker> = None;
+
+pub fn with_poker<R>(f: impl FnOnce(&mut crate::videopoker::Poker) -> R) -> R {
+    unsafe {
+        let q: *mut Option<crate::videopoker::Poker> = &raw mut POKER;
+        if (*q).is_none() {
+            (*q) = Some(crate::videopoker::Poker::new(crate::afteregypt::god_seed()));
+        }
+        f((*q).as_mut().unwrap())
+    }
+}
+
+/// One autonomous table step used by `poker next` (the per-LLM-turn hook):
+/// deal -> draw -> (win: double-or-cash prompt | lose: cash) -> gamble stays
+/// open for a red/black answer, and any leftover gamble is banked next time.
+pub fn poker_step(p: &mut crate::videopoker::Poker) {
+    use crate::videopoker::Phase;
+    match p.phase {
+        Phase::Betting => {
+            if p.credits < p.bet { p.credits = crate::videopoker::STARTING_CREDITS; p.bet = 250; }
+            p.deal();
+        }
+        Phase::Dealt => { p.draw(); }
+        Phase::Drawn => {
+            if p.win > 0 { p.start_gamble(); } else { p.cash_out(); }
+        }
+        Phase::Gamble => { p.cash_out(); }
+    }
+}
+
+/// Framebuffer adapter for the poker renderer (body band only).
+struct FbCanvas;
+impl crate::videopoker::PokerCanvas for FbCanvas {
+    fn clear_body(&mut self) {
+        let w = crate::console::width();
+        let bottom = crate::console::BODY_BAND_Y1.min(crate::console::canvas_bottom_px());
+        for y in crate::console::BODY_BAND_Y0..bottom {
+            for x in 8..w.saturating_sub(8) { crate::console::plot(x as isize, y as isize, 0); }
+        }
+    }
+    fn rect(&mut self, x: i32, y: i32, w: i32, h: i32, color: u8) {
+        let (x, y, w, h) = (x.max(8), y.max(8), w, h);
+        crate::console::plot_line(x as isize, y as isize, (x + w) as isize, color);
+        crate::console::plot_line(x as isize, (y + h) as isize, (x + w) as isize, color);
+        let mut yy = y;
+        while yy <= y + h {
+            crate::console::plot(x as isize, yy as isize, color);
+            crate::console::plot((x + w) as isize, yy as isize, color);
+            yy += 1;
+        }
+    }
+    fn text(&mut self, x: i32, y: i32, s: &str, color: u8) {
+        crate::console::draw_text(x.max(8) as usize, y.max(8) as usize, s, crate::console::palette(color));
+    }
+}
+
+fn render_poker() {
+    with_poker(|p| crate::videopoker::render(p, &mut FbCanvas));
+}
+
+fn poker_command(rest: &str) {
+    let mut line = [0u8; 64];
+    let mut n = 0usize;
+    with_poker(|p| match rest {
+        "" | "status" => {}
+        "deal" => { p.deal(); }
+        "draw" => { p.draw(); }
+        "cash" => { p.cash_out(); }
+        "next" => { poker_step(p); }
+        "bet up" => { p.bet_up(); }
+        "bet down" => { p.bet_down(); }
+        "bet max" => { p.bet_max(); }
+        "gamble red" => { p.gamble(true); }
+        "gamble black" => { p.gamble(false); }
+        "smart on" => { p.smart = true; }
+        "smart off" => { p.smart = false; }
+        _ if rest.starts_with("hold ") => {
+            if let Ok(i) = rest[5..].trim().parse::<usize>() { p.toggle_hold(i.saturating_sub(1)); }
+        }
+        _ => {
+            let msg = b"poker: deal|draw|cash|next|hold 1-5|bet up|bet down|bet max|gamble red|black|smart on|off";
+            line[..msg.len()].copy_from_slice(msg);
+            n = msg.len();
+        }
+    });
+    if n > 0 {
+        if let Ok(s) = core::str::from_utf8(&line[..n]) { console::puts(s); console::puts("\n"); }
+    }
+    render_poker();
+    serial::puts("[POKER] phase=");
+    with_poker(|p| {
+        serial::puts(match p.phase {
+            crate::videopoker::Phase::Betting => "betting",
+            crate::videopoker::Phase::Dealt => "dealt",
+            crate::videopoker::Phase::Drawn => "drawn",
+            crate::videopoker::Phase::Gamble => "gamble",
+        });
+        serial::puts(" credits=");
+        serial::put_hex(p.credits.max(0) as u64);
+        serial::puts(" bet=");
+        serial::put_hex(p.bet.max(0) as u64);
+        serial::puts(" win=");
+        serial::put_hex(p.win.max(0) as u64);
+        serial::puts(" rank=");
+        serial::puts(p.rank.name());
+        serial::puts("\r\n");
+    });
+}
 
 /// TSC-driven frame count used when IRQ0 is not enabled. `fly status` reports
 /// FRAME_TICK + SIM_FRAMES so the body shows real progress either way.
@@ -581,7 +695,8 @@ fn exec(line: &str) {
             console::puts("  dir <path>         - list one RedSea directory\n");
             console::puts("  tree [path]        - recursive filesystem tree (depth 5, 300 lines)\n");
             console::puts("  sprite [demo|src]  - render authentic CSprite demo; src reads GrSpritePlot.HC.Z from ISO\n");
-            console::puts("  creature on|off|status | creature set kind=face|tunnel|reef|mandala hue=1..15 mood=calm|curious|alert|drowsy\n");
+            console::puts("  creature on|off|status | creature set kind=face|tunnel|reef|mandala|poker hue=1..15 mood=calm|curious|alert|drowsy\n");
+            console::puts("  poker [deal|draw|cash|next] hold 1-5 | bet up|down|max | gamble red|black | smart on|off\n");
             console::puts("  games              - list playable games and their controls\n");
         }
         "games" => {
@@ -1590,11 +1705,20 @@ fn exec(line: &str) {
             }
         }
         cmd if cmd.starts_with("creature") => {
+            let was_poker = crate::creature::kind() == crate::creature::KIND_POKER;
             if !crate::creature::exec(cmd) {
                 console::puts("creature: unknown command\n");
             } else {
                 console::puts("creature: ok\n");
             }
+            // Leaving poker frees the body band: erase the table so the next
+            // scene starts clean instead of over old cards.
+            if was_poker && crate::creature::kind() != crate::creature::KIND_POKER {
+                FbCanvas.clear_body();
+            }
+        }
+        cmd if cmd == "poker" || cmd.starts_with("poker ") => {
+            poker_command(cmd[5..].trim());
         }
         cmd if cmd == "time" || cmd.starts_with("dmn ")
             || cmd == "stigmergy" || cmd == "heatmap" || cmd.starts_with("heatmap ")

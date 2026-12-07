@@ -2075,6 +2075,14 @@ fn evolve_fractal(st: &mut FractalState, reply: &str) {
     clamp_fractal_to_body(st);
 }
 
+/// Body ops for this turn. Normally the fractal mark; in poker mode the
+/// table step runs separately (`poker_turn_step`) because its output carries
+/// the win/gamble prompt.
+fn turn_body_cmds_if_needed(reply: &str, has_draw_op: bool) -> Vec<String> {
+    if creature_kind_is_poker() { return Vec::new(); }
+    turn_fractal_cmds_if_needed(reply, has_draw_op)
+}
+
 /// Fractal mark for this turn unless the turn already drew something.
 /// The trailing `creature set hue=` keeps the head coloured with the body:
 /// one hue, shared by both, in the same batch.
@@ -2167,30 +2175,89 @@ fn sync_fractal_hue_from_op(op: &str) {
     }
 }
 
+/// The creature scene kind as last reported by the kernel: 0 face,
+/// 1 tunnel, 2 reef, 3 mandala, 4 poker.
+static CREATURE_KIND: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+fn creature_kind_is_poker() -> bool {
+    CREATURE_KIND.load(Ordering::Relaxed) == 4
+}
+
+/// Kind name from a `[CREATURE] ... kind=<name>` receipt field.
+fn parse_creature_kind_name(line: &str) -> Option<u8> {
+    let i = line.find("kind=")? + 5;
+    let rest = &line[i..];
+    let end = rest.find(|c: char| c.is_whitespace()).unwrap_or(rest.len());
+    match &rest[..end] {
+        "face" => Some(0), "tunnel" => Some(1), "reef" => Some(2),
+        "mandala" => Some(3), "poker" => Some(4),
+        _ => None,
+    }
+}
+
 /// Parse shared head/body state from kernel `[CREATURE]` receipts
-/// (`hue=`/`phase=` hex fields). Pure, so the sync is testable.
-fn parse_creature_receipt(out: &str) -> (Option<u8>, Option<u32>) {
+/// (`kind=` name plus `hue=`/`phase=` hex fields). Pure, so it is testable.
+fn parse_creature_receipt(out: &str) -> (Option<u8>, Option<u8>, Option<u32>) {
+    let mut kind: Option<u8> = None;
     let mut hue: Option<u64> = None;
     let mut phase: Option<u64> = None;
     for line in out.lines() {
         if !line.contains("[CREATURE]") { continue; }
+        if kind.is_none() { kind = parse_creature_kind_name(line); }
         if hue.is_none() { hue = parse_hex_field(line, "hue"); }
         if phase.is_none() { phase = parse_hex_field(line, "phase"); }
     }
-    (hue.filter(|h| (1..=15).contains(h)).map(|h| h as u8),
+    (kind,
+     hue.filter(|h| (1..=15).contains(h)).map(|h| h as u8),
      phase.map(|p| p as u32))
 }
 
 /// Mirror shared head/body state from kernel receipts: direct kernel
 /// commands (`creature set hue=N` typed at holy>) move the fractal too,
-/// and the kernel frame phase drives the fractal zoom step. Called from
-/// every drain path.
+/// the kernel frame phase drives the fractal zoom step, and the kind tells
+/// the turn hook whether the body is the poker table. Called from every
+/// drain path.
 fn sync_fractal_from_kernel_output(out: &str) {
-    let (hue, phase) = parse_creature_receipt(out);
+    let (kind, hue, phase) = parse_creature_receipt(out);
+    if let Some(k) = kind { CREATURE_KIND.store(k, Ordering::Relaxed); }
     if hue.is_none() && phase.is_none() { return; }
     if let Ok(mut st) = FRACTAL_STATE.lock() {
         if let Some(h) = hue { st.hue = h; }
         if let Some(p) = phase { st.phase = p; }
+    }
+}
+
+/// A face is present (owner, friend or stranger) if the kernel labelled one
+/// or a face sample arrived in the last 10 s. Same freshness rule as `has_visual`.
+fn owner_face_present() -> bool {
+    STIG_LABEL.load(Ordering::Relaxed) != 0
+        || LAST_FACE_SAMPLE.lock().unwrap()
+            .map(|(label, dist, _d2, _lock, ts)| label != 0 && dist >= 0 && now_millis() - ts < 10_000)
+            .unwrap_or(false)
+}
+
+/// Pending "BET RED OR BLACK?" answer: the next typed red/black goes to the
+/// poker gamble instead of the cortex.
+static PENDING_GAMBLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Per-turn body op in poker mode: advance the table once. If a win is
+/// awaiting the double-or-cash prompt: with a face present, ask out loud and
+/// wait for the typed answer; without one, let the reply hash pick.
+fn poker_turn_step(stream_lock: &Arc<Mutex<UnixStream>>, reply: &str, speak_enabled: bool) {
+    if !creature_kind_is_poker() { return; }
+    // The canvas prompt is pixels, not COM1 text: read the serial receipt
+    // the kernel prints for every poker command (phase=gamble).
+    let out = stig_send(stream_lock, "poker next");
+    if !out.contains("phase=gamble") { return; }
+    if owner_face_present() {
+        if speak_enabled { speak("BET RED OR BLACK?", ""); }
+        PENDING_GAMBLE.store(true, Ordering::Relaxed);
+        daemon_log("[POKER] gamble prompt spoken, waiting for red/black");
+    } else {
+        let red = fractal_hash(0, reply) & 1 == 0;
+        let pick = if red { "red" } else { "black" };
+        stig_send(stream_lock, &format!("poker gamble {}", pick));
+        daemon_log(&format!("[POKER] no face: hash picked {}", pick));
     }
 }
 
@@ -4941,7 +5008,7 @@ fn live_turn(stream_lock: &Arc<Mutex<UnixStream>>, wav_path: &str, bonsai_line: 
     // Every turn leaves a mark: no draw op this turn -> fade + fractal
     // evolved from the reply hash (continuity across turns), batched.
     {
-        let fractal_cmds = turn_fractal_cmds_if_needed(&spoken, emitted_action);
+        let fractal_cmds = turn_body_cmds_if_needed(&spoken, emitted_action);
         let first_op_ms = turn_t0.elapsed().as_millis();
         let draw_t0 = Instant::now();
         let mut ops_sent: usize = if emitted_action { 1 } else { 0 };
@@ -4949,6 +5016,7 @@ fn live_turn(stream_lock: &Arc<Mutex<UnixStream>>, wav_path: &str, bonsai_line: 
             alien_send_batch(stream_lock, &fractal_cmds);
             ops_sent = fractal_cmds.len();
         }
+        poker_turn_step(stream_lock, &spoken, speak_enabled);
         let draw_ms = draw_t0.elapsed().as_millis();
         println!("[LAT] now={:?} cortex_ms={} first_op_ms={} draw_ms={} ops={}", now_stamp(), cortex_ms, first_op_ms, draw_ms, ops_sent);
         daemon_log(&format!("[LAT] now={:?} cortex_ms={} first_op_ms={} draw_ms={} ops={}", now_stamp(), cortex_ms, first_op_ms, draw_ms, ops_sent));
@@ -6227,7 +6295,9 @@ fn parse_screen_mind(resp: &str) -> (String, String, Vec<String>) {
 /// One validated mind op: at most 4 per beat, at most one creature retune.
 fn push_mind_op(ops: &mut Vec<String>, creature_ops: &mut usize, cmd: &str) {
     if ops.len() >= 4 { return; }
-    if validate_creature(cmd) {
+    if validate_poker(cmd) {
+        ops.push(cmd.to_string());
+    } else if validate_creature(cmd) {
         // At most one scene retune per beat: the animator owns style,
         // and a burst of sets would just churn the same fields.
         if *creature_ops >= 1 { return; }
@@ -6236,6 +6306,18 @@ fn push_mind_op(ops: &mut Vec<String>, creature_ops: &mut usize, cmd: &str) {
     } else if (validate_draw(cmd) || validate_fly(cmd)) && screen_mind_coords_sane(cmd) {
         if !draw_text_in_body_band(cmd) { return; }
         ops.push(cmd.to_string());
+    }
+}
+
+/// Poker ops the screen-mind model may emit on the body table.
+fn validate_poker(cmd: &str) -> bool {
+    let parts: Vec<&str> = cmd.split_whitespace().collect();
+    match parts.as_slice() {
+        ["poker", "next"] | ["poker", "deal"] | ["poker", "draw"] | ["poker", "cash"] => true,
+        ["poker", "hold", n] => n.parse::<usize>().map(|v| (1..=5).contains(&v)).unwrap_or(false),
+        ["poker", "gamble", "red"] | ["poker", "gamble", "black"] => true,
+        ["poker", "bet", "up"] | ["poker", "bet", "down"] | ["poker", "bet", "max"] => true,
+        _ => false,
     }
 }
 
@@ -6249,7 +6331,7 @@ fn validate_creature(line: &str) -> bool {
         ["creature", "set", rest @ ..] if !rest.is_empty() => rest.iter().all(|kv| {
             let Some((k, v)) = kv.split_once('=') else { return false };
             match k {
-                "kind" => matches!(v, "face" | "tunnel" | "reef" | "mandala"),
+                "kind" => matches!(v, "face" | "tunnel" | "reef" | "mandala" | "poker"),
                 "hue" => v.parse::<u8>().map(|n| n <= 15).unwrap_or(false),
                 "mood" => matches!(v, "calm" | "curious" | "alert" | "drowsy"),
                 "growth" | "speed" => v.parse::<i16>().map(|n| (1..=12).contains(&n)).unwrap_or(false),
@@ -6320,7 +6402,7 @@ fn screen_mind_loop(stream_lock: Arc<Mutex<UnixStream>>) {
         last_goal = goal.clone();
         let hist: Vec<String> = history.iter().cloned().collect();
         let prompt = format!(
-            "You are the Bio Screen Creature growing on a 1264x684 canvas (x 8..1272, y 8..692, colors 0-15). Layout: head band y8..136 (your face, top-centre), text band y144..300 (your spoken replies), body band y308..676 (your drawing ground - the fractal body lives there).\n{}\n             Canvas grid 25 (hex colors, rows separated by /): {}\n             Vitals: label={} motion={} light={} hue={} hear={} energy={} dwell_s={} absent_s={}\n             Goal: {}\nLast intent: {}\nYour last 10 ops:\n{}\n             Grow a coherent living form. The screen is your body. The canvas grid is what you look like right now. Edit the existing form by adding strokes. Never use `draw clear` unless the human explicitly asks to start over. Prefer one creature op to retune the living scene, then 0-3 small additive strokes. Output ONLY these lines, no prose:\n             LOOK: <what is on the screen now, at most 10 words>\n             INTENT: <at most 10 words>\n             OP: creature set kind=face|tunnel|reef|mandala hue=1..15 mood=calm|curious|alert|drowsy growth=1..8 speed=1..12\n             OP: draw line x1 y1 x2 y2 c\n             OP: draw circle cx cy r c\n             OP: draw rect x y w h c  (w and h are WIDTH and HEIGHT, not corners)\n             OP: draw fill x y c | OP: draw pixel x y c | OP: draw text x y \"msg\" c\n             OP: fly target x y | OP: fly mood calm|curious|alert|drowsy\n             OP: draw clear only when the human explicitly asks to start over.",
+            "You are the Bio Screen Creature growing on a 1264x684 canvas (x 8..1272, y 8..692, colors 0-15). Layout: head band y8..136 (your face, top), text band y144..300 (your spoken replies), body band y308..676 (your drawing ground - the fractal body lives there).\n{}\n             Canvas grid 25 (hex colors, rows separated by /): {}\n             Vitals: label={} motion={} light={} hue={} hear={} energy={} dwell_s={} absent_s={}\n             Goal: {}\nLast intent: {}\nYour last 10 ops:\n{}\n             Grow a coherent living form. The screen is your body. The canvas grid is what you look like right now. Edit the existing form by adding strokes. Never use `draw clear` unless the human explicitly asks to start over. Prefer one creature op to retune the living scene, then 0-3 small additive strokes. Output ONLY these lines, no prose:\n             LOOK: <what is on the screen now, at most 10 words>\n             INTENT: <at most 10 words>\n             OP: creature set kind=face|tunnel|reef|mandala|poker hue=1..15 mood=calm|curious|alert|drowsy growth=1..8 speed=1..12\n             OP: poker hold 1..5 | poker gamble red|black | poker next\n             OP: draw line x1 y1 x2 y2 c\n             OP: draw circle cx cy r c\n             OP: draw rect x y w h c  (w and h are WIDTH and HEIGHT, not corners)\n             OP: draw fill x y c | OP: draw pixel x y c | OP: draw text x y \"msg\" c\n             OP: fly target x y | OP: fly mood calm|curious|alert|drowsy\n             OP: draw clear only when the human explicitly asks to start over.",
             SCREEN_MIND_BODY_SCHEMA,
              if grid.is_empty() { "(blank)".to_string() } else { grid.chars().take(1500).collect() },
             screen_mind_label(), motion, scratch[3], hue, hear, scratch[6],
@@ -7335,6 +7417,14 @@ fn is_opencode_model(model: &str) -> bool {
     model.contains('/') && !is_sensenova_model(model)
 }
 
+/// Read timeout for one cortex call. SenseNova on llama.cpp evals a
+/// ~2.3k-token prompt (system + situation) at ~150 tok/s before the first
+/// generated token, so the 25s typed-turn budget can expire mid-prompt;
+/// floor SenseNova at 90s. Other models keep the caller's timeout.
+fn cortex_read_timeout(model: &str, timeout_secs: u64) -> u64 {
+    if is_sensenova_model(model) { timeout_secs.max(90) } else { timeout_secs }
+}
+
 fn cortex_endpoint(model: &str) -> (&'static str, &'static str) {
     if is_sensenova_model(model) {
         ("127.0.0.1:8080", "/v1/chat/completions")
@@ -7660,7 +7750,7 @@ fn ask_ollama_turn_inner(model: &str, prompt: &str, system: &str, max_tokens: u3
     };
 
     let mut stream = TcpStream::connect(addr).ok()?;
-    stream.set_read_timeout(Some(Duration::from_secs(timeout_secs))).ok();
+    stream.set_read_timeout(Some(Duration::from_secs(cortex_read_timeout(model, timeout_secs)))).ok();
     stream.set_write_timeout(Some(Duration::from_secs(10))).ok();
     let req = format!(
         "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -7748,7 +7838,7 @@ fn ask_ollama_full(model: &str, prompt: &str, system: &str, timeout_secs: u64, k
     };
 
     let mut stream = TcpStream::connect(addr).ok()?;
-    stream.set_read_timeout(Some(Duration::from_secs(timeout_secs))).ok();
+    stream.set_read_timeout(Some(Duration::from_secs(cortex_read_timeout(model, timeout_secs)))).ok();
     stream.set_write_timeout(Some(Duration::from_secs(10))).ok();
     let req = format!(
         "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -9057,6 +9147,19 @@ fn main() {
         if let Some(edit) = parse_fractal_fast_command(goal) {
             fast_fractal_turn(&stream_lock, edit, speak_enabled);
             continue;
+        }
+
+        // Pending poker double-or-cash: the next typed red/black answers the
+        // prompt directly instead of going to the cortex. Anything else
+        // cancels the wait and is handled normally.
+        if PENDING_GAMBLE.swap(false, Ordering::Relaxed) {
+            let pick = goal_lower.trim().trim_end_matches(['.', '!']);
+            if pick == "red" || pick == "black" {
+                let out = stig_send(&stream_lock, &format!("poker gamble {}", pick));
+                println!("[POKER] gamble {} -> {}", pick, out.trim());
+                daemon_log(&format!("[POKER] gamble {} -> {}", pick, out.trim()));
+                continue;
+            }
         }
 
         // listen loop: continuous microphone turns. The same command toggles.
@@ -10900,7 +11003,7 @@ fn main() {
             {
                 let has_draw_op = ["draw ", "jit ", "patch ", "save ", "canvas ", "fly "]
                     .iter().any(|p| clean_cmd.starts_with(p));
-                let fractal_cmds = turn_fractal_cmds_if_needed(&clean_cmd, has_draw_op);
+                let fractal_cmds = turn_body_cmds_if_needed(&clean_cmd, has_draw_op);
                 if !fractal_cmds.is_empty() {
                     let first_op_ms = t0.elapsed().as_millis();
                     let draw_t0 = Instant::now();
@@ -10909,6 +11012,7 @@ fn main() {
                     println!("[LAT] now={:?} cortex_ms={} first_op_ms={} draw_ms={} ops={}", now_stamp(), cortex_ms, first_op_ms, draw_ms, fractal_cmds.len());
                     daemon_log(&format!("[LAT] now={:?} cortex_ms={} first_op_ms={} draw_ms={} ops={}", now_stamp(), cortex_ms, first_op_ms, draw_ms, fractal_cmds.len()));
                 }
+                poker_turn_step(&stream_lock, &clean_cmd, speak_enabled);
             }
             if speak_enabled && clean_cmd.starts_with("say ") {
                 speak(&clean_cmd[4..], &voice);
@@ -12318,16 +12422,17 @@ mod listening_mode_tests {
         assert_eq!(parse_hue_token("creature set speed=8"), None);
         assert_eq!(parse_hue_token("creature set hue=0"), Some(1), "hue clamps into the visible band");
         assert_eq!(parse_hue_token("draw circle 1 2 3 4"), None);
-        // Kernel receipt -> (hue, phase).
-        let (hue, phase) = parse_creature_receipt("[CREATURE] set applied=1 kind=face hue=e phase=2a\r\n");
+        // Kernel receipt -> (kind, hue, phase).
+        let (kind, hue, phase) = parse_creature_receipt("[CREATURE] set applied=1 kind=face hue=e phase=2a\r\n");
+        assert_eq!(kind, Some(0));
         assert_eq!(hue, Some(14));
         assert_eq!(phase, Some(42));
-        let (hue, phase) = parse_creature_receipt("[CREATURE] on=1 kind=face hue=4 phase=0 mood=calm\r\n");
-        assert_eq!((hue, phase), (Some(4), Some(0)));
-        let (hue, phase) = parse_creature_receipt("holy> ");
-        assert_eq!((hue, phase), (None, None));
-        let (hue, _) = parse_creature_receipt("[SAY] hue=9 phase=9 not a creature receipt");
-        assert_eq!(hue, None, "non-creature lines must not sync");
+        let (kind, hue, phase) = parse_creature_receipt("[CREATURE] on=1 kind=poker hue=4 phase=0 mood=calm\r\n");
+        assert_eq!((kind, hue, phase), (Some(4), Some(4), Some(0)));
+        let (kind, hue, phase) = parse_creature_receipt("holy> ");
+        assert_eq!((kind, hue, phase), (None, None, None));
+        let (kind, hue, _) = parse_creature_receipt("[SAY] hue=9 phase=9 not a creature receipt");
+        assert_eq!((kind, hue), (None, None), "non-creature lines must not sync");
         // Turn cmds carry the same hue to the head (fractal -> creature).
         let cmds = turn_fractal_cmds_if_needed("sync check", false);
         let body_hue = cmds[1].rsplit(' ').next().unwrap();
@@ -12639,6 +12744,12 @@ mod feedback_loop_tests {
         assert!(!is_sensenova_model("AliceG4U:latest"));
         assert_eq!(cortex_endpoint(SENSENOVA_MODEL_ID), ("127.0.0.1:8080", "/v1/chat/completions"));
         assert_eq!(cortex_endpoint("AliceG4U:latest"), ("127.0.0.1:11434", "/api/chat"));
+        // SenseNova prompt eval (~2.3k tokens at ~150 tok/s) outlives the
+        // 25s typed budget: floor its read timeout at 90s, others unchanged.
+        assert_eq!(cortex_read_timeout(SENSENOVA_MODEL_ID, 25), 90);
+        assert_eq!(cortex_read_timeout(SENSENOVA_MODEL_ID, 120), 120);
+        assert_eq!(cortex_read_timeout("AliceG4U:latest", 25), 25);
+        assert_eq!(cortex_read_timeout("opencode/deepseek-v4.1-flash-free", 60), 60);
     }
 
     #[test]

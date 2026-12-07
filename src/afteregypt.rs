@@ -162,6 +162,10 @@ fn god_fold() -> u64 {
     h
 }
 
+/// Public view of the folded god bits: deterministic per boot, different
+/// each boot. Used to seed the poker deck (same seed -> same deck).
+pub fn god_seed() -> u64 { god_fold() }
+
 /// GodWord(bits=17): bounded vocabulary index from the folded bits.
 fn god_word() -> usize {
     (god_fold() % WORDS.len() as u64) as usize

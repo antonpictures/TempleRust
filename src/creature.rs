@@ -22,6 +22,8 @@ pub const KIND_FACE: u8 = 0;
 pub const KIND_TUNNEL: u8 = 1;
 pub const KIND_REEF: u8 = 2;
 pub const KIND_MANDALA: u8 = 3;
+/// Head-only mode: the body band belongs to the poker table (shell).
+pub const KIND_POKER: u8 = 4;
 
 // Face and tunnel redraw small regions, so they can animate at 30 Hz.
 // Reef and mandala repaint the whole body; 10 Hz is plenty for growth.
@@ -441,7 +443,7 @@ pub fn tick() {
     unsafe {
         if !C.on { return; }
         C.phase = C.phase.wrapping_add(1);
-        let every = if C.kind == KIND_FACE || C.kind == KIND_TUNNEL { EVERY_SMALL } else { EVERY_FULL };
+        let every = if C.kind == KIND_FACE || C.kind == KIND_TUNNEL || C.kind == KIND_POKER { EVERY_SMALL } else { EVERY_FULL };
         if C.phase % every != 0 { return; }
 
         // Live senses, read directly by the kernel: the body reacts to the
@@ -489,6 +491,10 @@ pub fn tick() {
             KIND_TUNNEL => scene_tunnel(C.phase),
             KIND_REEF => scene_reef(C.phase),
             KIND_MANDALA => scene_mandala(C.phase),
+            // Poker: the head only. The table is the body, drawn by the
+            // poker renderer in the body band, so the head's blits (head
+            // band only) can never erase it.
+            KIND_POKER => scene_face(C.phase),
             _ => scene_face(C.phase),
         }
         blit_union();
@@ -525,6 +531,22 @@ pub fn reset() {
     }
 }
 
+/// Erase the creature's last frame and forget it, without changing mode:
+/// after a kind change the next tick starts from a clean backbuffer, so the
+/// union blit cannot paint stale black over drawing made in a freed band
+/// (e.g. the poker table in the body band).
+pub fn settle() {
+    unsafe {
+        erase_old();
+        if C.has_dirty {
+            blit_rect(C.dirty[0], C.dirty[1], C.dirty[2], C.dirty[3]);
+        }
+        core::ptr::write_bytes(core::ptr::addr_of_mut!(CANVAS).cast::<u8>(), 0, W * H);
+        C.has_dirty = false;
+        C.dirty = [0; 4];
+    }
+}
+
 pub fn set_on(on: bool) {
     unsafe {
         if !on {
@@ -536,6 +558,9 @@ pub fn set_on(on: bool) {
 }
 
 pub fn is_on() -> bool { unsafe { C.on } }
+
+/// Current scene kind (KIND_FACE, KIND_POKER, ...).
+pub fn kind() -> u8 { unsafe { C.kind } }
 
 /// Current anchor corner (0=br 1=bl 2=tr 3=tl 4=tc). 4 is the default.
 pub fn anchor() -> u8 { unsafe { C.anchor } }
@@ -553,6 +578,7 @@ fn kind_name(k: u8) -> &'static str {
         KIND_TUNNEL => "tunnel",
         KIND_REEF => "reef",
         KIND_MANDALA => "mandala",
+        KIND_POKER => "poker",
         _ => "face",
     }
 }
@@ -563,6 +589,7 @@ fn kind_from(name: &str) -> Option<u8> {
         "tunnel" => Some(KIND_TUNNEL),
         "reef" => Some(KIND_REEF),
         "mandala" => Some(KIND_MANDALA),
+        "poker" => Some(KIND_POKER),
         _ => None,
     }
 }
@@ -651,6 +678,7 @@ pub fn exec(line: &str) -> bool {
     }
     if let Some(args) = rest.strip_prefix("set") {
         let mut applied = 0u32;
+        let old_kind = unsafe { C.kind };
         for tok in args.split_whitespace() {
             let Some((k, v)) = tok.split_once('=') else { continue };
             let ok = unsafe {
@@ -666,8 +694,13 @@ pub fn exec(line: &str) -> bool {
             if ok { applied += 1; }
         }
         if applied == 0 {
-            crate::serial::puts("[CREATURE] set usage: kind=face|tunnel|reef|mandala hue=1..15 mood=calm|curious|alert|drowsy growth=1..8 speed=1..12\r\n");
+            crate::serial::puts("[CREATURE] set usage: kind=face|tunnel|reef|mandala|poker hue=1..15 mood=calm|curious|alert|drowsy growth=1..8 speed=1..12\r\n");
             return true;
+        }
+        // A kind switch frees (or claims) whole bands: settle first so the
+        // next frame cannot blit stale pixels over the new composition.
+        if unsafe { C.kind } != old_kind {
+            settle();
         }
         crate::serial::puts("[CREATURE] set applied=");
         crate::serial::put_hex(applied as u64);

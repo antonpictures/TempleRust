@@ -39,6 +39,7 @@ mod telemetry;
 mod varoom;
 mod proto;
 mod vga;
+mod videopoker;
 mod drivers;
 mod fs;
 mod rtc;
