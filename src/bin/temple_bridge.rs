@@ -3669,6 +3669,7 @@ fn screen_mind_coords_sane(cmd: &str) -> bool {
 fn parse_screen_mind(resp: &str) -> (String, Vec<String>) {
     let mut intent = String::new();
     let mut ops: Vec<String> = Vec::new();
+    let mut creature_ops = 0usize;
     for raw in resp.lines() {
         let line = raw.trim().trim_matches('`').trim();
         let line = line.trim_start_matches(['-', '>', '*']).trim();
@@ -3677,12 +3678,39 @@ fn parse_screen_mind(resp: &str) -> (String, Vec<String>) {
         } else if let Some(rest) = line.strip_prefix("OP:") {
             if ops.len() >= 4 { continue; }
             let cmd = rest.trim().trim_matches('`').trim().to_string();
-            if (validate_draw(&cmd) || validate_fly(&cmd)) && screen_mind_coords_sane(&cmd) {
+            if validate_creature(&cmd) {
+                // At most one scene retune per beat: the animator owns style,
+                // and a burst of sets would just churn the same fields.
+                if creature_ops >= 1 { continue; }
+                creature_ops += 1;
+                ops.push(cmd);
+            } else if (validate_draw(&cmd) || validate_fly(&cmd)) && screen_mind_coords_sane(&cmd) {
                 ops.push(cmd);
             }
         }
     }
     (intent, ops)
+}
+
+/// The Living Screen op the LLM director may emit: `creature on|off|status`
+/// or `creature set kind=... hue=... mood=... growth=... speed=...`.
+/// The kernel validates again; this just keeps bad lines off COM1.
+fn validate_creature(line: &str) -> bool {
+    let parts: Vec<&str> = line.split_whitespace().collect();
+    match parts.as_slice() {
+        ["creature", "on"] | ["creature", "off"] | ["creature", "status"] => true,
+        ["creature", "set", rest @ ..] if !rest.is_empty() => rest.iter().all(|kv| {
+            let Some((k, v)) = kv.split_once('=') else { return false };
+            match k {
+                "kind" => matches!(v, "face" | "tunnel" | "reef" | "mandala"),
+                "hue" => v.parse::<u8>().map(|n| n <= 15).unwrap_or(false),
+                "mood" => matches!(v, "calm" | "curious" | "alert" | "drowsy"),
+                "growth" | "speed" => v.parse::<i16>().map(|n| (1..=12).contains(&n)).unwrap_or(false),
+                _ => false,
+            }
+        }),
+        _ => false,
+    }
 }
 
 /// Anti-flicker: a fresh clear is suppressed for 3 beats after the last one,
@@ -3745,7 +3773,7 @@ fn screen_mind_loop(stream_lock: Arc<Mutex<UnixStream>>) {
         last_goal = goal.clone();
         let hist: Vec<String> = history.iter().cloned().collect();
         let prompt = format!(
-            "You are the Bio Screen Creature growing on a 1264x684 canvas (x 8..1272, y 8..692, colors 0-15).\n{}\n             Canvas grid 25 (hex colors, rows separated by /): {}\n             Vitals: label={} motion={} light={} hue={} hear={} energy={} dwell_s={} absent_s={}\n             Goal: {}\nLast intent: {}\nYour last 10 ops:\n{}\n             Grow a coherent living form in 1-4 small additive strokes. Output ONLY these lines, no prose:\n             INTENT: <at most 10 words>\n             OP: draw line x1 y1 x2 y2 c\n             OP: draw circle cx cy r c\n             OP: draw rect x y w h c  (w and h are WIDTH and HEIGHT, not corners)\n             OP: draw fill x y c | OP: draw pixel x y c | OP: draw text x y \"msg\" c\n             OP: fly target x y | OP: fly mood calm|curious|alert|drowsy\n             OP: draw clear is rare - only to start a new form.",
+            "You are the Bio Screen Creature growing on a 1264x684 canvas (x 8..1272, y 8..692, colors 0-15).\n{}\n             Canvas grid 25 (hex colors, rows separated by /): {}\n             Vitals: label={} motion={} light={} hue={} hear={} energy={} dwell_s={} absent_s={}\n             Goal: {}\nLast intent: {}\nYour last 10 ops:\n{}\n             Grow a coherent living form. Prefer one creature op to retune the living scene, then 0-3 small additive strokes. Output ONLY these lines, no prose:\n             INTENT: <at most 10 words>\n             OP: creature set kind=face|tunnel|reef|mandala hue=1..15 mood=calm|curious|alert|drowsy growth=1..8 speed=1..12\n             OP: draw line x1 y1 x2 y2 c\n             OP: draw circle cx cy r c\n             OP: draw rect x y w h c  (w and h are WIDTH and HEIGHT, not corners)\n             OP: draw fill x y c | OP: draw pixel x y c | OP: draw text x y \"msg\" c\n             OP: fly target x y | OP: fly mood calm|curious|alert|drowsy\n             OP: draw clear is rare - only to start a new form.",
             SCREEN_MIND_BODY_SCHEMA,
              if grid.is_empty() { "(blank)".to_string() } else { grid.chars().take(1500).collect() },
             screen_mind_label(), motion, scratch[3], hue, hear, scratch[6],
@@ -4839,7 +4867,7 @@ fn is_pure_kernel_passthrough(cmd: &str) -> bool {
         "oracle", "evolve", "unpatch", "faultprobe", "faulttest", "faultmark",
         "reboot", "redsea", "atapeek", "dir", "type", "tree", "games", "gr",
         "doc", "doldoc", "afteregypt", "horeb", "god", "sprite", "scrolltest", "scratchshow",
-        "time", "heatmap", "face none",
+        "time", "heatmap", "face none", "cycles", "tinyllm", "stigmergy", "creature",
     ];
     if BUILTINS.contains(&lower.as_str()) {
         return true;
@@ -4847,7 +4875,7 @@ fn is_pure_kernel_passthrough(cmd: &str) -> bool {
     const PREFIXES: &[&str] = &[
         "dir ", "type ", "tree ", "doc ", "doldoc ", "atapeek ", "sprite ",
         "oracle ", "evolve ", "presets ", "scrolltest ", "scroll ",
-        "dmn ", "heatmap ", "face ", "pong ",
+        "dmn ", "heatmap ", "face ", "pong ", "cycles ", "tinyllm ", "creature ",
     ];
     for p in PREFIXES {
         if lower.starts_with(p) {
@@ -7562,5 +7590,54 @@ mod continuity_tests {
         assert!(canvas_is_blank("000000/000000/000000"));
         assert!(!canvas_is_blank("000000/000a00/000000"));
         assert!(!canvas_is_blank("00000f"));
+    }
+}
+
+#[cfg(test)]
+mod creature_op_tests {
+    use super::*;
+
+    #[test]
+    fn director_accepts_only_known_creature_ops() {
+        for ok in [
+            "creature on",
+            "creature off",
+            "creature status",
+            "creature set kind=face",
+            "creature set kind=mandala hue=9 mood=alert growth=4 speed=6",
+        ] {
+            assert!(validate_creature(ok), "should accept {:?}", ok);
+        }
+        for bad in [
+            "creature",
+            "creature dance",
+            "creature set",
+            "creature set kind=dragon",
+            "creature set hue=16",
+            "creature set mood=angry",
+            "creature set growth=99",
+            "creature set nope=1",
+            "creature set kind",
+            "draw circle 1 2 3 4",
+        ] {
+            assert!(!validate_creature(bad), "should reject {:?}", bad);
+        }
+    }
+
+    #[test]
+    fn parse_caps_creature_ops_at_one_per_beat() {
+        let resp = "INTENT: tune the reef\nOP: creature set kind=reef hue=10\nOP: creature set speed=8\nOP: draw circle 400 300 60 9";
+        let (intent, ops) = parse_screen_mind(resp);
+        assert_eq!(intent, "tune the reef");
+        let creatures = ops.iter().filter(|o| o.starts_with("creature")).count();
+        assert_eq!(creatures, 1, "two creature ops slipped through: {:?}", ops);
+        assert!(ops.iter().any(|o| o.starts_with("draw circle")));
+    }
+
+    #[test]
+    fn parse_drops_invalid_creature_ops() {
+        let resp = "INTENT: x\nOP: creature set kind=dragon\nOP: creature set hue=99";
+        let (_, ops) = parse_screen_mind(resp);
+        assert!(ops.is_empty(), "invalid creature ops were kept: {:?}", ops);
     }
 }

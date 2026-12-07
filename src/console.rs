@@ -166,9 +166,13 @@ fn layout_drawer(c: &mut FbConsole) {
 
 fn clear_bottom_strips() {
     with_console(|c| {
+        // Clear the drawer+dock strip AND the two border rows the canvas paints
+        // just above it (draw_left_border writes bottom-2 and bottom-1). Without
+        // the -2, closing the drawer leaves a cyan line across the desktop.
         let top = c
             .height
-            .saturating_sub((DOCK_ROWS + DRAWER_ROWS) * LINE_PITCH_PX);
+            .saturating_sub((DOCK_ROWS + DRAWER_ROWS) * LINE_PITCH_PX)
+            .saturating_sub(2);
         for y in top..c.height {
             for x in 0..c.width {
                 c.put_pixel(x, y, BLACK);
@@ -461,6 +465,52 @@ pub fn plot(x: isize, y: isize, color: u8) {
     with_console(|fb| {
         if x >= 8 && y >= 8 && x < (fb.width as isize - 8) && y < (bottom as isize - 8) {
             fb.put_pixel(x as usize, y as usize, c);
+        }
+    });
+}
+
+/// Fast rectangle copy for the creature animator: `src` holds palette indices
+/// (one byte per pixel, `stride` bytes per row) and is written straight into
+/// the framebuffer at (x, y). The pixel-format branch is hoisted out of the
+/// per-pixel loop, so this is a tight copy instead of `plot` per pixel.
+pub fn blit_rect(x: usize, y: usize, w: usize, h: usize, src: &[u8], stride: usize) {
+    with_console(|c| {
+        if x >= c.width || y >= c.height || w == 0 || h == 0 { return; }
+        let w = w.min(c.width - x);
+        let h = h.min(c.height - y);
+        let bpp = c.bpp;
+        let row_bytes = c.stride * bpp;
+        let mut row = 0usize;
+        while row < h {
+            let srow = &src[row * stride..row * stride + w];
+            let mut off = (y + row) * row_bytes + x * bpp;
+            match c.format {
+                PixelFormat::Rgb => {
+                    for &idx in srow {
+                        if off + bpp > c.len { break; }
+                        let Color(r, g, b) = palette(idx);
+                        unsafe { let p = c.ptr.add(off); *p = r; *p.add(1) = g; *p.add(2) = b; }
+                        off += bpp;
+                    }
+                }
+                PixelFormat::Bgr => {
+                    for &idx in srow {
+                        if off + bpp > c.len { break; }
+                        let Color(r, g, b) = palette(idx);
+                        unsafe { let p = c.ptr.add(off); *p = b; *p.add(1) = g; *p.add(2) = r; }
+                        off += bpp;
+                    }
+                }
+                _ => {
+                    for &idx in srow {
+                        if off + bpp > c.len { break; }
+                        let Color(r, g, b) = palette(idx);
+                        unsafe { let p = c.ptr.add(off); *p = r / 3 + g / 3 + b / 3; }
+                        off += bpp;
+                    }
+                }
+            }
+            row += 1;
         }
     });
 }

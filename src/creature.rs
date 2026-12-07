@@ -1,0 +1,446 @@
+//! LIVING CREATURE - the Ring-0 animator for the Living Screen.
+//!
+//! Division of labour: the host LLM is the ART DIRECTOR (every few seconds it
+//! changes kind, hue, mood, growth or speed through one validated op). This
+//! module is the ANIMATOR: it renders the scene every frame from integer math,
+//! reads the mouse and the sensory scratch directly, and copies only the
+//! changed rectangle to the framebuffer. The LLM never draws pixels here.
+//!
+//! No floats, no heap, no cycle-counter reads. A 1264x684 colour-index
+//! backbuffer lives in .bss; erase is free because the previous frame's
+//! rectangle is cleared before the next one is drawn, and the blit covers the
+//! union of old and new so no stale pixels survive.
+
+use crate::console;
+use crate::mouse;
+use crate::trig::{cos_q8, sin_q8};
+
+pub const W: usize = 1264;
+pub const H: usize = 684;
+
+pub const KIND_FACE: u8 = 0;
+pub const KIND_TUNNEL: u8 = 1;
+pub const KIND_REEF: u8 = 2;
+pub const KIND_MANDALA: u8 = 3;
+
+// Face and tunnel redraw small regions, so they can animate at 30 Hz.
+// Reef and mandala repaint the whole body; 10 Hz is plenty for growth.
+const EVERY_SMALL: u16 = 2;
+const EVERY_FULL: u16 = 6;
+
+/// 1264x684 colour-index backbuffer (864 KB of .bss).
+static mut CANVAS: [u8; W * H] = [0; W * H];
+
+// Bounding box touched by the current frame: [x0, y0, x1, y1), exclusive end.
+static mut BOUNDS: [usize; 4] = [W, H, 0, 0];
+
+struct Creature {
+    on: bool,
+    kind: u8,
+    hue: u8,
+    mood: u8, // 0 calm, 1 curious, 2 alert, 3 drowsy
+    growth: i16,
+    speed: i16,
+    phase: u16,
+    gaze: [i16; 2],
+    hear: i16,
+    motion: i16,
+    dirty: [usize; 4],
+    has_dirty: bool,
+}
+
+static mut C: Creature = Creature {
+    on: false,
+    kind: KIND_FACE,
+    hue: 14,
+    mood: 1,
+    growth: 3,
+    speed: 4,
+    phase: 0,
+    gaze: [0; 2],
+    hear: 0,
+    motion: 0,
+    dirty: [0; 4],
+    has_dirty: false,
+};
+
+fn reset_bounds() {
+    unsafe { BOUNDS = [W, H, 0, 0]; }
+}
+
+fn touch(x: usize, y: usize) {
+    unsafe {
+        if x < BOUNDS[0] { BOUNDS[0] = x; }
+        if y < BOUNDS[1] { BOUNDS[1] = y; }
+        if x + 1 > BOUNDS[2] { BOUNDS[2] = x + 1; }
+        if y + 1 > BOUNDS[3] { BOUNDS[3] = y + 1; }
+    }
+}
+
+fn put(x: i32, y: i32, c: u8) {
+    if x < 0 || y < 0 || x >= W as i32 || y >= H as i32 { return; }
+    let (x, y) = (x as usize, y as usize);
+    unsafe { *core::ptr::addr_of_mut!(CANVAS).cast::<u8>().add(y * W + x) = c; }
+    touch(x, y);
+}
+
+fn line(x0: i32, y0: i32, x1: i32, y1: i32, c: u8) {
+    let dx = (x1 - x0).abs();
+    let dy = -(y1 - y0).abs();
+    let sx = if x0 < x1 { 1 } else { -1 };
+    let sy = if y0 < y1 { 1 } else { -1 };
+    let mut err = dx + dy;
+    let (mut x, mut y) = (x0, y0);
+    loop {
+        put(x, y, c);
+        if x == x1 && y == y1 { break; }
+        let e2 = 2 * err;
+        if e2 >= dy { err += dy; x += sx; }
+        if e2 <= dx { err += dx; y += sy; }
+    }
+}
+
+fn circle(cx: i32, cy: i32, r: i32, c: u8) {
+    if r <= 0 { put(cx, cy, c); return; }
+    let mut x = r;
+    let mut y = 0i32;
+    let mut err = 1 - r;
+    while x >= y {
+        for &(dx, dy) in &[(x, y), (y, x), (-y, x), (-x, y), (-x, -y), (-y, -x), (y, -x), (x, -y)] {
+            put(cx + dx, cy + dy, c);
+        }
+        y += 1;
+        if err < 0 {
+            err += 2 * y + 1;
+        } else {
+            x -= 1;
+            err += 2 * (y - x) + 1;
+        }
+    }
+}
+
+fn fill_circle(cx: i32, cy: i32, r: i32, c: u8) {
+    let mut dy = -r;
+    while dy <= r {
+        let span = r * r - dy * dy;
+        let mut dx = 0i32;
+        while dx * dx <= span { dx += 1; }
+        dx -= 1;
+        let mut x = -dx;
+        while x <= dx { put(cx + x, cy + dy, c); x += 1; }
+        dy += 1;
+    }
+}
+
+fn rect(x: i32, y: i32, w: i32, h: i32, c: u8) {
+    line(x, y, x + w, y, c);
+    line(x, y + h, x + w, y + h, c);
+    line(x, y, x, y + h, c);
+    line(x + w, y, x + w, y + h, c);
+}
+
+// ---- scenes ---------------------------------------------------------------
+
+fn scene_face(phase: u16) {
+    let hue = unsafe { C.hue };
+    let cx = (W / 2) as i32;
+    let cy = (H / 2) as i32 - 40;
+    let ex = 150i32;
+    let ey = 0i32;
+    let blink = unsafe { C.mood } == 3 || (phase % 180) < 8;
+    circle(cx - ex, cy + ey, 96, hue);
+    circle(cx + ex, cy + ey, 96, hue);
+    if blink {
+        line(cx - ex - 90, cy + ey, cx - ex + 90, cy + ey, hue);
+        line(cx + ex - 90, cy + ey, cx + ex + 90, cy + ey, hue);
+    } else {
+        let gx = unsafe { C.gaze[0] } as i32;
+        let gy = unsafe { C.gaze[1] } as i32;
+        fill_circle(cx - ex + gx, cy + ey + gy, 36, 15);
+        fill_circle(cx + ex + gx, cy + ey + gy, 36, 15);
+    }
+    // Mouth width tracks HEAR: louder room, wider mouth.
+    let hear = unsafe { C.hear }.clamp(0, 100) as i32;
+    let mw = 80 + hear * 3;
+    let my = cy + 210;
+    rect(cx - mw, my, mw * 2, 36, hue);
+}
+
+fn scene_tunnel(phase: u16) {
+    let speed = unsafe { C.speed }.max(1) as u32;
+    let cx = (W / 2) as i32;
+    let cy = (H / 2) as i32;
+    let mut ring = 0u32;
+    while ring < 16 {
+        let age = (phase as u32 * speed + ring * 56) % 896;
+        let r = 30 + (age * age / 320) as i32;
+        if r < 640 {
+            let c = 1 + ((ring + phase as u32 / 8) % 14) as u8;
+            // The ring centre drifts so the tunnel twists instead of pulsing.
+            let ox = (sin_q8((ring * 16) as i32) * (age as i32 / 24)) >> 8;
+            let oy = (cos_q8((ring * 16) as i32) * (age as i32 / 24)) >> 8;
+            circle(cx + ox, cy + oy, r, c);
+        }
+        ring += 1;
+    }
+}
+
+fn branch(x: i32, y: i32, angle: i32, len: i32, depth: u8, hue: u8) {
+    if depth == 0 || len < 3 { return; }
+    let dx = (cos_q8(angle) * len) >> 8;
+    let dy = (sin_q8(angle) * len) >> 8;
+    line(x, y, x + dx, y + dy, hue);
+    let spread = 22 + depth as i32 * 5;
+    branch(x + dx, y + dy, angle + spread, len * 3 / 4, depth - 1, (hue % 14) + 1);
+    branch(x + dx, y + dy, angle - spread, len * 3 / 4, depth - 1, (hue % 14) + 1);
+}
+
+fn scene_reef(phase: u16) {
+    let growth = unsafe { C.growth }.max(1) as i32;
+    let depth = (3 + (phase as i32 / 120) % 2 + growth / 4).clamp(3, 6) as u8;
+    let hue = unsafe { C.hue }.max(1);
+    let breathe = (phase as i32 % 64) / 8;
+    branch((W / 2) as i32, H as i32 - 12, 192 + breathe, 150 + breathe * 6, depth, hue);
+    branch((W / 4) as i32, H as i32 - 12, 200 - breathe, 110 + breathe * 4, depth.saturating_sub(1), (hue % 13) + 2);
+    branch((3 * W / 4) as i32, H as i32 - 12, 184 + breathe, 110 + breathe * 4, depth.saturating_sub(1), (hue % 11) + 3);
+}
+
+fn scene_mandala(phase: u16) {
+    let cx = (W / 2) as i32;
+    let cy = (H / 2) as i32;
+    let petals = 12i32;
+    let hue = unsafe { C.hue }.max(1);
+    let spin = (phase as i32 * 2) % 256;
+    let mut p = 0i32;
+    while p < petals {
+        let base = p * 256 / petals + spin;
+        let mut k = 0i32;
+        while k < 22 {
+            let a = base + k * 10;
+            let r = 70 + ((k * 20) + (phase as i32 % 80)) % 300;
+            let x = cx + (cos_q8(a) * r >> 8);
+            let y = cy + (sin_q8(a) * r >> 8);
+            fill_circle(x, y, 6, ((p + k) as u8 % 14) + 1);
+            k += 1;
+        }
+        p += 1;
+    }
+    let _ = hue;
+}
+
+// ---- frame machinery ------------------------------------------------------
+
+/// Erase the previous frame in the backbuffer. Cheap RAM writes only.
+fn erase_old() {
+    unsafe {
+        if !C.has_dirty { return; }
+        let [x0, y0, x1, y1] = C.dirty;
+        let base = core::ptr::addr_of_mut!(CANVAS).cast::<u8>();
+        let mut y = y0;
+        while y < y1.min(H) {
+            let mut x = x0;
+            while x < x1.min(W) {
+                *base.add(y * W + x) = 0;
+                x += 1;
+            }
+            y += 1;
+        }
+        C.has_dirty = false;
+    }
+}
+
+/// Copy the union of the old and new rectangles to the framebuffer, so erased
+/// pixels are actually cleared on screen, then remember the new rectangle.
+fn blit_union() {
+    unsafe {
+        let [nx0, ny0, nx1, ny1] = BOUNDS;
+        if nx0 >= nx1 || ny0 >= ny1 {
+            // Nothing drawn: still clear the old rect if there was one.
+            if !C.has_dirty { return; }
+            let [x0, y0, x1, y1] = C.dirty;
+            blit_rect(x0, y0, x1, y1);
+            C.has_dirty = false;
+            return;
+        }
+        let (x0, y0, x1, y1) = if C.has_dirty {
+            let [ox0, oy0, ox1, oy1] = C.dirty;
+            (ox0.min(nx0), oy0.min(ny0), ox1.max(nx1), oy1.max(ny1))
+        } else {
+            (nx0, ny0, nx1, ny1)
+        };
+        blit_rect(x0, y0, x1, y1);
+        C.dirty = [nx0, ny0, nx1, ny1];
+        C.has_dirty = true;
+    }
+}
+
+fn blit_rect(x0: usize, y0: usize, x1: usize, y1: usize) {
+    // The live canvas bottom shrinks when the drawer opens.
+    let bottom = console::canvas_bottom_px().saturating_sub(8);
+    let ymax = y1.min(bottom);
+    if y0 >= ymax { return; }
+    let w = x1.min(W) - x0;
+    if w == 0 { return; }
+    unsafe {
+        let base = core::ptr::addr_of!(CANVAS) as *const u8;
+        let rows = ymax - y0;
+        // Length covers exactly the pixels blit_rect reads: (rows-1) full
+        // strides plus the final row's `w` pixels, never past the buffer.
+        let len = (rows - 1) * W + w;
+        let src = core::slice::from_raw_parts(base.add(y0 * W + x0), len);
+        console::blit_rect(8 + x0, 8 + y0, w, rows, src, W);
+    }
+}
+
+/// One animation step. Called from the 60 Hz frame loop.
+pub fn tick() {
+    unsafe {
+        if !C.on { return; }
+        C.phase = C.phase.wrapping_add(1);
+        let every = if C.kind == KIND_FACE || C.kind == KIND_TUNNEL { EVERY_SMALL } else { EVERY_FULL };
+        if C.phase % every != 0 { return; }
+
+        // Live senses, read directly by the kernel: the body reacts to the
+        // owner in under a frame, before any LLM can be consulted.
+        let (mx, my, _) = mouse::pos();
+        C.gaze[0] = (mx - (8 + W as i32 / 2)).clamp(-44, 44) as i16;
+        C.gaze[1] = (my - (8 + (H as i32 / 2 - 40))).clamp(-34, 34) as i16;
+        C.hear = crate::jit::scratch_get(5).clamp(-20, 100) as i16;
+        C.motion = crate::jit::scratch_get(2).clamp(-20, 100) as i16;
+
+        erase_old();
+        reset_bounds();
+        match C.kind {
+            KIND_TUNNEL => scene_tunnel(C.phase),
+            KIND_REEF => scene_reef(C.phase),
+            KIND_MANDALA => scene_mandala(C.phase),
+            _ => scene_face(C.phase),
+        }
+        blit_union();
+    }
+}
+
+// ---- control surface ------------------------------------------------------
+
+pub fn set_on(on: bool) {
+    unsafe {
+        C.on = on;
+        if !on {
+            // Clear whatever the creature left on screen, once, and reset the
+            // animation so the next `on` starts a fresh deterministic cycle.
+            erase_old();
+            blit_rect(C.dirty[0], C.dirty[1], C.dirty[2], C.dirty[3]);
+            C.has_dirty = false;
+            C.dirty = [0; 4];
+            C.phase = 0;
+        }
+    }
+}
+
+pub fn is_on() -> bool { unsafe { C.on } }
+
+/// (on, kind, hue, mood, growth, speed, phase, hear, motion)
+pub fn state() -> (bool, u8, u8, u8, i16, i16, u16, i16, i16) {
+    unsafe { (C.on, C.kind, C.hue, C.mood, C.growth, C.speed, C.phase, C.hear, C.motion) }
+}
+
+/// Pupil offset in pixels, clamped inside the eye sockets.
+pub fn gaze() -> (i16, i16) { unsafe { (C.gaze[0], C.gaze[1]) } }
+
+fn kind_name(k: u8) -> &'static str {
+    match k {
+        KIND_TUNNEL => "tunnel",
+        KIND_REEF => "reef",
+        KIND_MANDALA => "mandala",
+        _ => "face",
+    }
+}
+
+fn kind_from(name: &str) -> Option<u8> {
+    match name {
+        "face" => Some(KIND_FACE),
+        "tunnel" => Some(KIND_TUNNEL),
+        "reef" => Some(KIND_REEF),
+        "mandala" => Some(KIND_MANDALA),
+        _ => None,
+    }
+}
+
+fn mood_from(name: &str) -> Option<u8> {
+    match name {
+        "calm" => Some(0),
+        "curious" => Some(1),
+        "alert" => Some(2),
+        "drowsy" => Some(3),
+        _ => None,
+    }
+}
+
+fn mood_name(m: u8) -> &'static str {
+    match m {
+        0 => "calm",
+        2 => "alert",
+        3 => "drowsy",
+        _ => "curious",
+    }
+}
+
+fn print_status() {
+    let (on, kind, hue, mood, growth, speed, phase, hear, motion) = state();
+    crate::serial::puts("[CREATURE] on=");
+    crate::serial::puts(if on { "1" } else { "0" });
+    crate::serial::puts(" kind=");
+    crate::serial::puts(kind_name(kind));
+    crate::serial::puts(" hue=");
+    crate::serial::put_hex(hue as u64);
+    crate::serial::puts(" mood=");
+    crate::serial::puts(mood_name(mood));
+    crate::serial::puts(" growth=");
+    crate::serial::put_hex(growth.max(0) as u64);
+    crate::serial::puts(" speed=");
+    crate::serial::put_hex(speed.max(0) as u64);
+    crate::serial::puts(" phase=");
+    crate::serial::put_hex(phase as u64);
+    crate::serial::puts(" hear=");
+    crate::serial::put_hex(hear.max(0) as u64);
+    crate::serial::puts(" motion=");
+    crate::serial::put_hex(motion.max(0) as u64);
+    crate::serial::puts("\r\n");
+}
+
+/// `creature on|off|status` and `creature set kind=face hue=9 mood=curious ...`
+pub fn exec(line: &str) -> bool {
+    let line = line.split('#').next().unwrap_or(line).trim();
+    let rest = match line.strip_prefix("creature") { Some(r) => r.trim(), None => return false };
+    if rest.is_empty() || rest == "status" { print_status(); return true; }
+    if rest == "on" { set_on(true); crate::serial::puts("[CREATURE] on\r\n"); return true; }
+    if rest == "off" { set_on(false); crate::serial::puts("[CREATURE] off\r\n"); return true; }
+    if let Some(args) = rest.strip_prefix("set") {
+        let mut applied = 0u32;
+        for tok in args.split_whitespace() {
+            let Some((k, v)) = tok.split_once('=') else { continue };
+            let ok = unsafe {
+                match k {
+                    "kind" => kind_from(v).map(|x| { C.kind = x; }).is_some(),
+                    "hue" => v.parse::<u8>().ok().map(|x| { C.hue = x.min(15); }).is_some(),
+                    "mood" => mood_from(v).map(|x| { C.mood = x; }).is_some(),
+                    "growth" => v.parse::<i16>().ok().map(|x| { C.growth = x.clamp(1, 8); }).is_some(),
+                    "speed" => v.parse::<i16>().ok().map(|x| { C.speed = x.clamp(1, 12); }).is_some(),
+                    _ => false,
+                }
+            };
+            if ok { applied += 1; }
+        }
+        if applied == 0 {
+            crate::serial::puts("[CREATURE] set usage: kind=face|tunnel|reef|mandala hue=1..15 mood=calm|curious|alert|drowsy growth=1..8 speed=1..12\r\n");
+            return true;
+        }
+        crate::serial::puts("[CREATURE] set applied=");
+        crate::serial::put_hex(applied as u64);
+        crate::serial::puts(" kind=");
+        crate::serial::puts(kind_name(unsafe { C.kind }));
+        crate::serial::puts("\r\n");
+        return true;
+    }
+    false
+}

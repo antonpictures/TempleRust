@@ -214,6 +214,7 @@ fn tick_frame() {
         crate::fly::tick();
         crate::homeostasis::tick();
         crate::paint::tick();
+        crate::creature::tick();
     }
     if n > 0 {
         SIM_FRAMES.fetch_add(n as u64, Ordering::Relaxed);
@@ -580,6 +581,7 @@ fn exec(line: &str) {
             console::puts("  dir <path>         - list one RedSea directory\n");
             console::puts("  tree [path]        - recursive filesystem tree (depth 5, 300 lines)\n");
             console::puts("  sprite [demo|src]  - render authentic CSprite demo; src reads GrSpritePlot.HC.Z from ISO\n");
+            console::puts("  creature on|off|status | creature set kind=face|tunnel|reef|mandala hue=1..15 mood=calm|curious|alert|drowsy\n");
             console::puts("  games              - list playable games and their controls\n");
         }
         "games" => {
@@ -1581,6 +1583,13 @@ fn exec(line: &str) {
                 serial::puts(" undo="); serial::put_hex(crate::paint::undo_depth() as u64);
                 serial::puts("\r\n");
                 console::puts("paint: ok\n");
+            }
+        }
+        cmd if cmd.starts_with("creature") => {
+            if !crate::creature::exec(cmd) {
+                console::puts("creature: unknown command\n");
+            } else {
+                console::puts("creature: ok\n");
             }
         }
         cmd if cmd == "time" || cmd.starts_with("dmn ")

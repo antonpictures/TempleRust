@@ -6,15 +6,20 @@
 use crate::{console, keyboard, llama};
 
 const FIELD_LEFT: isize = 8;
-const FIELD_RIGHT: isize = 632;
+// The field spans the real canvas. It used to be hard-coded to the old
+// 640-px split pane (right edge 632, bottom past the canvas), which drew
+// pong in the left half with its bottom border clipped.
+fn field_right() -> isize { crate::console::canvas_width() as isize - 8 }
+fn field_bottom() -> isize { crate::console::canvas_bottom_px() as isize - 8 }
+fn field_center() -> isize { (FIELD_LEFT + field_right()) / 2 }
+fn field_mid_y() -> i64 { ((FIELD_TOP + field_bottom()) / 2) as i64 }
 // Reserve a top band for the HUD so score/title never overlap the field.
 const FIELD_TOP: isize = 34;
-const FIELD_BOTTOM: isize = 712;
 const PADDLE_W: isize = 12;
 const PADDLE_H: isize = 120;
 const BALL_SIZE: isize = 10;
 const LEFT_X: isize = 24;
-const RIGHT_X: isize = 616;
+fn right_x() -> isize { field_right() - PADDLE_W - 8 }
 
 static mut LEFT_Y: i64 = 300;
 static mut RIGHT_Y: i64 = 300;
@@ -39,7 +44,7 @@ fn draw_paddle(x: isize, y: i64, color: u8) {
     let yi = y as isize;
     for yy in yi..yi + PADDLE_H {
         for xx in x..x + PADDLE_W {
-            if xx >= FIELD_LEFT && xx < FIELD_RIGHT && yy >= FIELD_TOP && yy < FIELD_BOTTOM {
+            if xx >= FIELD_LEFT && xx < field_right() && yy >= FIELD_TOP && yy < field_bottom() {
                 console::plot(xx, yy, color);
             }
         }
@@ -51,7 +56,7 @@ fn draw_ball(x: i64, y: i64, color: u8) {
     let yi = y as isize;
     for yy in yi..yi + BALL_SIZE {
         for xx in xi..xi + BALL_SIZE {
-            if xx >= FIELD_LEFT && xx < FIELD_RIGHT && yy >= FIELD_TOP && yy < FIELD_BOTTOM {
+            if xx >= FIELD_LEFT && xx < field_right() && yy >= FIELD_TOP && yy < field_bottom() {
                 console::plot(xx, yy, color);
             }
         }
@@ -61,21 +66,21 @@ fn draw_ball(x: i64, y: i64, color: u8) {
 fn draw_field() {
     // border
     let mut x = FIELD_LEFT as isize;
-    while x <= FIELD_RIGHT as isize {
+    while x <= field_right() as isize {
         console::plot(x, FIELD_TOP as isize, 8);
-        console::plot(x, (FIELD_BOTTOM - 1) as isize, 8);
+        console::plot(x, (field_bottom() - 1) as isize, 8);
         x += 1;
     }
     let mut y = FIELD_TOP as isize;
-    while y < FIELD_BOTTOM as isize {
+    while y < field_bottom() as isize {
         console::plot(FIELD_LEFT as isize, y, 8);
-        console::plot((FIELD_RIGHT - 1) as isize, y, 8);
+        console::plot((field_right() - 1) as isize, y, 8);
         y += 1;
     }
     // center dashed line
     let mut y = FIELD_TOP as isize + 4;
-    while y < FIELD_BOTTOM as isize - 4 {
-        console::plot(320, y, 8);
+    while y < field_bottom() as isize - 4 {
+        console::plot(field_center() as isize, y, 8);
         y += 8;
     }
 }
@@ -92,15 +97,15 @@ fn draw_hud() {
     let n2 = u32_dec(unsafe { SCORE_R }, &mut d2);
     for i in 0..n2 { b[n] = d2[i]; n += 1; }
     if let Ok(s) = core::str::from_utf8(&b[..n]) {
-        console::draw_text(260, 8, s, console::YELLOW);
+        console::draw_text((field_center() - 60).max(8) as usize, 8, s, console::YELLOW);
     }
     console::draw_text(8, 8, "PONG  w/s left  i/k right  q quit", console::LIGHT_CYAN);
 }
 
 fn reset_round() {
     unsafe {
-        BALL_X = 320;
-        BALL_Y = 360;
+        BALL_X = field_center() as i64;
+        BALL_Y = field_mid_y();
         VX = if (SCORE_L + SCORE_R) % 2 == 0 { 6 } else { -6 };
         VY = 4;
     }
@@ -120,9 +125,9 @@ pub fn pong_loop() {
             match ch {
                 b'q' | b'Q' => break,
                 b'w' | b'W' => unsafe { LEFT_Y = (LEFT_Y - 18).max(FIELD_TOP as i64 + 4); },
-                b's' | b'S' => unsafe { LEFT_Y = (LEFT_Y + 18).min(FIELD_BOTTOM as i64 - PADDLE_H as i64 - 4); },
+                b's' | b'S' => unsafe { LEFT_Y = (LEFT_Y + 18).min(field_bottom() as i64 - PADDLE_H as i64 - 4); },
                 b'i' | b'I' => unsafe { RIGHT_Y = (RIGHT_Y - 18).max(FIELD_TOP as i64 + 4); },
-                b'k' | b'K' => unsafe { RIGHT_Y = (RIGHT_Y + 18).min(FIELD_BOTTOM as i64 - PADDLE_H as i64 - 4); },
+                b'k' | b'K' => unsafe { RIGHT_Y = (RIGHT_Y + 18).min(field_bottom() as i64 - PADDLE_H as i64 - 4); },
                 _ => {}
             }
         }
@@ -130,7 +135,7 @@ pub fn pong_loop() {
         unsafe {
             // auto-play right paddle tracks ball
             if RIGHT_Y + (PADDLE_H as i64) / 2 < BALL_Y - 4 {
-                RIGHT_Y = (RIGHT_Y + 12).min(FIELD_BOTTOM as i64 - PADDLE_H as i64 - 4);
+                RIGHT_Y = (RIGHT_Y + 12).min(field_bottom() as i64 - PADDLE_H as i64 - 4);
             } else if RIGHT_Y + (PADDLE_H as i64) / 2 > BALL_Y + 4 {
                 RIGHT_Y = (RIGHT_Y - 12).max(FIELD_TOP as i64 + 4);
             }
@@ -140,7 +145,7 @@ pub fn pong_loop() {
 
             // wall bounces
             if BALL_Y <= FIELD_TOP as i64 + 4 { VY = VY.abs(); BALL_Y = FIELD_TOP as i64 + 5; }
-            if BALL_Y >= FIELD_BOTTOM as i64 - BALL_SIZE as i64 - 4 { VY = -VY.abs(); BALL_Y = FIELD_BOTTOM as i64 - BALL_SIZE as i64 - 5; }
+            if BALL_Y >= field_bottom() as i64 - BALL_SIZE as i64 - 4 { VY = -VY.abs(); BALL_Y = field_bottom() as i64 - BALL_SIZE as i64 - 5; }
 
             // left paddle collision
             if VX < 0 && BALL_X <= LEFT_X as i64 + PADDLE_W as i64 + 2
@@ -154,11 +159,11 @@ pub fn pong_loop() {
                 if VX == 0 { VX = 2; }
             }
             // right paddle collision
-            if VX > 0 && BALL_X + BALL_SIZE as i64 >= RIGHT_X as i64 - 2
+            if VX > 0 && BALL_X + BALL_SIZE as i64 >= right_x() as i64 - 2
                 && BALL_Y + BALL_SIZE as i64 > RIGHT_Y
                 && BALL_Y < RIGHT_Y + PADDLE_H as i64 {
                 VX = -VX.abs();
-                BALL_X = RIGHT_X as i64 - BALL_SIZE as i64 - 3;
+                BALL_X = right_x() as i64 - BALL_SIZE as i64 - 3;
                 VY += (BALL_Y - RIGHT_Y - PADDLE_H as i64 / 2) / 12;
                 if VY > 8 { VY = 8; }
                 if VY < -8 { VY = -8; }
@@ -169,7 +174,7 @@ pub fn pong_loop() {
             if BALL_X < FIELD_LEFT as i64 {
                 SCORE_R += 1;
                 reset_round();
-            } else if BALL_X > FIELD_RIGHT as i64 - BALL_SIZE as i64 {
+            } else if BALL_X > field_right() as i64 - BALL_SIZE as i64 {
                 SCORE_L += 1;
                 reset_round();
             }
@@ -178,7 +183,7 @@ pub fn pong_loop() {
         console::clear_canvas();
         draw_field();
         draw_paddle(LEFT_X, unsafe { LEFT_Y }, 11);
-        draw_paddle(RIGHT_X, unsafe { RIGHT_Y }, 12);
+        draw_paddle(right_x(), unsafe { RIGHT_Y }, 12);
         draw_ball(unsafe { BALL_X }, unsafe { BALL_Y }, 14);
         draw_hud();
         let (mx, my, _) = crate::mouse::pos();
@@ -209,7 +214,7 @@ pub fn pong_loop_fly() {
             match ch {
                 b'q' | b'Q' => break,
                 b'i' | b'I' => unsafe { RIGHT_Y = (RIGHT_Y - 18).max(FIELD_TOP as i64 + 4); },
-                b'k' | b'K' => unsafe { RIGHT_Y = (RIGHT_Y + 18).min(FIELD_BOTTOM as i64 - PADDLE_H as i64 - 4); },
+                b'k' | b'K' => unsafe { RIGHT_Y = (RIGHT_Y + 18).min(field_bottom() as i64 - PADDLE_H as i64 - 4); },
                 _ => {}
             }
         }
@@ -217,7 +222,7 @@ pub fn pong_loop_fly() {
         unsafe {
             // Auto-play right paddle tracks ball as backup
             if RIGHT_Y + (PADDLE_H as i64) / 2 < BALL_Y - 4 {
-                RIGHT_Y = (RIGHT_Y + 8).min(FIELD_BOTTOM as i64 - PADDLE_H as i64 - 4);
+                RIGHT_Y = (RIGHT_Y + 8).min(field_bottom() as i64 - PADDLE_H as i64 - 4);
             } else if RIGHT_Y + (PADDLE_H as i64) / 2 > BALL_Y + 4 {
                 RIGHT_Y = (RIGHT_Y - 8).max(FIELD_TOP as i64 + 4);
             }
@@ -230,14 +235,14 @@ pub fn pong_loop_fly() {
 
             // Left paddle follows fly's body
             let fy = crate::fly::pos().1;
-            LEFT_Y = (fy as i64 - PADDLE_H as i64 / 2).clamp(FIELD_TOP as i64 + 4, FIELD_BOTTOM as i64 - PADDLE_H as i64 - 4);
+            LEFT_Y = (fy as i64 - PADDLE_H as i64 / 2).clamp(FIELD_TOP as i64 + 4, field_bottom() as i64 - PADDLE_H as i64 - 4);
 
             BALL_X += VX;
             BALL_Y += VY;
 
             // wall bounces
             if BALL_Y <= FIELD_TOP as i64 + 4 { VY = VY.abs(); BALL_Y = FIELD_TOP as i64 + 5; }
-            if BALL_Y >= FIELD_BOTTOM as i64 - BALL_SIZE as i64 - 4 { VY = -VY.abs(); BALL_Y = FIELD_BOTTOM as i64 - BALL_SIZE as i64 - 5; }
+            if BALL_Y >= field_bottom() as i64 - BALL_SIZE as i64 - 4 { VY = -VY.abs(); BALL_Y = field_bottom() as i64 - BALL_SIZE as i64 - 5; }
 
             // left paddle collision
             if VX < 0 && BALL_X <= LEFT_X as i64 + PADDLE_W as i64 + 2
@@ -251,11 +256,11 @@ pub fn pong_loop_fly() {
                 if VX == 0 { VX = 2; }
             }
             // right paddle collision
-            if VX > 0 && BALL_X + BALL_SIZE as i64 >= RIGHT_X as i64 - 2
+            if VX > 0 && BALL_X + BALL_SIZE as i64 >= right_x() as i64 - 2
                 && BALL_Y + BALL_SIZE as i64 > RIGHT_Y
                 && BALL_Y < RIGHT_Y + PADDLE_H as i64 {
                 VX = -VX.abs();
-                BALL_X = RIGHT_X as i64 - BALL_SIZE as i64 - 3;
+                BALL_X = right_x() as i64 - BALL_SIZE as i64 - 3;
                 VY += (BALL_Y - RIGHT_Y - PADDLE_H as i64 / 2) / 12;
                 if VY > 8 { VY = 8; }
                 if VY < -8 { VY = -8; }
@@ -266,7 +271,7 @@ pub fn pong_loop_fly() {
             if BALL_X < FIELD_LEFT as i64 {
                 SCORE_R += 1;
                 reset_round();
-            } else if BALL_X > FIELD_RIGHT as i64 - BALL_SIZE as i64 {
+            } else if BALL_X > field_right() as i64 - BALL_SIZE as i64 {
                 SCORE_L += 1;
                 reset_round();
             }
@@ -275,7 +280,7 @@ pub fn pong_loop_fly() {
         console::clear_canvas();
         draw_field();
         draw_paddle(LEFT_X, unsafe { LEFT_Y }, 11);
-        draw_paddle(RIGHT_X, unsafe { RIGHT_Y }, 12);
+        draw_paddle(right_x(), unsafe { RIGHT_Y }, 12);
         draw_ball(unsafe { BALL_X }, unsafe { BALL_Y }, 14);
         // Draw fly spectator on top
         crate::fly::erase_footprint();
