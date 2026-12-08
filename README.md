@@ -10,11 +10,9 @@ It is **not** TempleOS, is not compatible with it, and is not affiliated with Te
 
 ## Demo: LLM → Ring-0 + living graphics
 
-[![TempleRust demo video](docs/templerust-demo-poster.jpg)](docs/templerust-demo.mp4)
+![TempleRust demo preview](docs/templerust-demo-preview.gif)
 
-**Watch the 14.8-second demo:** language-model commands enter Ring-0 over COM1; fractals, poker, drawing, creature, and Babel graphics render on screen.
-
-- **Video:** [`docs/templerust-demo.mp4`](docs/templerust-demo.mp4) — GitHub-friendly H.264 + AAC, 1280×720, ~2.9 MB.
+- **Video:** [`docs/templerust-demo.mp4`](docs/templerust-demo.mp4) — GitHub-friendly H.264, 480×270, ~220 KB.
 - **Poster:** [`docs/templerust-demo-poster.jpg`](docs/templerust-demo-poster.jpg).
 
 ---
@@ -87,6 +85,37 @@ Most archaeologists and historians identify Etemenanki, a massive stepped ziggur
 | `tinyllm.rs` | Deterministic byte-level reflex; `think` runs the trained n-gram chain with a swarm-graph fallback |
 | `stigmergy.rs` | Pheromone field, event trace, face/voice template gallery and identity gates |
 | `temple_bridge.rs` | Host cortex: conversation, voice, senses, daemons, games, scars, screen mind |
+
+---
+
+## Installation
+
+### Prerequisites
+
+- **Rust `1.100.0`** with `x86_64-unknown-none`, plus **nightly** for bootable-image packing:
+  ```bash
+  rustup toolchain install 1.100.0 --target x86_64-unknown-none
+  rustup toolchain install nightly
+  ```
+- **QEMU** with `qemu-system-x86_64`. On macOS with Homebrew:
+  ```bash
+  brew install qemu
+  ```
+- **TempleOS ISO**, not shipped with this repo. Download it from <https://templeos.org/Downloads/>.
+- Optional host extras on macOS: Whisper speech-to-text and Apple Vision face retina. Natural-language commands need an LLM; Ollama or an OpenAI-compatible endpoint is optional.
+- Native `make_image`, `gate_runner`, and release verification use Rust; no Python or JavaScript toolchain is required.
+
+```bash
+git clone https://github.com/antonpictures/TempleRust.git
+cd TempleRust
+
+# Supply the separate TempleOS image either here…
+mkdir -p iso
+cp /path/to/TempleOS.ISO iso/TempleOS.ISO
+# …or export TEMPLE_ISO=/path/to/TempleOS.ISO
+```
+
+The launcher looks for `$TEMPLE_ISO`, `./iso/TempleOS.ISO`, then a local fallback. Build/run commands are in **Quickstart** below. `cargo kernel` builds the kernel; `cargo +nightly image` builds the bootable image.
 
 ---
 
