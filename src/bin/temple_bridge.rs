@@ -2284,6 +2284,8 @@ struct PokerMirror {
     rank: String,
     /// Last revealed gamble card ("KH") or "-".
     last: String,
+    /// 1 while the kernel auto-plays the table (the bridge must not step it).
+    auto: i64,
 }
 
 static POKER_MIRROR: Mutex<Option<PokerMirror>> = Mutex::new(None);
@@ -2310,6 +2312,7 @@ fn parse_poker_receipt(out: &str) -> Option<PokerMirror> {
         hand: receipt_field(line, "hand=")?.to_string(),
         rank: receipt_field(line, "rank=")?.to_string(),
         last: receipt_field(line, "last=").unwrap_or("-").to_string(),
+        auto: receipt_field(line, "auto=").and_then(|v| i64::from_str_radix(v, 16).ok()).unwrap_or(0),
     })
 }
 
@@ -2527,11 +2530,35 @@ fn table_intent_ops(intent: &TableIntent, m: &PokerMirror) -> Vec<String> {
     }
 }
 
+/// "QH" -> "QUEEN OF HEARTS", "4H" -> "FOUR OF HEARTS".
+fn card_words(code: &str) -> String {
+    let mut it = code.chars();
+    let r = it.next().unwrap_or('?');
+    let s = it.next().unwrap_or('?');
+    let rank = match r {
+        'A' => "ACE", 'K' => "KING", 'Q' => "QUEEN", 'J' => "JACK", 'T' => "TEN",
+        '9' => "NINE", '8' => "EIGHT", '7' => "SEVEN", '6' => "SIX", '5' => "FIVE",
+        '4' => "FOUR", '3' => "THREE", '2' => "TWO",
+        _ => "?",
+    };
+    let suit = match s { 'S' => "SPADES", 'H' => "HEARTS", 'D' => "DIAMONDS", 'C' => "CLUBS", _ => "?" };
+    format!("{} OF {}", rank, suit)
+}
+
 /// Short spoken result, derived from the body - never from the model.
-fn table_result_line(m: &PokerMirror) -> String {
-    if m.phase == "gamble" { return "BET RED OR BLACK?".to_string(); }
-    if m.win > 0 { return format!("{}, {}.", m.rank.replace('_', " "), m.win); }
-    format!("The table: {}.", m.hand.replace(',', " "))
+/// `before`/`after` bracket one executed op, so a resolved gamble can name
+/// the card it revealed and the new pot (the React "Double to" view).
+fn table_result_line(before: &PokerMirror, after: &PokerMirror) -> String {
+    if after.last != before.last && after.last != "-" {
+        let card = card_words(&after.last);
+        if after.win > before.win {
+            return format!("{} - YOU WIN {}. DOUBLE TO {} OR CASH.", card, after.win, after.win * 2);
+        }
+        return format!("{} - LOST IT.", card);
+    }
+    if after.phase == "gamble" { return "BET RED OR BLACK?".to_string(); }
+    if after.win > 0 { return format!("{}, {}.", after.rank.replace('_', " "), after.win); }
+    format!("The table: {}.", after.hand.replace(',', " "))
 }
 
 /// Cards a reply may honestly name: the hand plus the last revealed card.
@@ -2628,8 +2655,8 @@ fn table_fast_turn(stream_lock: &Arc<Mutex<UnixStream>>, text: &str) -> Option<S
     let ops = table_intent_ops(&intent, &mirror);
     if ops.is_empty() { return None; }
     for op in &ops { execute_body_op(stream_lock, op); }
-    let after = POKER_MIRROR.lock().unwrap().clone().unwrap_or(mirror);
-    Some(table_result_line(&after))
+    let after = POKER_MIRROR.lock().unwrap().clone().unwrap_or_else(|| mirror.clone());
+    Some(table_result_line(&mirror, &after))
 }
 
 /// Say one line on the banner, move the mouth for it, and voice it when enabled.
@@ -2730,7 +2757,14 @@ fn poker_turn_step(stream_lock: &Arc<Mutex<UnixStream>>, reply: &str, speak_enab
     }
     // The canvas prompt is pixels, not COM1 text: read the serial receipt
     // the kernel prints for every poker command (phase=gamble).
-    let out = execute_body_op(stream_lock, "poker next").unwrap_or_default();
+    // When the kernel auto-plays, only refresh the mirror - stepping here
+    // too would advance the table twice per turn.
+    let auto = POKER_MIRROR.lock().unwrap().as_ref().map(|m| m.auto == 1).unwrap_or(false);
+    let out = if auto {
+        stig_send(stream_lock, "poker status")
+    } else {
+        execute_body_op(stream_lock, "poker next").unwrap_or_default()
+    };
     if !out.contains("phase=gamble") { return; }
     if owner_face_present() {
         if speak_enabled { speak("BET RED OR BLACK?", ""); }
@@ -13039,8 +13073,9 @@ mod listening_mode_tests {
     #[test]
     fn poker_receipt_roundtrips_exactly() {
         // credits/bet/win are hex in the receipt (750/250/0 -> 2ee/fa/0).
-        let out = "holy> [POKER] phase=dealt credits=2ee bet=fa win=0 held=10010 hand=KH,3S,3D,9C,AD rank=- last=QD\r\nholy> ";
+        let out = "holy> [POKER] auto=1 phase=dealt credits=2ee bet=fa win=0 held=10010 hand=KH,3S,3D,9C,AD rank=- last=QD\r\nholy> ";
         let m = parse_poker_receipt(out).expect("receipt must parse");
+        assert_eq!(m.auto, 1, "auto-play flag must be mirrored");
         assert_eq!(m.phase, "dealt");
         assert_eq!((m.credits, m.bet, m.win), (750, 250, 0));
         assert_eq!(m.held, "10010");
@@ -13062,7 +13097,7 @@ mod listening_mode_tests {
             "FRACTAL kind=mandelbrot cx=632 cy=492 zoom=131072 iter=48 hue=9 size=184");
         let m = PokerMirror {
             phase: "dealt".into(), credits: 750, bet: 250, win: 0,
-            held: "10010".into(), hand: "KH,3S,3D,9C,AD".into(), rank: "-".into(), last: "-".into(),
+            held: "10010".into(), hand: "KH,3S,3D,9C,AD".into(), rank: "-".into(), last: "-".into(), auto: 0,
         };
         assert_eq!(
             poker_state_line(&m),
@@ -13080,7 +13115,7 @@ mod listening_mode_tests {
     fn illegal_poker_ops_are_rejected() {
         let betting = PokerMirror {
             phase: "betting".into(), credits: 1000, bet: 250, win: 0,
-            held: "00000".into(), hand: "2S,2S,2S,2S,2S".into(), rank: "-".into(), last: "-".into(),
+            held: "00000".into(), hand: "2S,2S,2S,2S,2S".into(), rank: "-".into(), last: "-".into(), auto: 0,
         };
         assert!(!poker_op_legal("poker draw", Some(&betting)), "draw while betting");
         assert!(!poker_op_legal("poker hold 3", Some(&betting)), "hold while betting");
@@ -13119,7 +13154,7 @@ mod listening_mode_tests {
     fn table_intent_language() {
         let m = PokerMirror {
             phase: "dealt".into(), credits: 1000, bet: 250, win: 0,
-            held: "00000".into(), hand: "KH,KS,3D,9C,AD".into(), rank: "-".into(), last: "-".into(),
+            held: "00000".into(), hand: "KH,KS,3D,9C,AD".into(), rank: "-".into(), last: "-".into(), auto: 0,
         };
         // "hold the kings" holds exactly the king indices.
         assert_eq!(parse_table_intent("hold the kings", &m), Some(TableIntent::Hold(vec![0, 1])));
@@ -13153,6 +13188,38 @@ mod listening_mode_tests {
         assert!(table_intent_ops(&TableIntent::Double, &m).is_empty());
         let won = PokerMirror { phase: "drawn".into(), win: 100, ..m.clone() };
         assert_eq!(table_intent_ops(&TableIntent::Double, &won), vec!["poker next".to_string()]);
+    }
+
+    #[test]
+    fn gamble_result_reports_the_revealed_card() {
+        let before = PokerMirror {
+            phase: "gamble".into(), credits: 250, bet: 250, win: 250,
+            held: "00000".into(), hand: "QS,5S,AH,JC,QD".into(),
+            rank: "JACKS_OR_BETTER".into(), last: "-".into(), auto: 0,
+        };
+        // Entering the gamble (no card yet): the prompt.
+        assert_eq!(table_result_line(&before, &before), "BET RED OR BLACK?");
+        // Won the guess: the card is named and the doubled pot is offered,
+        // like the React "Double to" view.
+        let mut up = before.clone();
+        up.last = "QH".into();
+        up.win = 500;
+        assert_eq!(table_result_line(&before, &up),
+            "QUEEN OF HEARTS - YOU WIN 500. DOUBLE TO 1000 OR CASH.");
+        // Lost the guess: named, then done.
+        let mut down = before.clone();
+        down.last = "KD".into();
+        down.win = 0;
+        down.phase = "drawn".into();
+        assert_eq!(table_result_line(&before, &down), "KING OF DIAMONDS - LOST IT.");
+        // Cashed out (last cleared): no stale card claim.
+        let mut cashed = before.clone();
+        cashed.phase = "betting".into();
+        cashed.win = 0;
+        cashed.credits = 500;
+        assert_eq!(table_result_line(&before, &cashed), "The table: QS 5S AH JC QD.");
+        assert_eq!(card_words("TS"), "TEN OF SPADES");
+        assert_eq!(card_words("4H"), "FOUR OF HEARTS");
     }
 
     #[test]
