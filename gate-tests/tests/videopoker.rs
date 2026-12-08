@@ -11,11 +11,11 @@ struct Recorder {
     crc: u32,
     rects: Vec<(i32, i32, i32, i32, u8)>,
     texts: Vec<(i32, i32, String, u8)>,
-    clears: usize,
+    fills: Vec<(i32, i32, i32, i32, u8)>,
 }
 
 impl Recorder {
-    fn new() -> Self { Recorder { crc: 0xFFFF_FFFF, rects: Vec::new(), texts: Vec::new(), clears: 0 } }
+    fn new() -> Self { Recorder { crc: 0xFFFF_FFFF, rects: Vec::new(), texts: Vec::new(), fills: Vec::new() } }
     fn mix(&mut self, v: u8) {
         self.crc ^= v as u32;
         for _ in 0..8 {
@@ -25,7 +25,10 @@ impl Recorder {
 }
 
 impl PokerCanvas for Recorder {
-    fn clear_body(&mut self) { self.clears += 1; self.mix(0xC1); }
+    fn fill(&mut self, x: i32, y: i32, w: i32, h: i32, color: u8) {
+        self.fills.push((x, y, w, h, color));
+        for v in [x as u8, y as u8, w as u8, h as u8, color] { self.mix(v); }
+    }
     fn rect(&mut self, x: i32, y: i32, w: i32, h: i32, color: u8) {
         self.rects.push((x, y, w, h, color));
         for v in [x as u8, y as u8, w as u8, h as u8, color] { self.mix(v); }
@@ -56,7 +59,13 @@ fn render_is_deterministic_for_fixed_seed() {
     c.deal();
     c.draw();
     assert_ne!(render_to(&a).crc, render_to(&c).crc, "a different deck must render differently");
-    assert_eq!(render_to(&a).clears, 1, "render clears the body once");
+    // Targeted fills: each element clears only its own region, never the
+    // whole body band (which read as a flash under QEMU).
+    let r = render_to(&a);
+    assert!(!r.fills.is_empty(), "render must fill its element regions");
+    let filled: i64 = r.fills.iter().map(|f| (f.2 as i64) * (f.3 as i64)).sum();
+    let band = ((BAND_Y1 - BAND_Y0) as i64) * 1240;
+    assert!(filled < band / 2, "filled {} px, band {} px: clear is not targeted", filled, band);
 }
 
 #[test]
@@ -73,6 +82,10 @@ fn render_stays_in_body_band() {
             for &(_, y, _, _) in &r.texts {
                 assert!(y >= BAND_Y0, "text top {} above body band", y);
                 assert!(y + 16 <= BAND_Y1, "text bottom {} below body band", y + 16);
+            }
+            for &(_, y, _, h, _) in &r.fills {
+                assert!(y >= BAND_Y0, "fill top {} above body band", y);
+                assert!(y + h <= BAND_Y1, "fill bottom {} below body band", y + h);
             }
             // Cards fit side by side inside the canvas width.
             let last = card_x(N_CARDS - 1) + CARD_W;
@@ -107,6 +120,207 @@ fn held_winning_and_suit_colours() {
     let blacks = r.texts.iter().filter(|t| t.3 == 7).count();
     assert_eq!(reds, 4, "two red cards x rank+suit");
     assert_eq!(blacks, 6, "three black cards x rank+suit");
+}
+
+#[test]
+fn betting_shows_card_backs_not_the_placeholder_hand() {
+    // Poker::new leaves hand = five 2S placeholders; in Betting they must
+    // never be drawn as real cards.
+    let p = Poker::new(5);
+    assert_eq!(p.phase, Phase::Betting);
+    assert_eq!(p.hand[0], Card { suit: 0, value: 2 }, "the placeholder hand");
+    let r = render_to(&p);
+    assert!(r.texts.iter().any(|t| t.2 == "PRESS DEAL"), "betting must prompt for a deal");
+    assert!(r.texts.iter().all(|t| t.2 != "2" && t.2 != "S"),
+        "no placeholder rank/suit glyphs in betting: {:?}",
+        r.texts.iter().map(|t| &t.2).collect::<Vec<_>>());
+    // Five card backs, each an outer frame at the standard card geometry.
+    assert_eq!(r.rects.iter().filter(|&&(_, y, w, h, _)| y == CARD_Y && w == CARD_W && h == CARD_H).count(), 5);
+    // Once dealt, real cards replace the backs.
+    let mut d = Poker::new(5);
+    d.deal();
+    let rd = render_to(&d);
+    assert!(!rd.texts.iter().any(|t| t.2 == "PRESS DEAL"), "backs must give way after a deal");
+}
+
+#[test]
+fn info_row_shows_money() {
+    let mut p = Poker::new(5);
+    assert_eq!(info_line(&p).as_str(), "CREDITS 1000  BET 250  POT 0  STREAK 0");
+    p.win = 500;
+    p.streak = 2;
+    assert_eq!(info_line(&p).as_str(), "CREDITS 1000  BET 250  POT 500  STREAK 2");
+    // The row is on screen in every phase.
+    for _ in 0..5 {
+        p.auto_turn();
+        let r = render_to(&p);
+        assert!(r.texts.iter().any(|t| t.1 == STATUS_Y && t.2.starts_with("CREDITS ")),
+            "info row missing in phase {:?}", p.phase);
+    }
+}
+
+#[test]
+fn key_action_table_per_phase() {
+    let mut p = Poker::new(5);
+    // Betting
+    assert_eq!(key_action(b'd', &p), Some(KeyAction::Deal));
+    assert_eq!(key_action(b'+', &p), Some(KeyAction::BetUp));
+    assert_eq!(key_action(b'-', &p), Some(KeyAction::BetDown));
+    assert_eq!(key_action(b'm', &p), Some(KeyAction::BetMax));
+    assert_eq!(key_action(b'1', &p), None, "no holds before a deal");
+    assert_eq!(key_action(b'r', &p), None, "red needs the gamble");
+    assert_eq!(key_action(b'b', &p), None, "black needs the gamble");
+    assert_eq!(key_action(b'g', &p), None, "double needs a drawn win");
+    assert_eq!(key_action(b'q', &p), Some(KeyAction::Leave));
+    // Dealt
+    p.deal();
+    assert_eq!(key_action(b'd', &p), Some(KeyAction::Draw));
+    assert_eq!(key_action(b'3', &p), Some(KeyAction::Hold(2)));
+    assert_eq!(key_action(b'g', &p), None, "no double before the draw");
+    p.draw();
+    // Drawn, no win: d deals again.
+    p.win = 0;
+    assert_eq!(key_action(b'd', &p), Some(KeyAction::DealAgain));
+    assert_eq!(key_action(b'1', &p), None, "holds end with the draw");
+    // Drawn with a win: d doubles (the next step) and g is the alias.
+    p.win = 100;
+    assert_eq!(key_action(b'd', &p), Some(KeyAction::Double));
+    assert_eq!(key_action(b'g', &p), Some(KeyAction::Double));
+    assert_eq!(key_action(b'c', &p), Some(KeyAction::Cash));
+    // Gamble
+    p.phase = Phase::Gamble;
+    assert_eq!(key_action(b'r', &p), Some(KeyAction::GambleRed));
+    assert_eq!(key_action(b'b', &p), Some(KeyAction::GambleBlack));
+    assert_eq!(key_action(b'c', &p), Some(KeyAction::Cash));
+    assert_eq!(key_action(b'd', &p), Some(KeyAction::Next));
+    // Unknown keys do nothing.
+    assert_eq!(key_action(b'?', &p), None);
+}
+
+#[test]
+fn legend_shows_only_pressable_keys() {
+    let mut p = Poker::new(5);
+    assert_eq!(legend(&p).as_str(), "[D] DEAL   [-] BET DOWN   [+] BET UP   [M] MAX");
+    // At the bet limit the bet keys disappear from the legend.
+    p.bet = MAX_BET.min(p.credits);
+    let l = legend(&p);
+    assert!(!l.as_str().contains("[+] BET UP"), "bet up at max: {}", l.as_str());
+    assert!(!l.as_str().contains("[M] MAX"), "max at max: {}", l.as_str());
+    p.bet = MIN_BET;
+    assert!(!legend(&p).as_str().contains("[-] BET DOWN"), "bet down at min");
+    p.deal();
+    assert_eq!(legend(&p).as_str(), "[1-5] HOLD/UNHOLD   [D] DRAW");
+    p.draw();
+    if p.win > 0 {
+        assert_eq!(legend(&p).as_str(), "[C] CASH   [D] DOUBLE");
+    } else {
+        assert_eq!(legend(&p).as_str(), "[D] DEAL AGAIN");
+    }
+    p.phase = Phase::Gamble;
+    assert_eq!(legend(&p).as_str(), "[R] RED   [B] BLACK   [C] CASH");
+    // Every advertised key is pressable in that phase, for many states.
+    for phase in [Phase::Betting, Phase::Dealt, Phase::Drawn, Phase::Gamble] {
+        for win in [0, 100] {
+            p.phase = phase;
+            p.win = win;
+            p.bet = 250;
+            p.credits = 1000;
+            let l = legend(&p);
+            let s = l.as_str();
+            for key in ['d', 'c', 'g', 'r', 'b', 'm', '+', '-', '1'] {
+                let advertised = match key {
+                    'd' => s.contains("[D]"),
+                    'c' => s.contains("[C]"),
+                    'g' => s.contains("[G]"),
+                    'r' => s.contains("[R]"),
+                    'b' => s.contains("[B]"),
+                    'm' => s.contains("[M]"),
+                    '+' => s.contains("[+]"),
+                    '-' => s.contains("[-]"),
+                    '1' => s.contains("[1-5]"),
+                    _ => false,
+                };
+                if advertised {
+                    assert!(key_action(key as u8, &p).is_some(),
+                        "phase {:?} win {} advertises {:?} but it is disabled:\n{}", phase, win, key, s);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn double_round_returns_to_the_cards() {
+    let mut p = Poker::new(11);
+    p.deal();
+    p.draw();
+    p.win = 100;
+    p.phase = Phase::Drawn;
+    assert!(p.start_gamble());
+    assert_eq!(p.phase, Phase::Gamble);
+    let won = p.gamble(true);
+    if won {
+        // One double round, then back to the cards with the doubled pot
+        // (not stuck in the gamble).
+        assert_eq!(p.phase, Phase::Drawn, "a won double returns to the cards");
+        assert_eq!(p.win, 200);
+        assert!(key_action(b'd', &p) == Some(KeyAction::Double), "d doubles again");
+    } else {
+        assert_eq!(p.phase, Phase::Drawn);
+        assert_eq!(p.win, 0);
+    }
+}
+
+#[test]
+fn bet_never_exceeds_credits() {
+    for seed in [1u64, 5, 9, 77] {
+        let mut p = Poker::new(seed);
+        p.credits = 300;
+        for _ in 0..20 { p.bet_up(); p.bet_max(); }
+        assert!(p.bet <= p.credits, "bet {} > credits {}", p.bet, p.credits);
+        p.bet_max();
+        assert_eq!(p.bet, 300, "max bet is min(MAX_BET, credits)");
+        for _ in 0..20 { p.bet_down(); }
+        assert_eq!(p.bet, MIN_BET);
+    }
+}
+
+#[test]
+fn table_auto_plays_and_the_bridge_defers() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let shell = std::fs::read_to_string(root.join("src/shell.rs")).unwrap();
+    for needle in [
+        "static mut POKER_AUTO: bool = true;",
+        "const POKER_AUTO_PERIOD: u64 = 150;",
+        "fn poker_auto_tick()",
+        "if POKER_AUTO {",
+        "\"auto on\" => { unsafe { POKER_AUTO = true; } }",
+        "\"auto off\" => { unsafe { POKER_AUTO = false; } }",
+        "if p.phase != Phase::Gamble { poker_step(p); }",
+    ] {
+        assert!(shell.contains(needle), "shell.rs missing auto-play wiring {:?}", needle);
+    }
+    // A manual command restarts the countdown instead of fighting the user.
+    let pc = &shell[shell.find("fn poker_command").expect("poker_command")..];
+    assert!(pc.contains("POKER_AUTO_TICKS = 0;"), "manual commands must reset the auto clock");
+    // The receipt tells the bridge the kernel is driving.
+    assert!(shell.contains("serial::puts(\"[POKER] auto=\")"));
+    let bridge = std::fs::read_to_string(root.join("src/bin/temple_bridge.rs")).unwrap();
+    assert!(bridge.contains("stig_send(stream_lock, \"poker status\")"),
+        "bridge must only refresh the mirror while the kernel auto-plays");
+}
+
+#[test]
+fn poker_static_persists_across_commands() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let shell = std::fs::read_to_string(root.join("src/shell.rs")).unwrap();
+    assert!(shell.contains("static mut POKER: Option<crate::videopoker::Poker> = None;"),
+        "the table must be one static per boot");
+    let with = &shell[shell.find("pub fn with_poker").expect("with_poker")..];
+    let with = &with[..with.find("\n}").expect("with_poker end")];
+    assert!(with.contains("if (*q).is_none()"), "the table initializes only when absent");
+    assert_eq!(with.matches("Poker::new").count(), 1,
+        "exactly one construction site, inside the is_none guard");
 }
 
 #[test]

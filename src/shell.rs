@@ -18,6 +18,23 @@ pub fn tick_count() -> u64 { unsafe { TICK } }
 
 static mut POKER: Option<crate::videopoker::Poker> = None;
 
+// Auto-play: the table lives on its own while the poker body is on. Any
+// manual poker command resets the clock (the owner plays when they act);
+// `poker auto off` stops it. One tick of the shell loop = one unit.
+static mut POKER_AUTO: bool = true;
+static mut POKER_AUTO_TICKS: u64 = 0;
+const POKER_AUTO_PERIOD: u64 = 150; // ~2.5 s at 60 Hz
+
+fn poker_auto_tick() {
+    if crate::creature::body() != crate::creature::BODY_POKER { return; }
+    with_poker(|p| {
+        use crate::videopoker::Phase;
+        // A pending double-or-nothing waits for the owner or the model.
+        if p.phase != Phase::Gamble { poker_step(p); }
+    });
+    render_poker();
+}
+
 pub fn with_poker<R>(f: impl FnOnce(&mut crate::videopoker::Poker) -> R) -> R {
     unsafe {
         let q: *mut Option<crate::videopoker::Poker> = &raw mut POKER;
@@ -49,11 +66,17 @@ pub fn poker_step(p: &mut crate::videopoker::Poker) {
 /// Framebuffer adapter for the poker renderer (body band only).
 struct FbCanvas;
 impl crate::videopoker::PokerCanvas for FbCanvas {
-    fn clear_body(&mut self) {
-        let w = crate::console::width();
-        let bottom = crate::console::BODY_BAND_Y1.min(crate::console::canvas_bottom_px());
-        for y in crate::console::BODY_BAND_Y0..bottom {
-            for x in 8..w.saturating_sub(8) { crate::console::plot(x as isize, y as isize, 0); }
+    /// Solid fill: the renderer clears exactly the region it is about to
+    /// redraw (a full-band clear per frame read as a flash under QEMU).
+    fn fill(&mut self, x: i32, y: i32, w: i32, h: i32, color: u8) {
+        let mut yy = y.max(0);
+        while yy < y + h {
+            let mut xx = x.max(0);
+            while xx < x + w {
+                crate::console::plot(xx as isize, yy as isize, color);
+                xx += 1;
+            }
+            yy += 1;
         }
     }
     fn rect(&mut self, x: i32, y: i32, w: i32, h: i32, color: u8) {
@@ -76,7 +99,39 @@ fn render_poker() {
     with_poker(|p| crate::videopoker::render(p, &mut FbCanvas));
 }
 
+/// Wipe the table's whole band (only when leaving the poker body: a rare
+/// event, so the full-band clear costs nothing).
+fn clear_table_band() {
+    let w = crate::console::width();
+    let bottom = crate::console::BODY_BAND_Y1.min(crate::console::canvas_bottom_px());
+    for y in crate::console::BODY_BAND_Y0..bottom {
+        for x in 8..w.saturating_sub(8) { crate::console::plot(x as isize, y as isize, 0); }
+    }
+}
+
+/// One-key action -> the equivalent long-form poker subcommand.
+fn key_subcommand(a: crate::videopoker::KeyAction) -> &'static str {
+    use crate::videopoker::KeyAction as K;
+    match a {
+        K::Deal => "deal",
+        K::Draw => "draw",
+        K::DealAgain => "again",
+        K::Next => "next",
+        K::BetUp => "bet up",
+        K::BetDown => "bet down",
+        K::BetMax => "bet max",
+        K::Cash => "cash",
+        K::Double => "double",
+        K::GambleRed => "gamble red",
+        K::GambleBlack => "gamble black",
+        K::Leave => "leave",
+        K::Hold(_) => "hold",
+    }
+}
+
 fn poker_command(rest: &str) {
+    // Any manual action takes the wheel: restart the auto-play countdown.
+    unsafe { POKER_AUTO_TICKS = 0; }
     let mut line = [0u8; 64];
     let mut n = 0usize;
     with_poker(|p| match rest {
@@ -92,6 +147,12 @@ fn poker_command(rest: &str) {
         "gamble black" => { p.gamble(false); }
         "smart on" => { p.smart = true; }
         "smart off" => { p.smart = false; }
+        "auto on" => { unsafe { POKER_AUTO = true; } }
+        "auto off" => { unsafe { POKER_AUTO = false; } }
+        // Deal again: bank a finished hand, then deal the next one.
+        "again" => { if p.phase == crate::videopoker::Phase::Drawn { p.cash_out(); } p.deal(); }
+        // Double or nothing: open the red/black choice on a pending win.
+        "double" => { p.start_gamble(); }
         _ if rest.starts_with("hold ") => {
             if let Ok(i) = rest[5..].trim().parse::<usize>() { p.toggle_hold(i.saturating_sub(1)); }
         }
@@ -113,7 +174,9 @@ fn poker_command(rest: &str) {
 /// revealed card). Also emitted by `creature status` while body=poker, so
 /// the bridge learns the table without a poker command.
 fn poker_receipt() {
-    serial::puts("[POKER] phase=");
+    serial::puts("[POKER] auto=");
+    serial::put_hex(unsafe { if POKER_AUTO { 1 } else { 0 } });
+    serial::puts(" phase=");
     with_poker(|p| {
         serial::puts(match p.phase {
             crate::videopoker::Phase::Betting => "betting",
@@ -334,6 +397,17 @@ fn tick_frame() {
     if now_shell.wrapping_sub(unsafe { LAST_DOCK }) >= 1 {
         unsafe { LAST_DOCK = now_shell; }
         crate::console::draw_dock();
+    }
+    // Auto-play the table. Runs on every loop pass (not tied to IRQ0), so a
+    // quiet screen still plays; manual commands reset the countdown.
+    unsafe {
+        if POKER_AUTO {
+            POKER_AUTO_TICKS += 1;
+            if POKER_AUTO_TICKS >= POKER_AUTO_PERIOD {
+                POKER_AUTO_TICKS = 0;
+                poker_auto_tick();
+            }
+        }
     }
     // Hardware 60Hz frame: catch up on every PIT tick we missed (capped).
     // If IRQ0 never fires, fall back to the calibrated TSC clock.
@@ -600,6 +674,28 @@ fn exec(line: &str) {
         let mx: i32 = it.next().and_then(|s| s.parse().ok()).unwrap_or(-1);
         let my: i32 = it.next().and_then(|s| s.parse().ok()).unwrap_or(-1);
         crate::time_diag::record_and_paint(latency_ms, skew_ms, is_echo, is_miss, mx, my);
+        return;
+    }
+    // Single-key table controls while the poker body is on. Long forms
+    // (`poker hold 3`, `poker gamble red`) keep working.
+    if line.len() == 1 && crate::creature::body() == crate::creature::BODY_POKER {
+        let key = line.as_bytes()[0];
+        let action = with_poker(|p| crate::videopoker::key_action(key, p));
+        match action {
+            Some(crate::videopoker::KeyAction::Leave) => {
+                crate::creature::exec("creature body fractal");
+                clear_table_band();
+                console::puts("poker: left the table\n");
+            }
+            Some(crate::videopoker::KeyAction::Hold(i)) => {
+                let mut b = [0u8; 8];
+                b[..5].copy_from_slice(b"hold ");
+                b[5] = b'1' + i as u8;
+                if let Ok(t) = core::str::from_utf8(&b[..6]) { poker_command(t); }
+            }
+            Some(a) => poker_command(key_subcommand(a)),
+            None => { console::puts("poker: key not available in this phase\n"); }
+        }
         return;
     }
     // Quiet sensory scratch update (no JIT hex/ret spam on background ticks).
@@ -1752,7 +1848,7 @@ fn exec(line: &str) {
             if crate::creature::body() == crate::creature::BODY_POKER {
                 render_poker();
             } else if was_poker {
-                FbCanvas.clear_body();
+                clear_table_band();
             }
         }
         cmd if cmd == "poker" || cmd.starts_with("poker ") => {

@@ -184,7 +184,7 @@ packs deterministically. `cargo kernel` is an alias for the first command.
 
 Nightly drift record: the packer toolchain is floating nightly (no
 date-pinned dist release exists to pin), so record it at every reseal —
-at the `34bdbb86…` seal it was `rustc 1.102.0-nightly (c82ce1563 2026-11-27)`
+at the `8007b6a8…` seal it was `rustc 1.102.0-nightly (c82ce1563 2026-11-27)`
 (`rustc +nightly --version`); the same string is carried in both manifests
 as `nightly_packer_toolchain`. If a rebuild produces a different image,
 check this first: nightly moved → reseal deliberately, don't re-litigate

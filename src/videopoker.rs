@@ -253,7 +253,13 @@ impl Poker {
         if won {
             self.win = self.win.saturating_mul(2);
             self.streak += 1;
-            if self.streak >= MAX_GAMBLE_ATTEMPTS { self.cash_out(); }
+            if self.streak >= MAX_GAMBLE_ATTEMPTS {
+                self.cash_out();
+            } else {
+                // Back to the cards: the doubled pot is shown on the drawn
+                // hand, and another `d`/`g` starts the next double.
+                self.phase = Phase::Drawn;
+            }
         } else {
             let lost = self.win;
             let streak = self.streak + 1;
@@ -410,6 +416,10 @@ pub fn auto_hold_smart(hand: &[Card; N_CARDS]) -> [bool; N_CARDS] {
 // band (y 8..136) and the reply text in the text band (y 144..300). The
 // kernel implements PokerCanvas on the framebuffer console; the gate
 // implements it as a recorder, so the layout is testable without a screen.
+//
+// Every element fills exactly its own region before drawing. Clearing the
+// whole body band per frame (459k pixels) was a visible flash under QEMU;
+// targeted fills keep redraws to what actually changed size.
 
 pub const CARD_W: i32 = 100;
 pub const CARD_H: i32 = 140;
@@ -422,12 +432,15 @@ pub const HINT_Y: i32 = 600;
 /// Body band bounds (mirrors console::BODY_BAND_*).
 pub const BAND_Y0: i32 = 308;
 pub const BAND_Y1: i32 = 676;
+/// Width of the right-hand column (revealed gamble card / LAST label).
+pub const SIDE_X: i32 = 1080;
 
 pub fn card_x(i: usize) -> i32 { CARD_X0 + i as i32 * (CARD_W + CARD_GAP) }
 
-/// Minimal drawing surface used by `render`.
+/// Minimal drawing surface used by `render`: a solid fill, a rectangle
+/// outline and one text row.
 pub trait PokerCanvas {
-    fn clear_body(&mut self);
+    fn fill(&mut self, x: i32, y: i32, w: i32, h: i32, color: u8);
     fn rect(&mut self, x: i32, y: i32, w: i32, h: i32, color: u8);
     fn text(&mut self, x: i32, y: i32, s: &str, color: u8);
 }
@@ -451,47 +464,141 @@ fn emit(buf: &[u8], n: usize) -> &str {
     core::str::from_utf8(&buf[..n]).unwrap_or("?")
 }
 
-/// Draw the whole poker body: status line, five cards, rank / gamble prompt,
-/// key hint. Card outline: held = YELLOW, winning = LIGHT_GREEN, else
-/// LIGHT_CYAN. Rank/suit text: red suits LIGHT_RED, black suits LIGHT_GRAY.
-pub fn render(p: &Poker, c: &mut impl PokerCanvas) {
-    c.clear_body();
+/// A fixed-capacity rendered text line (no heap in ring-0).
+#[derive(Clone, Copy)]
+pub struct Line { buf: [u8; 72], len: usize }
 
-    let mut buf = [0u8; 72];
-    let mut n = 0usize;
-    push_str(&mut buf, &mut n, "CREDITS ");
-    push_int(&mut buf, &mut n, p.credits);
-    push_str(&mut buf, &mut n, " BET ");
-    push_int(&mut buf, &mut n, p.bet);
-    push_str(&mut buf, &mut n, " WIN ");
-    push_int(&mut buf, &mut n, p.win);
-    c.text(24, STATUS_Y, emit(&buf, n), if p.win > 0 { 10 } else { 14 });
+impl Line {
+    pub fn as_str(&self) -> &str { emit(&self.buf, self.len) }
+}
 
-    for i in 0..N_CARDS {
-        let x = card_x(i);
-        let card = p.hand[i];
-        // Half the deck is red (hearts and diamonds): the outline carries the
-        // suit colour, except when held (YELLOW) or winning (LIGHT_GREEN)
-        // must stand out. Rank and suit glyphs use the same suit colour.
-        let suit_col = if card.is_red() { 12 } else { 7 };
-        let outline = if p.winning[i] { 10 } else if p.held[i] { 14 } else { suit_col };
-        c.rect(x, CARD_Y, CARD_W, CARD_H, outline);
-        let r = [card.rank_char()];
-        let s = [card.suit_char()];
-        if let Ok(t) = core::str::from_utf8(&r) { c.text(x + CARD_W / 2 - 8, CARD_Y + 30, t, suit_col); }
-        if let Ok(t) = core::str::from_utf8(&s) { c.text(x + CARD_W / 2 - 8, CARD_Y + 80, t, suit_col); }
+/// Persistent info row: `CREDITS 1000  BET 250  POT 0  STREAK 0`.
+/// POT is the pending win, STREAK the consecutive doubles won.
+pub fn info_line(p: &Poker) -> Line {
+    let mut l = Line { buf: [0u8; 72], len: 0 };
+    push_str(&mut l.buf, &mut l.len, "CREDITS ");
+    push_int(&mut l.buf, &mut l.len, p.credits);
+    push_str(&mut l.buf, &mut l.len, "  BET ");
+    push_int(&mut l.buf, &mut l.len, p.bet);
+    push_str(&mut l.buf, &mut l.len, "  POT ");
+    push_int(&mut l.buf, &mut l.len, p.win);
+    push_str(&mut l.buf, &mut l.len, "  STREAK ");
+    push_int(&mut l.buf, &mut l.len, p.streak as i32);
+    l
+}
+
+/// Phase-specific key legend listing only actions that can be pressed right
+/// now (a bet key disappears at its limit, double only with a win, red/black
+/// only while the double is pending).
+pub fn legend(p: &Poker) -> Line {
+    let mut l = Line { buf: [0u8; 72], len: 0 };
+    let (b, n) = (&mut l.buf, &mut l.len);
+    match p.phase {
+        Phase::Betting => {
+            push_str(b, n, "[D] DEAL");
+            if p.enabled(Action::BetDown) { push_str(b, n, "   [-] BET DOWN"); }
+            if p.enabled(Action::BetUp) { push_str(b, n, "   [+] BET UP"); }
+            if p.enabled(Action::BetMax) { push_str(b, n, "   [M] MAX"); }
+        }
+        Phase::Dealt => push_str(b, n, "[1-5] HOLD/UNHOLD   [D] DRAW"),
+        Phase::Drawn => {
+            if p.win > 0 { push_str(b, n, "[C] CASH   [D] DOUBLE"); }
+            else { push_str(b, n, "[D] DEAL AGAIN"); }
+        }
+        Phase::Gamble => push_str(b, n, "[R] RED   [B] BLACK   [C] CASH"),
     }
+    l
+}
 
-    if p.phase == Phase::Gamble {
-        c.text(24, BOTTOM_Y, "BET RED OR BLACK?", 13);
-        if let Some(card) = p.last_revealed {
+/// One-key table actions. Phase-aware: a key only maps when its action is
+/// actually available (r/b only while a gamble is pending, holds only while
+/// dealt, double only on a drawn win).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum KeyAction {
+    Deal, Draw, DealAgain, Next, Hold(usize),
+    BetUp, BetDown, BetMax, Cash, Double, GambleRed, GambleBlack, Leave,
+}
+
+pub fn key_action(key: u8, p: &Poker) -> Option<KeyAction> {
+    match key {
+        b'd' | b'D' => Some(match p.phase {
+            Phase::Betting => KeyAction::Deal,
+            Phase::Dealt => KeyAction::Draw,
+            // After a win `d` doubles (the next step); after a loss it deals
+            // again. `g` stays as an explicit double alias.
+            Phase::Drawn => if p.win > 0 { KeyAction::Double } else { KeyAction::DealAgain },
+            Phase::Gamble => KeyAction::Next,
+        }),
+        b'1'..=b'5' => if p.phase == Phase::Dealt {
+            Some(KeyAction::Hold((key - b'1') as usize))
+        } else {
+            None
+        },
+        b'+' => Some(KeyAction::BetUp),
+        b'-' => Some(KeyAction::BetDown),
+        b'm' | b'M' => Some(KeyAction::BetMax),
+        b'c' | b'C' => Some(KeyAction::Cash),
+        b'g' | b'G' => if p.phase == Phase::Drawn && p.win > 0 { Some(KeyAction::Double) } else { None },
+        b'r' | b'R' => if p.phase == Phase::Gamble { Some(KeyAction::GambleRed) } else { None },
+        b'b' | b'B' => if p.phase == Phase::Gamble { Some(KeyAction::GambleBlack) } else { None },
+        b'q' | b'Q' => Some(KeyAction::Leave),
+        _ => None,
+    }
+}
+
+/// Draw the whole poker body: info row, five cards (or backs), rank / gamble
+/// prompt, key legend. Card outline: held = YELLOW, winning = LIGHT_GREEN,
+/// else the suit colour (red suits LIGHT_RED, black LIGHT_GRAY); glyphs use
+/// the same suit colour. Each element fills only its own region first.
+pub fn render(p: &Poker, c: &mut impl PokerCanvas) {
+    // Info row.
+    c.fill(16, STATUS_Y, 1232, 18, 0);
+    c.text(24, STATUS_Y, info_line(p).as_str(), if p.win > 0 { 10 } else { 14 });
+
+    if p.phase == Phase::Betting {
+        // Nothing was dealt: the hand array is the 2S placeholder. Show five
+        // card backs and the only useful prompt instead of fake cards.
+        for i in 0..N_CARDS {
+            let x = card_x(i);
+            c.fill(x - 1, CARD_Y - 1, CARD_W + 2, CARD_H + 2, 0);
+            c.rect(x, CARD_Y, CARD_W, CARD_H, 9);
+            c.rect(x + 8, CARD_Y + 8, CARD_W - 16, CARD_H - 16, 1);
+        }
+        c.fill(544, CARD_Y + 54, 176, 20, 0);
+        c.text(552, CARD_Y + 62, "PRESS DEAL", 15);
+    } else {
+        for i in 0..N_CARDS {
+            let x = card_x(i);
+            let card = p.hand[i];
+            let suit_col = if card.is_red() { 12 } else { 7 };
+            let outline = if p.winning[i] { 10 } else if p.held[i] { 14 } else { suit_col };
+            c.fill(x - 1, CARD_Y - 1, CARD_W + 2, CARD_H + 2, 0);
+            c.rect(x, CARD_Y, CARD_W, CARD_H, outline);
             let r = [card.rank_char()];
             let s = [card.suit_char()];
-            let col = if card.is_red() { 12 } else { 7 };
-            if let Ok(t) = core::str::from_utf8(&r) { c.text(1100, CARD_Y + 30, t, col); }
-            if let Ok(t) = core::str::from_utf8(&s) { c.text(1100, CARD_Y + 80, t, col); }
-            c.rect(1080, CARD_Y, CARD_W, CARD_H, 15);
+            if let Ok(t) = core::str::from_utf8(&r) { c.text(x + CARD_W / 2 - 8, CARD_Y + 30, t, suit_col); }
+            if let Ok(t) = core::str::from_utf8(&s) { c.text(x + CARD_W / 2 - 8, CARD_Y + 80, t, suit_col); }
         }
+    }
+
+    // Right column: revealed gamble card, or the LAST label.
+    c.fill(SIDE_X - 10, CARD_Y - 1, CARD_W + 22, CARD_H + 2, 0);
+    if p.phase == Phase::Gamble {
+        if let Some(card) = p.last_revealed {
+            let col = if card.is_red() { 12 } else { 7 };
+            let r = [card.rank_char()];
+            let s = [card.suit_char()];
+            c.rect(SIDE_X, CARD_Y, CARD_W, CARD_H, 15);
+            if let Ok(t) = core::str::from_utf8(&r) { c.text(SIDE_X + CARD_W / 2 - 8, CARD_Y + 30, t, col); }
+            if let Ok(t) = core::str::from_utf8(&s) { c.text(SIDE_X + CARD_W / 2 - 8, CARD_Y + 80, t, col); }
+        }
+    }
+
+    // Bottom line: rank / prompt, plus the LAST card in the right column.
+    c.fill(16, BOTTOM_Y, 1040, 18, 0);
+    c.fill(SIDE_X, BOTTOM_Y, 176, 18, 0);
+    if p.phase == Phase::Gamble {
+        c.text(24, BOTTOM_Y, "BET RED OR BLACK?", 13);
     } else {
         let col = if p.win > 0 { 10 } else { 15 };
         c.text(24, BOTTOM_Y, p.rank.name(), col);
@@ -502,17 +609,13 @@ pub fn render(p: &Poker, c: &mut impl PokerCanvas) {
             push_str(&mut b, &mut k, core::str::from_utf8(&[card.rank_char()]).unwrap_or("?"));
             push_str(&mut b, &mut k, " ");
             push_str(&mut b, &mut k, core::str::from_utf8(&[card.suit_char()]).unwrap_or("?"));
-            c.text(1100, BOTTOM_Y, emit(&b, k), 7);
+            c.text(SIDE_X + 20, BOTTOM_Y, emit(&b, k), 7);
         }
     }
 
-    let hint = match p.phase {
-        Phase::Betting => "DEAL | BET UP/DOWN/MAX | HOLD 1-5 | DRAW",
-        Phase::Dealt => "HOLD 1-5 TOGGLE | DRAW",
-        Phase::Drawn => if p.win > 0 { "CASH | DOUBLE RED/BLACK | NEXT" } else { "DEAL | NEXT" },
-        Phase::Gamble => "GAMBLE RED/BLACK | CASH",
-    };
-    c.text(24, HINT_Y, hint, 8);
+    // Legend.
+    c.fill(16, HINT_Y, 1240, 18, 0);
+    c.text(24, HINT_Y, legend(p).as_str(), 8);
 }
 
 #[cfg(test)]
