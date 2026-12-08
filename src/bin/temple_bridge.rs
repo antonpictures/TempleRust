@@ -1533,6 +1533,9 @@ fn alien_batch_payload(ops: &[String]) -> String {
 /// `holy> ` with 50 ms inter-chunk timeout. No per-op sleeps.
 fn alien_send_batch(stream_lock: &Arc<Mutex<UnixStream>>, ops: &[String]) -> bool {
     if ops.is_empty() { return false; }
+    for op in ops {
+        if op.starts_with("draw ") { DRAW_OPS.fetch_add(1, Ordering::Relaxed); }
+    }
     let payload = alien_batch_payload(ops);
     let Ok(mut s) = stream_lock.lock() else { return false };
     if writeln!(s, "{}", payload).is_err() { return false; }
@@ -2038,14 +2041,17 @@ const FRACTAL_KINDS: [&str; 7] = ["mandelbrot", "julia", "fern", "tree", "sierpi
 /// fractal is the creature's body, below the text band, never the head.
 const BODY_BAND_Y0: i32 = 308;
 const BODY_BAND_Y1: i32 = 676;
+/// Babel left panel right edge (mirrors console::BODY_L_X1): the fractal
+/// column beside the poker table.
+const BODY_L_X1: i32 = 424;
 
 /// Keep the fractal's sampled square inside the body band. In BODY_ALL it
 /// takes the left column (x 8..296), beside the poker table.
 fn clamp_fractal_to_body(st: &mut FractalState) {
     if creature_body_is_all() {
-        st.scale = st.scale.clamp(32, 272);
+        st.scale = st.scale.clamp(32, BODY_BAND_Y1 - BODY_BAND_Y0);
         let half = st.scale / 2;
-        st.cx = st.cx.clamp(8 + half, 296 - half);
+        st.cx = st.cx.clamp(8 + half, BODY_L_X1 - half);
         st.cy = st.cy.clamp(BODY_BAND_Y0 + half, BODY_BAND_Y1 - half);
         return;
     }
@@ -2093,22 +2099,38 @@ fn evolve_fractal(st: &mut FractalState, reply: &str) {
 /// table step runs separately (`poker_turn_step`) because its output carries
 /// the win/gamble prompt.
 fn turn_body_cmds_if_needed(reply: &str, has_draw_op: bool) -> Vec<String> {
-    if creature_body_is_poker() { return Vec::new(); }
-    turn_fractal_cmds_if_needed(reply, has_draw_op)
+    let body = CREATURE_BODY.load(Ordering::Relaxed);
+    if body & BODY_FRACTAL == 0 { return Vec::new(); }
+    if body & BODY_ALL == BODY_ALL {
+        // Babel: the fractal evolves every turn in its own panel, whatever
+        // the model drew in the right panel this turn.
+        BABEL_TURN.fetch_add(1, Ordering::Relaxed);
+        return turn_fractal_cmds_inner(reply, false, false);
+    }
+    // Poker present beside the fractal (mask 3): no fade across the table.
+    turn_fractal_cmds_inner(reply, has_draw_op, body & BODY_POKER == 0)
 }
 
 /// Fractal mark for this turn unless the turn already drew something.
 /// The trailing `creature set hue=` keeps the head coloured with the body:
 /// one hue, shared by both, in the same batch.
-fn turn_fractal_cmds_if_needed(reply: &str, has_draw_op: bool) -> Vec<String> {
+fn turn_fractal_cmds_inner(reply: &str, has_draw_op: bool, include_fade: bool) -> Vec<String> {
     if has_draw_op { return Vec::new(); }
     let mut st = FRACTAL_STATE.lock().unwrap();
     evolve_fractal(&mut st, reply);
-    vec![
-        "draw fade 1".to_string(),
-        format!("draw fractal {} {} {} {} {} {}", FRACTAL_KINDS[st.kind], st.cx, st.cy, st.scale, st.iter, st.hue),
-        format!("creature set hue={}", st.hue),
-    ]
+    let draw = format!("draw fractal {} {} {} {} {} {}", FRACTAL_KINDS[st.kind], st.cx, st.cy, st.scale, st.iter, st.hue);
+    let hue = format!("creature set hue={}", st.hue);
+    if include_fade {
+        vec!["draw fade 1".to_string(), draw, hue]
+    } else {
+        // Babel mode: the fractal redraws its whole panel square, and a
+        // fade would dim the poker table and the drawing beside it.
+        vec![draw, hue]
+    }
+}
+
+fn turn_fractal_cmds_if_needed(reply: &str, has_draw_op: bool) -> Vec<String> {
+    turn_fractal_cmds_inner(reply, has_draw_op, true)
 }
 
 // ---- Instant fractal edits + talking mouth ----------------------------------
@@ -2192,26 +2214,40 @@ fn sync_fractal_hue_from_op(op: &str) {
 /// The creature kind (face style) as last reported by the kernel.
 static CREATURE_KIND: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
-/// The creature body as last reported by the kernel: 0 fractal,
-/// 1 poker, 2 draw. KIND is only the face style; BODY is the organism field
-/// that decides who fills the body band.
-static CREATURE_BODY: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(1);
+/// The creature body mask as last reported by the kernel: bit0 fractal,
+/// bit1 poker, bit2 draw. KIND is only the face style; BODY is the organism
+/// field that decides who fills the body band. Default (pre-receipt) is
+/// poker-only, matching the kernel's boot default.
+const BODY_FRACTAL: u8 = 1;
+const BODY_POKER: u8 = 2;
+const BODY_DRAW: u8 = 4;
+const BODY_ALL: u8 = 7;
+static CREATURE_BODY: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(BODY_POKER);
+
+/// Babel tower floor: turns completed in BODY_ALL mode.
+static BABEL_TURN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Draw ops delivered to the kernel (the DRAW segment of BODY:).
+static DRAW_OPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn creature_body_is_poker() -> bool {
-    CREATURE_BODY.load(Ordering::Relaxed) == 1
+    CREATURE_BODY.load(Ordering::Relaxed) & BODY_POKER != 0
 }
 
 fn creature_body_name() -> &'static str {
     match CREATURE_BODY.load(Ordering::Relaxed) {
-        1 => "poker",
-        2 => "draw",
-        3 => "all",
+        BODY_ALL => "all",
+        BODY_FRACTAL => "fractal",
+        BODY_POKER => "poker",
+        BODY_DRAW => "draw",
+        3 => "fractal+poker",
+        5 => "fractal+draw",
+        6 => "poker+draw",
         _ => "fractal",
     }
 }
 
 fn creature_body_is_all() -> bool {
-    CREATURE_BODY.load(Ordering::Relaxed) == 3
+    CREATURE_BODY.load(Ordering::Relaxed) & BODY_ALL == BODY_ALL
 }
 
 /// Kind name from a `[CREATURE] ... kind=<name>` receipt field.
@@ -2232,7 +2268,8 @@ fn parse_creature_body_name(line: &str) -> Option<u8> {
     let rest = &line[i..];
     let end = rest.find(|c: char| c.is_whitespace()).unwrap_or(rest.len());
     match &rest[..end] {
-        "fractal" => Some(0), "poker" => Some(1), "draw" => Some(2), "all" => Some(3),
+        "fractal" => Some(1), "poker" => Some(2), "draw" => Some(4), "all" => Some(7),
+        "fractal+poker" => Some(3), "fractal+draw" => Some(5), "poker+draw" => Some(6),
         _ => None,
     }
 }
@@ -2358,21 +2395,24 @@ fn head_state_line(kind: u8, hue: u8, mood: &str, anchor: u8) -> String {
 /// parameters, the real poker table when known, and the head. Pure read of
 /// the bridge mirrors.
 fn body_state() -> String {
-    let mut out = String::new();
-    let hue = {
+    let (fractal_line, hue) = {
         let st = FRACTAL_STATE.lock().unwrap();
-        out.push_str(&fractal_state_line(&st));
-        out.push('\n');
-        st.hue
+        (fractal_state_line(&st), st.hue)
     };
-    if let Some(p) = POKER_MIRROR.lock().unwrap().clone() {
-        out.push_str(&poker_state_line(&p));
-        out.push('\n');
+    let mut segs: Vec<String> = vec![fractal_line];
+    if CREATURE_BODY.load(Ordering::Relaxed) & BODY_POKER != 0 {
+        if let Some(p) = POKER_MIRROR.lock().unwrap().clone() {
+            segs.push(poker_state_line(&p));
+        }
     }
+    segs.push(format!("DRAW ops={} hue={}", DRAW_OPS.load(Ordering::Relaxed), hue));
     let mood = HEAD_MOOD.lock().unwrap().clone().unwrap_or_else(|| "curious".to_string());
     let anchor = HEAD_ANCHOR.lock().unwrap().unwrap_or(4);
-    out.push_str(&head_state_line(CREATURE_KIND.load(Ordering::Relaxed), hue, &mood, anchor));
-    out
+    segs.push(head_state_line(CREATURE_KIND.load(Ordering::Relaxed), hue, &mood, anchor));
+    if creature_body_is_all() {
+        segs.push(format!("BABEL turn={}", BABEL_TURN.load(Ordering::Relaxed)));
+    }
+    segs.join(" | ")
 }
 
 /// One-line form for the `[BODY]` daemon receipt.
@@ -5570,6 +5610,10 @@ fn live_turn(stream_lock: &Arc<Mutex<UnixStream>>, wav_path: &str, bonsai_line: 
             }
         }
         let draw_ms = draw_t0.elapsed().as_millis();
+        if creature_body_is_all() {
+            let hue = FRACTAL_STATE.lock().map(|s| s.hue).unwrap_or(9);
+            daemon_log(&format!("[BABEL] turn={} hue={} panels=7 frame_ms={}", BABEL_TURN.load(Ordering::Relaxed), hue, draw_ms));
+        }
         println!("[LAT] now={:?} cortex_ms={} first_op_ms={} draw_ms={} ops={}", now_stamp(), cortex_ms, first_op_ms, draw_ms, ops_sent);
         daemon_log(&format!("[LAT] now={:?} cortex_ms={} first_op_ms={} draw_ms={} ops={}", now_stamp(), cortex_ms, first_op_ms, draw_ms, ops_sent));
     }
@@ -6879,12 +6923,12 @@ fn validate_creature(line: &str) -> bool {
     let parts: Vec<&str> = line.split_whitespace().collect();
     match parts.as_slice() {
         ["creature", "on"] | ["creature", "off"] | ["creature", "status"] => true,
-        ["creature", "body", b] => matches!(*b, "fractal" | "poker" | "draw" | "all"),
+        ["creature", "body", b] => matches!(*b, "fractal" | "poker" | "draw" | "all" | "fractal+poker" | "fractal+draw" | "poker+draw"),
         ["creature", "set", rest @ ..] if !rest.is_empty() => rest.iter().all(|kv| {
             let Some((k, v)) = kv.split_once('=') else { return false };
             match k {
                 "kind" => matches!(v, "face" | "tunnel" | "reef" | "mandala"),
-                "body" => matches!(v, "fractal" | "poker" | "draw" | "all"),
+                "body" => matches!(v, "fractal" | "poker" | "draw" | "all" | "fractal+poker" | "fractal+draw" | "poker+draw"),
                 "hue" => v.parse::<u8>().map(|n| n <= 15).unwrap_or(false),
                 "mood" => matches!(v, "calm" | "curious" | "alert" | "drowsy"),
                 "growth" | "speed" => v.parse::<i16>().map(|n| (1..=12).contains(&n)).unwrap_or(false),
@@ -9733,6 +9777,17 @@ fn main() {
             }
         }
 
+        // Babel tower: every graphic at once, or back to the table alone.
+        if goal_lower == "babel on" || goal_lower == "babel off" {
+            let on = goal_lower == "babel on";
+            if on { BABEL_TURN.store(0, Ordering::Relaxed); }
+            let _ = stig_send(&stream_lock, goal);
+            SCREEN_MIND_ACTIVE.store(on, Ordering::Relaxed);
+            println!("[BABEL] {}", if on { "on" } else { "off" });
+            daemon_log(&format!("[BABEL] {} state: {}", if on { "on" } else { "off" }, body_state_one_line()));
+            continue;
+        }
+
         // Deterministic table language: the body owns chance, so "hold the
         // pair" / "draw" / "double it" resolve without the model. Anything
         // ambiguous falls through to the cortex unchanged.
@@ -11593,6 +11648,10 @@ fn main() {
                 }
                 for op in body_ops_in_reply(&clean_cmd) { execute_body_op(&stream_lock, &op); }
                 poker_turn_step(&stream_lock, &clean_cmd, speak_enabled);
+                if creature_body_is_all() {
+                    let hue = FRACTAL_STATE.lock().map(|s| s.hue).unwrap_or(9);
+                    daemon_log(&format!("[BABEL] turn={} hue={} panels=7 frame_ms={}", BABEL_TURN.load(Ordering::Relaxed), hue, t0.elapsed().as_millis().saturating_sub(cortex_ms)));
+                }
                 // Truth hierarchy: body state > LLM narrative (typed path).
                 // Re-send the corrected banner so the screen and the voice agree.
                 if creature_body_is_poker() && clean_cmd.starts_with("say ") {
@@ -13017,15 +13076,17 @@ mod listening_mode_tests {
         assert_eq!(parse_hue_token("draw circle 1 2 3 4"), None);
         // Kernel receipt -> (kind, body, hue, phase).
         let (kind, body, hue, phase) = parse_creature_receipt("[CREATURE] set applied=1 kind=face body=poker hue=e phase=2a\r\n");
-        assert_eq!((kind, body), (Some(0), Some(1)));
+        assert_eq!((kind, body), (Some(0), Some(2)), "body is a mask: poker=bit1");
         assert_eq!(hue, Some(14));
         assert_eq!(phase, Some(42));
         let (kind, body, hue, phase) = parse_creature_receipt("[CREATURE] on=1 kind=tunnel body=fractal hue=4 phase=0 mood=calm\r\n");
-        assert_eq!((kind, body, hue, phase), (Some(1), Some(0), Some(4), Some(0)));
+        assert_eq!((kind, body, hue, phase), (Some(1), Some(1), Some(4), Some(0)));
+        let (_, body, _, _) = parse_creature_receipt("[CREATURE] on=1 kind=face body=fractal+poker+draw hue=4\r\n");
+        assert_eq!(body, None, "three-way combo token is not a name; all is the mask name");
         let (kind, body, hue, phase) = parse_creature_receipt("holy> ");
         assert_eq!((kind, body, hue, phase), (None, None, None, None));
         let (_, body, _, _) = parse_creature_receipt("[CREATURE] on=1 kind=face body=all hue=4\r\n");
-        assert_eq!(body, Some(3), "body=all must parse");
+        assert_eq!(body, Some(7), "body=all must parse to the full mask");
         let (kind, body, hue, _) = parse_creature_receipt("[SAY] hue=9 phase=9 not a creature receipt");
         assert_eq!((kind, body, hue), (None, None, None), "non-creature lines must not sync");
         // Turn cmds carry the same hue to the head (fractal -> creature).
@@ -13305,13 +13366,17 @@ mod listening_mode_tests {
     #[test]
     fn body_all_clamps_fractal_to_left_column() {
         let prev = CREATURE_BODY.load(Ordering::Relaxed);
-        CREATURE_BODY.store(3, Ordering::Relaxed);
+        CREATURE_BODY.store(7, Ordering::Relaxed);
         let mut st = FractalState { kind: 0, cx: 900, cy: 100, scale: 600, iter: 32, hue: 9, seed: 0, turns: 0, phase: 0 };
         clamp_fractal_to_body(&mut st);
-        assert_eq!(st.scale, 272, "all-mode fractal fits the left column width");
-        assert!((144..=160).contains(&st.cx), "cx {} must centre the column", st.cx);
-        assert!(st.cx + st.scale / 2 <= 296, "fractal must not reach the poker cards at x302");
+        assert_eq!(st.scale, 368, "all-mode fractal fills the left panel height");
+        assert!((192..=240).contains(&st.cx), "cx {} must centre the left panel", st.cx);
+        assert!(st.cx + st.scale / 2 <= 424, "fractal must not reach the poker panel at x432");
         assert!(st.cy - st.scale / 2 >= BODY_BAND_Y0);
+        // The composite BODY line carries the draw count and the babel floor.
+        let s = body_state();
+        assert!(s.contains("DRAW ops="), "{}", s);
+        assert!(s.contains("BABEL turn="), "{}", s);
         // Turn body ops flow in all mode (fractal left + poker hook separate).
         let cmds = turn_body_cmds_if_needed("hello", false);
         assert!(cmds.iter().any(|c| c.starts_with("draw fractal ")), "{:?}", cmds);

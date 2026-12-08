@@ -184,6 +184,16 @@ fn layout_bands_never_intersect() {
     assert_eq!((b0, b1), (308, 676));
     assert!(h1 <= t0 && t1 <= b0, "bands overlap: head {}..{} text {}..{} body {}..{}",
         h0, h1, t0, t1, b0, b1);
+    // Babel panels inside the body band: disjoint with 8px gutters.
+    let (l0, l1) = (band("BODY_L_X0"), band("BODY_L_X1"));
+    let (c0, c1) = (band("BODY_C_X0"), band("BODY_C_X1"));
+    let (r0, r1) = (band("BODY_R_X0"), band("BODY_R_X1"));
+    assert_eq!((l0, l1), (8, 424));
+    assert_eq!((c0, c1), (432, 840));
+    assert_eq!((r0, r1), (848, 1272));
+    assert!(l1 <= c0 && c1 <= r0, "panels overlap: L {}..{} C {}..{} R {}..{}",
+        l0, l1, c0, c1, r0, r1);
+    assert!(c0 - l1 >= 8 && r0 - c1 >= 8, "gutters must be at least 8px");
 }
 
 #[test]

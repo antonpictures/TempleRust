@@ -490,6 +490,14 @@ pub const BAND_Y0: i32 = 308;
 pub const BAND_Y1: i32 = 676;
 /// Width of the right-hand column (revealed gamble card / LAST label).
 pub const SIDE_X: i32 = 1080;
+/// Compact centre panel (BODY_ALL): mirrors console::BODY_C_*.
+pub const CENTER_X0: i32 = 432;
+pub const CENTER_W: i32 = 408;
+pub const COMPACT_CARD_W: i32 = 64;
+pub const COMPACT_CARD_H: i32 = 96;
+pub const COMPACT_CARD_Y: i32 = 400;
+pub const COMPACT_CARD_GAP: i32 = 12;
+pub const COMPACT_CARD_X0: i32 = 452;
 
 pub fn card_x(i: usize) -> i32 { CARD_X0 + i as i32 * (CARD_W + CARD_GAP) }
 
@@ -606,78 +614,149 @@ pub fn key_action(key: u8, p: &Poker) -> Option<KeyAction> {
 /// prompt, key legend. Card outline: held = YELLOW, winning = LIGHT_GREEN,
 /// else the suit colour (red suits LIGHT_RED, black LIGHT_GRAY); glyphs use
 /// the same suit colour. Each element fills only its own region first.
-pub fn render(p: &Poker, c: &mut impl PokerCanvas) {
+pub fn render(p: &Poker, c: &mut impl PokerCanvas) { render_layout(p, c, false); }
+
+/// Compact centre-panel legend (fits the 408px panel).
+pub fn legend_compact(p: &Poker) -> &'static str {
+    match p.phase {
+        Phase::Betting => "[D] DEAL [+/-] BET [M] MAX",
+        Phase::Dealt => "[1-5] HOLD [D] DRAW",
+        Phase::Drawn => if p.win > 0 { "[C] CASH [D] DOUBLE" } else { "[D] DEAL AGAIN" },
+        Phase::Gamble => "[R] RED [B] BLACK [C] CASH",
+    }
+}
+
+/// Draw the whole poker body. `compact` is the BODY_ALL centre-panel layout
+/// (64x96 cards at y400 inside x432..840); otherwise the full table.
+/// Card outline: held = YELLOW, winning = LIGHT_GREEN, else the suit colour
+/// (red suits LIGHT_RED, black LIGHT_GRAY); glyphs use the same suit colour.
+/// Each element fills only its own region first.
+pub fn render_layout(p: &Poker, c: &mut impl PokerCanvas, compact: bool) {
+    let (cw, chh, cy, x0, gap) = if compact {
+        (COMPACT_CARD_W, COMPACT_CARD_H, COMPACT_CARD_Y, COMPACT_CARD_X0, COMPACT_CARD_GAP)
+    } else {
+        (CARD_W, CARD_H, CARD_Y, CARD_X0, CARD_GAP)
+    };
+    let left = if compact { CENTER_X0 + 8 } else { 24 };
+    let card_x = |i: usize| x0 + i as i32 * (cw + gap);
+
     // Info row.
-    c.fill(16, STATUS_Y, 1232, 18, 0);
-    c.text(24, STATUS_Y, info_line(p).as_str(), if p.win > 0 { 10 } else { 14 });
+    if compact {
+        c.fill(CENTER_X0, BAND_Y0, CENTER_W, BAND_Y1 - BAND_Y0, 0);
+        let mut b = [0u8; 48];
+        let mut n = 0usize;
+        push_str(&mut b, &mut n, "CR ");
+        push_int(&mut b, &mut n, p.credits);
+        push_str(&mut b, &mut n, " BET ");
+        push_int(&mut b, &mut n, p.bet);
+        push_str(&mut b, &mut n, " POT ");
+        push_int(&mut b, &mut n, p.win);
+        c.text(left, STATUS_Y, emit(&b, n), if p.win > 0 { 10 } else { 14 });
+    } else {
+        c.fill(16, STATUS_Y, 1232, 18, 0);
+        c.text(24, STATUS_Y, info_line(p).as_str(), if p.win > 0 { 10 } else { 14 });
+    }
 
     if p.phase == Phase::Betting {
         // Nothing was dealt: the hand array is the 2S placeholder. Show five
         // card backs and the only useful prompt instead of fake cards.
+        let inset = if compact { 6 } else { 8 };
         for i in 0..N_CARDS {
             let x = card_x(i);
-            c.fill(x - 1, CARD_Y - 1, CARD_W + 2, CARD_H + 2, 0);
-            c.rect(x, CARD_Y, CARD_W, CARD_H, 9);
-            c.rect(x + 8, CARD_Y + 8, CARD_W - 16, CARD_H - 16, 1);
+            c.fill(x - 1, cy - 1, cw + 2, chh + 2, 0);
+            c.rect(x, cy, cw, chh, 9);
+            c.rect(x + inset, cy + inset, cw - 2 * inset, chh - 2 * inset, 1);
         }
-        c.fill(544, CARD_Y + 54, 176, 20, 0);
-        c.text(552, CARD_Y + 62, "PRESS DEAL", 15);
+        let pd_x = if compact { CENTER_X0 + CENTER_W / 2 - 80 } else { 552 };
+        let pd_y = if compact { cy + 40 } else { cy + 62 };
+        c.fill(pd_x - 8, pd_y - 8, 176, 20, 0);
+        c.text(pd_x, pd_y, "PRESS DEAL", 15);
     } else {
+        let (rank_dy, suit_dy) = if compact { (18, 54) } else { (30, 80) };
         for i in 0..N_CARDS {
             let x = card_x(i);
             let card = p.hand[i];
+            // Half the deck is red (hearts and diamonds): the outline carries the
+            // suit colour, except when held (YELLOW) or winning (LIGHT_GREEN)
+            // must stand out. Rank and suit glyphs use the same suit colour.
             let suit_col = if card.is_red() { 12 } else { 7 };
             let outline = if p.winning[i] { 10 } else if p.held[i] { 14 } else { suit_col };
-            c.fill(x - 1, CARD_Y - 1, CARD_W + 2, CARD_H + 2, 0);
-            c.rect(x, CARD_Y, CARD_W, CARD_H, outline);
+            c.fill(x - 1, cy - 1, cw + 2, chh + 2, 0);
+            c.rect(x, cy, cw, chh, outline);
             let r = [card.rank_char()];
             let s = [card.suit_char()];
-            if let Ok(t) = core::str::from_utf8(&r) { c.text(x + CARD_W / 2 - 8, CARD_Y + 30, t, suit_col); }
-            if let Ok(t) = core::str::from_utf8(&s) { c.text(x + CARD_W / 2 - 8, CARD_Y + 80, t, suit_col); }
+            if let Ok(t) = core::str::from_utf8(&r) { c.text(x + cw / 2 - 8, cy + rank_dy, t, suit_col); }
+            if let Ok(t) = core::str::from_utf8(&s) { c.text(x + cw / 2 - 8, cy + suit_dy, t, suit_col); }
         }
     }
 
-    // Right column: the double-up card. Face-down while the choice is
-    // pending, face-up once revealed (and it stays visible afterwards,
-    // like the 90s machine).
-    c.fill(SIDE_X - 10, CARD_Y - 1, CARD_W + 22, CARD_H + 2, 0);
-    if p.phase == Phase::Gamble || p.last_revealed.is_some() {
-        c.rect(SIDE_X, CARD_Y, CARD_W, CARD_H, 15);
-        match p.last_revealed {
-            Some(card) => {
-                let col = if card.is_red() { 12 } else { 7 };
-                let r = [card.rank_char()];
-                let s = [card.suit_char()];
-                if let Ok(t) = core::str::from_utf8(&r) { c.text(SIDE_X + CARD_W / 2 - 8, CARD_Y + 30, t, col); }
-                if let Ok(t) = core::str::from_utf8(&s) { c.text(SIDE_X + CARD_W / 2 - 8, CARD_Y + 80, t, col); }
+    if !compact {
+        // Right column: the double-up card. Face-down while the choice is
+        // pending, face-up once revealed (and it stays visible afterwards,
+        // like the 90s machine).
+        c.fill(SIDE_X - 10, CARD_Y - 1, CARD_W + 22, CARD_H + 2, 0);
+        if p.phase == Phase::Gamble || p.last_revealed.is_some() {
+            c.rect(SIDE_X, CARD_Y, CARD_W, CARD_H, 15);
+            match p.last_revealed {
+                Some(card) => {
+                    let col = if card.is_red() { 12 } else { 7 };
+                    let r = [card.rank_char()];
+                    let s = [card.suit_char()];
+                    if let Ok(t) = core::str::from_utf8(&r) { c.text(SIDE_X + CARD_W / 2 - 8, CARD_Y + 30, t, col); }
+                    if let Ok(t) = core::str::from_utf8(&s) { c.text(SIDE_X + CARD_W / 2 - 8, CARD_Y + 80, t, col); }
+                }
+                None => c.text(SIDE_X + CARD_W / 2 - 8, CARD_Y + 60, "?", 15),
             }
-            None => c.text(SIDE_X + CARD_W / 2 - 8, CARD_Y + 60, "?", 15),
         }
     }
 
-    // Bottom line: rank / prompt, plus the LAST card in the right column.
-    c.fill(16, BOTTOM_Y, 1040, 18, 0);
-    c.fill(SIDE_X, BOTTOM_Y, 176, 18, 0);
-    if p.phase == Phase::Gamble {
-        // The 1990s machine's wording: doubling is optional, keeping is one key.
-        c.text(24, BOTTOM_Y, "RED OR BLACK TO DOUBLE - COLLECT TO KEEP", 13);
+    // Bottom line: rank / prompt, plus the LAST card where it fits.
+    if compact {
+        c.fill(CENTER_X0, BOTTOM_Y, CENTER_W, 18, 0);
+        if p.phase == Phase::Gamble {
+            c.text(left, BOTTOM_Y, "BET RED OR BLACK?", 13);
+        } else {
+            let col = if p.win > 0 { 10 } else { 15 };
+            c.text(left, BOTTOM_Y, p.rank.name(), col);
+            if let Some(card) = p.last_revealed {
+                let mut b = [0u8; 32];
+                let mut k = 0usize;
+                push_str(&mut b, &mut k, "LAST ");
+                push_str(&mut b, &mut k, core::str::from_utf8(&[card.rank_char()]).unwrap_or("?"));
+                push_str(&mut b, &mut k, " ");
+                push_str(&mut b, &mut k, core::str::from_utf8(&[card.suit_char()]).unwrap_or("?"));
+                c.text(CENTER_X0 + CENTER_W - 120, BOTTOM_Y, emit(&b, k), 7);
+            }
+        }
     } else {
-        let col = if p.win > 0 { 10 } else { 15 };
-        c.text(24, BOTTOM_Y, p.rank.name(), col);
-        if let Some(card) = p.last_revealed {
-            let mut b = [0u8; 32];
-            let mut k = 0usize;
-            push_str(&mut b, &mut k, "LAST ");
-            push_str(&mut b, &mut k, core::str::from_utf8(&[card.rank_char()]).unwrap_or("?"));
-            push_str(&mut b, &mut k, " ");
-            push_str(&mut b, &mut k, core::str::from_utf8(&[card.suit_char()]).unwrap_or("?"));
-            c.text(SIDE_X + 20, BOTTOM_Y, emit(&b, k), 7);
+        c.fill(16, BOTTOM_Y, 1040, 18, 0);
+        c.fill(SIDE_X, BOTTOM_Y, 176, 18, 0);
+        if p.phase == Phase::Gamble {
+            // The 1990s machine's wording: doubling is optional, keeping is one key.
+            c.text(24, BOTTOM_Y, "RED OR BLACK TO DOUBLE - COLLECT TO KEEP", 13);
+        } else {
+            let col = if p.win > 0 { 10 } else { 15 };
+            c.text(24, BOTTOM_Y, p.rank.name(), col);
+            if let Some(card) = p.last_revealed {
+                let mut b = [0u8; 32];
+                let mut k = 0usize;
+                push_str(&mut b, &mut k, "LAST ");
+                push_str(&mut b, &mut k, core::str::from_utf8(&[card.rank_char()]).unwrap_or("?"));
+                push_str(&mut b, &mut k, " ");
+                push_str(&mut b, &mut k, core::str::from_utf8(&[card.suit_char()]).unwrap_or("?"));
+                c.text(SIDE_X + 20, BOTTOM_Y, emit(&b, k), 7);
+            }
         }
     }
 
     // Legend.
-    c.fill(16, HINT_Y, 1240, 18, 0);
-    c.text(24, HINT_Y, legend(p).as_str(), 8);
+    if compact {
+        c.fill(CENTER_X0, HINT_Y, CENTER_W, 18, 0);
+        c.text(left, HINT_Y, legend_compact(p), 8);
+    } else {
+        c.fill(16, HINT_Y, 1240, 18, 0);
+        c.text(24, HINT_Y, legend(p).as_str(), 8);
+    }
 }
 
 #[cfg(test)]

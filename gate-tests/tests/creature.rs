@@ -317,6 +317,11 @@ fn body_is_its_own_field_defaulting_to_poker() {
     assert_eq!(creature::body(), creature::BODY_DRAW);
     assert!(creature::exec("creature set body=poker"));
     assert_eq!(creature::body(), creature::BODY_POKER);
+    // Mask combinations: fractal+poker is bits 0+1, all is 7.
+    assert!(creature::exec("creature set body=fractal+poker"));
+    assert_eq!(creature::body(), 3);
+    assert!(creature::exec("creature body poker"));
+    assert_eq!(creature::body(), creature::BODY_POKER);
     assert!(creature::exec("creature body bogus"), "unknown body is handled, not a crash");
     assert_eq!(creature::body(), creature::BODY_POKER, "bogus body leaves the field alone");
     // KIND stays the face style: changing body never changes kind.

@@ -24,14 +24,13 @@ pub const KIND_REEF: u8 = 2;
 pub const KIND_MANDALA: u8 = 3;
 
 // BODY is a field of the organism, separate from KIND (the face style):
-// the head is always the face; the body band shows the fractal (default),
-// the poker table, or whatever the LLM just drew.
-pub const BODY_FRACTAL: u8 = 0;
-pub const BODY_POKER: u8 = 1;
-pub const BODY_DRAW: u8 = 2;
-/// Everything at once: face in the head band, fractal left in the body
-/// band, poker table centred, LLM drawing anywhere, fly buzzing the body.
-pub const BODY_ALL: u8 = 3;
+// a bitmask of what fills the body band. bit0 fractal (left panel),
+// bit1 poker (centre panel), bit2 LLM drawing (right panel). All three
+// bits set (BODY_ALL) is the Babel mode: every layer at once.
+pub const BODY_FRACTAL: u8 = 1;
+pub const BODY_POKER: u8 = 2;
+pub const BODY_DRAW: u8 = 4;
+pub const BODY_ALL: u8 = 7;
 
 // Face and tunnel redraw small regions, so they can animate at 30 Hz.
 // Reef and mandala repaint the whole body; 10 Hz is plenty for growth.
@@ -453,7 +452,7 @@ pub fn tick() {
     unsafe {
         if !C.on { return; }
         C.phase = C.phase.wrapping_add(1);
-        let every = if C.kind == KIND_FACE || C.kind == KIND_TUNNEL || C.body == BODY_ALL { EVERY_SMALL } else { EVERY_FULL };
+        let every = if C.kind == KIND_FACE || C.kind == KIND_TUNNEL || (C.body & BODY_ALL) == BODY_ALL { EVERY_SMALL } else { EVERY_FULL };
         if C.phase % every != 0 { return; }
 
         // Live senses, read directly by the kernel: the body reacts to the
@@ -501,7 +500,7 @@ pub fn tick() {
         // drawing) owns the body band, the head's blits stay in the head
         // band and can never erase it. In BODY_ALL every layer runs at
         // once, so the head is always just the face.
-        if C.body == BODY_ALL {
+        if (C.body & BODY_ALL) == BODY_ALL {
             scene_face(C.phase);
         } else {
             match C.kind {
@@ -558,7 +557,7 @@ pub fn settle() {
         }
         // Head-only modes (face kind, or BODY_ALL) zero only the head band
         // of the backbuffer: the body band belongs to other layers now.
-        let head_only = C.kind == KIND_FACE || C.body == BODY_ALL;
+        let head_only = C.kind == KIND_FACE || (C.body & BODY_ALL) == BODY_ALL;
         let base = core::ptr::addr_of_mut!(CANVAS).cast::<u8>();
         if head_only {
             let mut y = 0usize;
@@ -614,9 +613,13 @@ fn kind_name(k: u8) -> &'static str {
 
 fn body_name(b: u8) -> &'static str {
     match b {
+        BODY_ALL => "all",
+        BODY_FRACTAL => "fractal",
         BODY_POKER => "poker",
         BODY_DRAW => "draw",
-        BODY_ALL => "all",
+        3 => "fractal+poker",
+        5 => "fractal+draw",
+        6 => "poker+draw",
         _ => "fractal",
     }
 }
@@ -627,6 +630,9 @@ fn body_from(name: &str) -> Option<u8> {
         "poker" => Some(BODY_POKER),
         "draw" => Some(BODY_DRAW),
         "all" => Some(BODY_ALL),
+        "fractal+poker" => Some(BODY_FRACTAL | BODY_POKER),
+        "fractal+draw" => Some(BODY_FRACTAL | BODY_DRAW),
+        "poker+draw" => Some(BODY_POKER | BODY_DRAW),
         _ => None,
     }
 }

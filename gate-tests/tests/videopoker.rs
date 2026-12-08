@@ -144,6 +144,34 @@ fn betting_shows_card_backs_not_the_placeholder_hand() {
 }
 
 #[test]
+fn compact_render_stays_in_centre_panel() {
+    let mut p = Poker::new(5);
+    p.deal();
+    let mut r = Recorder::new();
+    render_layout(&p, &mut r, true);
+    for &(x, y, w, h, _) in &r.rects {
+        assert!(x >= 432 && x + w <= 840, "rect x{}..{} escapes the centre panel", x, x + w);
+        assert!(y >= BAND_Y0 && y + h <= BAND_Y1, "rect y{}..{} escapes the body band", y, y + h);
+    }
+    for &(x, y, _, _) in &r.texts {
+        assert!(x >= 432 && x < 840, "text x{} escapes the centre panel", x);
+        assert!(y >= BAND_Y0);
+    }
+    for &(x, _, w, _, _) in &r.fills {
+        assert!(x >= 432 && x + w <= 840, "fill x{}..{} escapes the centre panel", x, x + w);
+    }
+    assert!(r.texts.iter().any(|t| t.2.starts_with("CR ")), "compact info row missing");
+    assert!(r.rects.iter().any(|&(_, y, w, h, _)| y == 400 && w == 64 && h == 96),
+        "compact cards must be 64x96 at y400");
+    // Betting compact: backs + PRESS DEAL, still inside the panel.
+    let b = Poker::new(5);
+    let mut rb = Recorder::new();
+    render_layout(&b, &mut rb, true);
+    assert!(rb.texts.iter().any(|t| t.2 == "PRESS DEAL"));
+    assert!(rb.rects.iter().all(|&(x, _, w, _, _)| x >= 432 && x + w <= 840));
+}
+
+#[test]
 fn info_row_shows_money() {
     let mut p = Poker::new(5);
     assert_eq!(info_line(&p).as_str(), "CREDITS 20  BET 5  POT 0  STREAK 0");

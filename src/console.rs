@@ -75,6 +75,14 @@ pub const TEXT_BAND_Y0: usize = 144;
 pub const TEXT_BAND_Y1: usize = 300;
 pub const BODY_BAND_Y0: usize = 308;
 pub const BODY_BAND_Y1: usize = 676;
+/// Babel panels inside the body band, disjoint with 8px gutters between:
+/// left = fractal, centre = poker table, right = LLM drawing.
+pub const BODY_L_X0: usize = 8;
+pub const BODY_L_X1: usize = 424;
+pub const BODY_C_X0: usize = 432;
+pub const BODY_C_X1: usize = 840;
+pub const BODY_R_X0: usize = 848;
+pub const BODY_R_X1: usize = 1272;
 
 /// Terminal drawer height in text rows (hidden by default).
 pub const DRAWER_ROWS: usize = 12;

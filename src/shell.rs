@@ -26,7 +26,7 @@ static mut POKER_AUTO_TICKS: u64 = 0;
 const POKER_AUTO_PERIOD: u64 = 150; // ~2.5 s at 60 Hz
 
 fn poker_auto_tick() {
-    if crate::creature::body() != crate::creature::BODY_POKER { return; }
+    if crate::creature::body() & crate::creature::BODY_POKER == 0 { return; }
     with_poker(|p| {
         use crate::videopoker::Phase;
         // A pending double-or-nothing waits for the owner or the model.
@@ -96,7 +96,23 @@ impl crate::videopoker::PokerCanvas for FbCanvas {
 }
 
 fn render_poker() {
-    with_poker(|p| crate::videopoker::render(p, &mut FbCanvas));
+    // In BODY_ALL the table compacts into the centre panel.
+    let compact = (crate::creature::body() & crate::creature::BODY_ALL) == crate::creature::BODY_ALL;
+    with_poker(|p| crate::videopoker::render_layout(p, &mut FbCanvas, compact));
+}
+
+/// Black out one body-band panel column (leaving a body mode).
+fn clear_panel(x0: i32, x1: i32) {
+    let bottom = crate::console::BODY_BAND_Y1.min(crate::console::canvas_bottom_px()) as i32;
+    let mut y = crate::console::BODY_BAND_Y0 as i32;
+    while y < bottom {
+        let mut x = x0;
+        while x < x1 {
+            crate::console::plot(x as isize, y as isize, 0);
+            x += 1;
+        }
+        y += 1;
+    }
 }
 
 /// Wipe the table's whole band (only when leaving the poker body: a rare
@@ -150,7 +166,32 @@ fn key_subcommand(a: crate::videopoker::KeyAction) -> &'static str {
     }
 }
 
+/// `babel on`: every graphic at once (fractal + poker + draw + fly).
+/// `babel off`: back to the poker table alone.
+fn babel_command(on: bool) {
+    if on {
+        crate::creature::exec("creature body all");
+        unsafe { POKER_AUTO = true; POKER_AUTO_TICKS = 0; }
+        render_poker();
+        serial::puts("[BABEL] on panels=7\n");
+        console::puts("babel: on (fractal + poker + draw + fly)\n");
+    } else {
+        crate::creature::exec("creature body poker");
+        clear_panel(crate::console::BODY_L_X0 as i32, crate::console::BODY_L_X1 as i32);
+        clear_panel(crate::console::BODY_R_X0 as i32, crate::console::BODY_R_X1 as i32);
+        render_poker();
+        serial::puts("[BABEL] off panels=2\n");
+        console::puts("babel: off (poker only)\n");
+    }
+}
+
 fn poker_command(rest: &str) {
+    // The table only exists while its bit is in the body mask.
+    if crate::creature::body() & crate::creature::BODY_POKER == 0 {
+        console::puts("poker: no table (creature body poker)\n");
+        serial::puts("[POKER] rejected (no table)\n");
+        return;
+    }
     // Any manual action takes the wheel: restart the auto-play countdown.
     unsafe { POKER_AUTO_TICKS = 0; }
     let mut line = [0u8; 64];
@@ -254,7 +295,7 @@ pub fn run() -> ! {
         let line = core::str::from_utf8(&buf[..len]).unwrap_or("");
         // Space is the table's next-step key, but exec() receives a trimmed
         // line where a lone space has already vanished: catch it here.
-        if line == " " && crate::creature::body() == crate::creature::BODY_POKER {
+        if line == " " && crate::creature::body() & crate::creature::BODY_POKER != 0 {
             poker_key_command(b' ');
             continue;
         }
@@ -307,7 +348,7 @@ fn read_line(buf: &mut [u8; MAX], overflow: &mut bool) -> usize {
             // instead of sitting invisible in the line buffer. Other letters
             // stay ordinary one-letter commands (Enter), so typed commands
             // starting with c/g/m/q still work at this prompt.
-            if len == 0 && crate::creature::body() == crate::creature::BODY_POKER {
+            if len == 0 && crate::creature::body() & crate::creature::BODY_POKER != 0 {
                 let instant = ch == b' ' || ch == b'd' || ch == b'D'
                     || (matches!(ch, b'r' | b'R' | b'b' | b'B')
                         && with_poker(|p| p.phase == crate::videopoker::Phase::Gamble))
@@ -722,7 +763,7 @@ fn exec(line: &str) {
     }
     // Single-key table controls while the poker body is on. Long forms
     // (`poker hold 3`, `poker gamble red`) keep working.
-    if line.len() == 1 && crate::creature::body() == crate::creature::BODY_POKER {
+    if line.len() == 1 && crate::creature::body() & crate::creature::BODY_POKER != 0 {
         poker_key_command(line.as_bytes()[0]);
         return;
     }
@@ -1860,7 +1901,7 @@ fn exec(line: &str) {
             }
         }
         cmd if cmd.starts_with("creature") => {
-            let was_table = matches!(crate::creature::body(), crate::creature::BODY_POKER | crate::creature::BODY_ALL);
+            let was_table = crate::creature::body() & crate::creature::BODY_POKER != 0;
             if !crate::creature::exec(cmd) {
                 console::puts("creature: unknown command\n");
             } else {
@@ -1868,19 +1909,27 @@ fn exec(line: &str) {
             }
             // Status while the table is up also reports the table, so the
             // bridge can validate poker ops against a real phase.
-            if cmd.trim() == "creature status" && matches!(crate::creature::body(), crate::creature::BODY_POKER | crate::creature::BODY_ALL) {
+            if cmd.trim() == "creature status" && crate::creature::body() & crate::creature::BODY_POKER != 0 {
                 poker_receipt();
             }
-            // Entering a table body draws it; leaving erases it so the next
-            // body starts clean instead of over old cards.
-            if matches!(crate::creature::body(), crate::creature::BODY_POKER | crate::creature::BODY_ALL) {
+            // Entering a table body draws it; leaving clears its panel so
+            // the next body starts clean instead of over old cards.
+            if crate::creature::body() & crate::creature::BODY_POKER != 0 {
                 render_poker();
             } else if was_table {
-                clear_table_band();
+                let now_body = crate::creature::body();
+                // Leaving ALL also drops the drawing panel's contents.
+                if (now_body & crate::creature::BODY_ALL) != crate::creature::BODY_ALL {
+                    clear_panel(crate::console::BODY_R_X0 as i32, crate::console::BODY_R_X1 as i32);
+                }
+                clear_panel(crate::console::BODY_C_X0 as i32, crate::console::BODY_C_X1 as i32);
             }
         }
         cmd if cmd == "poker" || cmd.starts_with("poker ") => {
             poker_command(cmd[5..].trim());
+        }
+        cmd if cmd == "babel on" || cmd == "babel off" => {
+            babel_command(cmd == "babel on");
         }
         cmd if cmd == "time" || cmd.starts_with("dmn ")
             || cmd == "stigmergy" || cmd == "heatmap" || cmd.starts_with("heatmap ")
@@ -1907,8 +1956,12 @@ fn exec(line: &str) {
             serial::puts(cmd);
             serial::puts("\n");
             let rest = cmd[5..].trim();
+            // In BODY_ALL the LLM drawing owns only the right panel.
+            let all_mode = (crate::creature::body() & crate::creature::BODY_ALL) == crate::creature::BODY_ALL;
+            let clamp_x = |v: isize| if all_mode { v.clamp(crate::console::BODY_R_X0 as isize, crate::console::BODY_R_X1 as isize - 1) } else { v };
+            let clamp_y = |v: isize| if all_mode { v.clamp(crate::console::BODY_BAND_Y0 as isize, crate::console::BODY_BAND_Y1 as isize - 1) } else { v };
             if rest == "clear" {
-                console::clear_canvas();
+                if all_mode { clear_panel(crate::console::BODY_R_X0 as i32, crate::console::BODY_R_X1 as i32); } else { console::clear_canvas(); }
                 crate::stigmergy::set_reply_active(false);
                 console::puts("draw: cleared\n");
             } else if rest.starts_with("line ") {
@@ -1918,6 +1971,7 @@ fn exec(line: &str) {
                 let x2 = it.next().unwrap_or(0).clamp(8, crate::console::canvas_width().saturating_sub(8) as isize);
                 let y2 = it.next().unwrap_or(0).clamp(8, crate::console::canvas_bottom_px() as isize);
                 let c = it.next().map(|v| (v as u8).min(15)).unwrap_or(15);
+                let (x1, y1, x2, y2) = (clamp_x(x1), clamp_y(y1), clamp_x(x2), clamp_y(y2));
                 if x1 != 0 || y1 != 0 || x2 != 0 || y2 != 0 {
                     let dc = crate::gr::CDC::default();
                     crate::gr::gr_line(&dc, x1 as i32, y1 as i32, x2 as i32, y2 as i32, c);
@@ -1930,6 +1984,11 @@ fn exec(line: &str) {
                 let cx = it.next().unwrap_or(0).clamp(8, crate::console::canvas_width().saturating_sub(8) as isize);
                 let cy = it.next().unwrap_or(0).clamp(8, crate::console::canvas_bottom_px() as isize);
                 let r = it.next().unwrap_or(10).clamp(1, 200);
+                let (cx, cy, r) = if all_mode {
+                    let r = r.min(184);
+                    (clamp_x(cx).clamp(crate::console::BODY_R_X0 as isize + r, crate::console::BODY_R_X1 as isize - r),
+                     clamp_y(cy).clamp(crate::console::BODY_BAND_Y0 as isize + r, crate::console::BODY_BAND_Y1 as isize - r), r)
+                } else { (cx, cy, r) };
                 let c = it.next().map(|v| (v as u8).min(15)).unwrap_or(15);
                 let dc = crate::gr::CDC::default();
                 crate::gr::gr_circle(&dc, cx as i32, cy as i32, r as i32, c);
@@ -1940,8 +1999,12 @@ fn exec(line: &str) {
                 let y = it.next().unwrap_or(0).clamp(8, crate::console::canvas_bottom_px() as isize);
                 let max_x = crate::console::canvas_width().saturating_sub(8) as isize;
                 let max_y = crate::console::canvas_bottom_px() as isize;
+                let (x, y) = (clamp_x(x), clamp_y(y));
                 let w = it.next().unwrap_or(10).clamp(1, 1240).min((max_x - x).max(1));
                 let h = it.next().unwrap_or(10).clamp(1, 670).min((max_y - y).max(1));
+                let (w, h) = if all_mode {
+                    (w.min((crate::console::BODY_R_X1 as isize - x).max(1)), h.min((crate::console::BODY_BAND_Y1 as isize - y).max(1)))
+                } else { (w, h) };
                 let c = it.next().map(|v| (v as u8).min(15)).unwrap_or(15);
                 let dc = crate::gr::CDC::default();
                 crate::gr::gr_line(&dc, x as i32, y as i32, (x+w) as i32, y as i32, c);
@@ -1951,16 +2014,16 @@ fn exec(line: &str) {
                 console::puts("draw: rect ok\n");
             } else if rest.starts_with("fill ") {
                 let mut it = rest[5..].split_whitespace().filter_map(|t| t.parse::<isize>().ok());
-                let x = it.next().unwrap_or(0).clamp(8, crate::console::canvas_width().saturating_sub(8) as isize);
-                let y = it.next().unwrap_or(0).clamp(8, crate::console::canvas_bottom_px() as isize);
+                let x = clamp_x(it.next().unwrap_or(0).clamp(8, crate::console::canvas_width().saturating_sub(8) as isize));
+                let y = clamp_y(it.next().unwrap_or(0).clamp(8, crate::console::canvas_bottom_px() as isize));
                 let c = it.next().map(|v| (v as u8).min(15)).unwrap_or(15);
                 let dc = crate::gr::CDC::default();
                 crate::gr::gr_flood_fill(&dc, x as i32, y as i32, c, 14);
                 console::puts("draw: fill ok\n");
             } else if rest.starts_with("pixel ") {
                 let mut it = rest[6..].split_whitespace().filter_map(|t| t.parse::<isize>().ok());
-                let x = it.next().unwrap_or(0).clamp(8, crate::console::canvas_width().saturating_sub(8) as isize);
-                let y = it.next().unwrap_or(0).clamp(8, crate::console::canvas_bottom_px() as isize);
+                let x = clamp_x(it.next().unwrap_or(0).clamp(8, crate::console::canvas_width().saturating_sub(8) as isize));
+                let y = clamp_y(it.next().unwrap_or(0).clamp(8, crate::console::canvas_bottom_px() as isize));
                 let c = it.next().map(|v| (v as u8).min(15)).unwrap_or(15);
                 console::plot(x, y, c);
                 console::puts("draw: pixel ok\n");
@@ -1970,8 +2033,12 @@ fn exec(line: &str) {
                     if let Some(q2) = after[q1+1..].find('"') {
                         let x_str = after[..q1].trim();
                         let mut it = x_str.split_whitespace().filter_map(|t| t.parse::<usize>().ok());
-                        let x = it.next().unwrap_or(24).clamp(8, crate::console::canvas_width().saturating_sub(24));
-                        let y = it.next().unwrap_or(24).clamp(8, crate::console::canvas_bottom_px().saturating_sub(20));
+                        let mut x = it.next().unwrap_or(24).clamp(8, crate::console::canvas_width().saturating_sub(24));
+                        let mut y = it.next().unwrap_or(24).clamp(8, crate::console::canvas_bottom_px().saturating_sub(20));
+                        if all_mode {
+                            x = x.clamp(crate::console::BODY_R_X0, 1200);
+                            y = y.clamp(crate::console::BODY_BAND_Y0, 656);
+                        }
                         let msg = &after[q1+1..q1+1+q2];
                         // sanitize: strip control chars, cap at 40, into fixed buffer
                         let mut buf = [0u8; 40];
@@ -2018,6 +2085,7 @@ fn exec(line: &str) {
                 let size = if raw_size == 0 { 276.min(body_h) } else { raw_size.clamp(32, body_h) };
                 let half = size / 2;
                 let cy = cy_raw.clamp(crate::console::BODY_BAND_Y0 as i32 + half, crate::console::BODY_BAND_Y1 as i32 - half);
+                let cx = if all_mode { cx.clamp(8 + half, crate::console::BODY_L_X1 as i32 - half) } else { cx };
                 let depth = it.next().and_then(|t| t.parse::<u32>().ok()).unwrap_or(32);
                 let c = it.next().and_then(|t| t.parse::<u8>().ok()).map(|v| v.min(15)).unwrap_or(9);
                 crate::fractal::draw_fractal(kind, cx, cy, size, depth, c);
