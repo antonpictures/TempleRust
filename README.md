@@ -8,6 +8,17 @@ It is **not** TempleOS, is not compatible with it, and is not affiliated with Te
 
 ---
 
+## Demo: LLM → Ring-0 + living graphics
+
+[![TempleRust demo video](docs/templerust-demo-poster.jpg)](docs/templerust-demo.mp4)
+
+**Watch the 14.8-second demo:** language-model commands enter Ring-0 over COM1; fractals, poker, drawing, creature, and Babel graphics render on screen.
+
+- **Video:** [`docs/templerust-demo.mp4`](docs/templerust-demo.mp4) — GitHub-friendly H.264 + AAC, 1280×720, ~2.9 MB.
+- **Poster:** [`docs/templerust-demo-poster.jpg`](docs/templerust-demo-poster.jpg).
+
+---
+
 ## What this actually is (and is not)
 
 **Is**
@@ -23,6 +34,18 @@ It is **not** TempleOS, is not compatible with it, and is not affiliated with Te
 - A mind. `tinyllm` is a trained byte-level reflex (an order-3 backoff chain), not a transformer and not a reasoner. The on-screen creature is given a body schema, not an entity story.
 
 Known issues are tracked honestly: `pong` has been observed to crash after roughly a minute of play in the author's session (not yet root-caused), and the 27B/4B Gemma-class models stall on this machine during long prompts.
+
+---
+
+## Archaeology and Babylon (ziggurats and Etemenanki)
+
+Most archaeologists and historians identify Etemenanki, a massive stepped ziggurat dedicated to the patron god Marduk in ancient Babylon, as the real-world inspiration for the biblical Tower of Babel.
+
+### What Was Etemenanki?
+
+- **Meaning of the name:** In Sumerian, É.TEMEN.AN.KI translates to "Temple of the Foundation of Heaven and Earth," reflecting the Babylonian belief that the structure served as a cosmic axis linking the earth to the realm of the gods.
+- **Architectural style:** Unlike Renaissance paintings that imagine a spiral tower, Mesopotamian ziggurats were stepped, rectangular pyramids built from millions of sun-dried mudbricks and encased in baked brick and bitumen (tar)—the exact building materials noted in Genesis 11:3.
+- **Dimensions:** Both cuneiform records (such as the Esagila Tablet) and excavations confirm a massive square base measuring roughly 91 by 91 meters (300 by 300 feet). While ancient texts claim it also rose 91 meters high across seven tiers, modern structural engineers estimate it likely stood closer to 66 meters (about 216 feet) due to the load limits of mudbrick.
 
 ---
 
