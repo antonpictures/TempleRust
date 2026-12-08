@@ -2,7 +2,8 @@
 //! fixed point), no heap. One command line from the host buys thousands
 //! of pixels: `draw fractal <kind> <x> <y> <size> <depth|iter> <color>`.
 //! Kinds: mandelbrot, julia (escape-time), fern (Barnsley affine),
-//! tree / sierpinski / koch (recursive), dragon (recursive IFS).
+//! tree / sierpinski / koch (recursive), dragon (recursive IFS),
+//! ziggurat (stepped brick tower).
 //! `fade(steps)` decrements every non-black pixel toward black so old
 //! layers dim instead of turning to mush between turns.
 
@@ -30,8 +31,19 @@ fn region(cx: i32, cy: i32, size: i32) -> (i32, i32, i32, i32) {
     (x0, y0, x1, y1)
 }
 
+/// Optional per-draw panel clip (x0, y0, x1, y1). Babel renders several
+/// living panels in one body; nothing from a panel-local fractal may spill
+/// into its neighbours. `None` keeps the historical full-canvas behavior.
+static mut PANEL_CLIP: Option<(i32, i32, i32, i32)> = None;
+
 fn plot(x: i32, y: i32, c: u8) {
-    console::plot(x as isize, y as isize, c);
+    let panel_ok = unsafe {
+        match PANEL_CLIP {
+            Some((x0, y0, x1, y1)) => x >= x0 && x < x1 && y >= y0 && y < y1,
+            None => true,
+        }
+    };
+    if panel_ok { console::plot(x as isize, y as isize, c); }
 }
 
 fn line(x0: i32, y0: i32, x1: i32, y1: i32, c: u8) {
@@ -241,7 +253,84 @@ pub fn draw_fractal(kind: &str, cx: i32, cy: i32, size: i32, depth: u32, color: 
         "sierpinski" => sierpinski(cx, cy, size, depth, color),
         "koch" => koch(cx, cy, size, depth, color),
         "dragon" => dragon(cx, cy, size, depth, color),
+        "ziggurat" => ziggurat(cx, cy, size, depth, color),
         _ => {}
+    }
+}
+
+/// `draw_fractal` with output confined to `[x0,y0,x1,y1)`. Points outside
+/// the rectangle are dropped, never cleared or overwritten. Restores any
+/// previous panel clip before returning.
+pub fn draw_fractal_clipped(
+    kind: &str, cx: i32, cy: i32, size: i32, depth: u32, color: u8,
+    x0: i32, y0: i32, x1: i32, y1: i32,
+) {
+    let saved = unsafe { PANEL_CLIP };
+    unsafe { PANEL_CLIP = Some((x0, y0, x1, y1)); }
+    draw_fractal(kind, cx, cy, size, depth, color);
+    unsafe { PANEL_CLIP = saved; }
+}
+
+/// Stepped ziggurat of fired-brick courses: levels shrink toward the apex,
+/// joints offset every other course (running bond), colour bands rise with
+/// height. The tower the Babel mode keeps rebuilding and scattering.
+fn ziggurat(cx: i32, cy: i32, size: i32, depth: u32, color: u8) {
+    let levels = depth.clamp(1, 12) as i32;
+    let (x0, y0, x1, y1) = region(cx, cy, size);
+    let base_y = y1;
+    let top_y = (cy - size / 2).max(y0);
+    let course_h = ((base_y - top_y) / levels).max(2);
+    let base = color.max(1);
+    for lvl in 0..levels {
+        let width = size * (levels - lvl) / levels;
+        let lx = (cx - width / 2).max(x0);
+        let rx = (cx + width / 2).min(x1);
+        let y_bot = base_y - lvl * course_h;
+        let y_top = (y_bot - course_h).max(top_y);
+        let col = (1 + ((base as i32 - 1 + lvl) % 14)) as u8;
+        let joint_off = if lvl % 2 == 0 { 0 } else { 8 };
+        let mut y = y_top;
+        while y < y_bot {
+            let mut x = lx;
+            while x < rx {
+                // Bitumen joint every 16px, offset on alternate courses.
+                if (x - lx + joint_off) % 16 == 0 {
+                    plot(x, y, 0);
+                } else {
+                    plot(x, y, col);
+                }
+                x += 1;
+            }
+            y += 1;
+        }
+    }
+    // Apex shrine cap.
+    let cap_w = (size / 12).max(8);
+    let cap_y = top_y;
+    line(cx - cap_w, cap_y, cx + cap_w, cap_y, base);
+    line(cx - cap_w, cap_y, cx - cap_w, cap_y + course_h, base);
+    line(cx + cap_w, cap_y, cx + cap_w, cap_y + course_h, base);
+}
+
+/// Decrement non-black pixels in a rect toward black (walker zones fade
+/// their own home rect each redraw so marks live seconds, not forever —
+/// without it the panels accumulate into solid mush within minutes).
+pub fn fade_rect(x0: i32, y0: i32, x1: i32, y1: i32, steps: u32) {
+    let dec = steps.min(15) as u8;
+    if dec == 0 { return; }
+    let xa = x0.max(8);
+    let ya = y0.max(8);
+    let xb = x1.min(console::width() as i32 - 8);
+    let yb = y1.min(console::canvas_bottom_px() as i32 - 8);
+    let mut y = ya;
+    while y < yb {
+        let mut x = xa;
+        while x < xb {
+            let v = console::peek(x as isize, y as isize);
+            if v > 0 { console::plot(x as isize, y as isize, v.saturating_sub(dec)); }
+            x += 1;
+        }
+        y += 1;
     }
 }
 

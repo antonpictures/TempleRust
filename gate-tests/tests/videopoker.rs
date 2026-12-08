@@ -130,7 +130,7 @@ fn betting_shows_card_backs_not_the_placeholder_hand() {
     assert_eq!(p.phase, Phase::Betting);
     assert_eq!(p.hand[0], Card { suit: 0, value: 2 }, "the placeholder hand");
     let r = render_to(&p);
-    assert!(r.texts.iter().any(|t| t.2 == "PRESS DEAL"), "betting must prompt for a deal");
+    assert!(r.texts.iter().any(|t| t.2 == "TOWER OF BABEL"), "betting must prompt for a deal");
     assert!(r.texts.iter().all(|t| t.2 != "2" && t.2 != "S"),
         "no placeholder rank/suit glyphs in betting: {:?}",
         r.texts.iter().map(|t| &t.2).collect::<Vec<_>>());
@@ -140,7 +140,7 @@ fn betting_shows_card_backs_not_the_placeholder_hand() {
     let mut d = Poker::new(5);
     d.deal();
     let rd = render_to(&d);
-    assert!(!rd.texts.iter().any(|t| t.2 == "PRESS DEAL"), "backs must give way after a deal");
+    assert!(!rd.texts.iter().any(|t| t.2 == "TOWER OF BABEL"), "backs must give way after a deal");
 }
 
 #[test]
@@ -160,14 +160,18 @@ fn compact_render_stays_in_centre_panel() {
     for &(x, _, w, _, _) in &r.fills {
         assert!(x >= 432 && x + w <= 840, "fill x{}..{} escapes the centre panel", x, x + w);
     }
+    // No black cover: nothing fills the whole panel (the layers beneath
+    // must stay visible in compact mode).
+    assert!(r.fills.iter().all(|f| (f.2 as i64) * (f.3 as i64) < 408 * 368),
+        "compact render must not fill the whole panel: {:?}", r.fills);
     assert!(r.texts.iter().any(|t| t.2.starts_with("CR ")), "compact info row missing");
     assert!(r.rects.iter().any(|&(_, y, w, h, _)| y == 400 && w == 64 && h == 96),
         "compact cards must be 64x96 at y400");
-    // Betting compact: backs + PRESS DEAL, still inside the panel.
+    // Betting compact: backs + TOWER OF BABEL, still inside the panel.
     let b = Poker::new(5);
     let mut rb = Recorder::new();
     render_layout(&b, &mut rb, true);
-    assert!(rb.texts.iter().any(|t| t.2 == "PRESS DEAL"));
+    assert!(rb.texts.iter().any(|t| t.2 == "TOWER OF BABEL"));
     assert!(rb.rects.iter().all(|&(x, _, w, _, _)| x >= 432 && x + w <= 840));
 }
 
@@ -323,7 +327,7 @@ fn table_auto_plays_and_the_bridge_defers() {
     let shell = std::fs::read_to_string(root.join("src/shell.rs")).unwrap();
     for needle in [
         "static mut POKER_AUTO: bool = true;",
-        "const POKER_AUTO_PERIOD: u64 = 150;",
+        "const POKER_AUTO_PERIOD: u64 = 45;",
         "fn poker_auto_tick()",
         "if POKER_AUTO {",
         "\"auto on\" => { unsafe { POKER_AUTO = true; } }",
@@ -415,6 +419,35 @@ fn history_ring_is_bounded_and_newest_first() {
 }
 
 #[test]
+fn continuous_card_shimmer_advances_without_changing_card_content() {
+    let mut p = Poker::new(42);
+    p.deal();
+
+    let mut frame0 = Recorder::new();
+    render_cards(&p, &mut frame0, true, 0);
+    let texts0 = frame0.texts.clone();
+    let rects0 = frame0.rects.clone();
+    let fills0 = frame0.fills.clone();
+
+    let mut frame1 = Recorder::new();
+    render_cards(&p, &mut frame1, true, 1);
+    let mut frame2 = Recorder::new();
+    render_cards(&p, &mut frame2, true, 2);
+
+    assert_eq!(frame0.texts, frame1.texts, "rank/suit glyphs must not change");
+    assert_eq!(frame1.texts, frame2.texts);
+    assert_eq!(frame0.rects, frame1.rects, "card outlines must not change");
+    assert_eq!(frame1.rects, frame2.rects);
+    assert_eq!(frame1.fills.len(), fills0.len() + N_CARDS, "one moving scanline per card");
+    assert_ne!(frame1.fills, frame2.fills, "shimmer advances every frame");
+    assert_eq!(frame0.fills, fills0);
+
+    // Convenience checks on immutable source-rendering data.
+    assert_eq!(texts0, frame1.texts);
+    assert_eq!(rects0, frame1.rects);
+}
+
+#[test]
 fn shell_and_bridge_wiring_present() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let main = std::fs::read_to_string(root.join("src/main.rs")).unwrap();
@@ -429,12 +462,25 @@ fn shell_and_bridge_wiring_present() {
         "\"gamble red\" => { p.gamble(true); }",
         "\"gamble black\" => { p.gamble(false); }",
         "crate::videopoker::render",
+        "fn render_poker_cards_tick()",
+        "render_poker_cards_tick();",
+        "crate::videopoker::render_cards",
         "crate::afteregypt::god_seed()",
         "BODY_POKER",
         // The bridge mirrors this receipt to close the body-awareness loop.
         "hand=",
         "held=",
         "rank=",
+        // Live panel pong + gutters in babel mode.
+        "fn pong_demo_tick()",
+        "fn draw_gutters()",
+        // Continuous layers on the shell clock.
+        "fn fractal_animate_tick()",
+        "fn poker_blink_tick()",
+        "fn egypt_strip_tick()",
+        "fn bricks_demo_tick()",
+        "fn poker_pulse_tick()",
+        "god_word_at",
     ] {
         assert!(shell.contains(needle), "shell.rs missing poker wiring {:?}", needle);
     }
@@ -444,7 +490,7 @@ fn shell_and_bridge_wiring_present() {
         "\"poker\" => Some(BODY_POKER)",
         "BODY_POKER => \"poker\"",
         "strip_prefix(\"body \")",
-        "body: BODY_POKER",
+        "body: BODY_ALL",
     ] {
         assert!(creature.contains(needle), "creature.rs missing {:?}", needle);
     }

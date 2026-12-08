@@ -23,6 +23,9 @@ fn is_data_or_doc(ext: &str) -> bool {
         ext,
         "md" | "json" | "toml" | "lock" | "jsonl" | "bin" | "HC" | "txt" | "gitignore"
             | "LICENSE" | "yml" | "yaml" | "cursor"
+            // Demo media under docs/ are data, not executable code: the
+            // audit's intent is "executable sources must be Rust".
+            | "jpg" | "jpeg" | "png" | "gif" | "mp4" | "mov" | "webp" | "svg"
     )
 }
 

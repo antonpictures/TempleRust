@@ -67,7 +67,7 @@ fn mandelbrot_is_deterministic_and_nonempty() {
 #[test]
 fn every_kind_draws_something() {
     let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    for kind in ["julia", "fern", "tree", "sierpinski", "koch", "dragon"] {
+    for kind in ["julia", "fern", "tree", "sierpinski", "koch", "dragon", "ziggurat"] {
         console::reset();
         fractal::draw_fractal(kind, 632, 342, 320, 8, 9);
         let n = console::nonzero();
@@ -88,6 +88,29 @@ fn fade_decrements_and_respects_black() {
     }
     fractal::fade(20);
     assert_eq!(console::nonzero(), 0, "fade 20 must erase everything to black");
+}
+
+#[test]
+fn clipped_fractal_cannot_spill_into_neighbour_panels() {
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    console::reset();
+    let (x0, y0, x1, y1) = (50i32, 300i32, 300i32, 600i32);
+    fractal::draw_fractal_clipped("sierpinski", 175, 450, 180, 5, 9, x0, y0, x1, y1);
+    let frame = console::snapshot();
+    let width = 1264usize;
+    let mut inside = 0usize;
+    for y in 0..684i32 {
+        for x in 0..1264i32 {
+            let px = frame[(y * 1264 + x) as usize];
+            if x >= x0 && x < x1 && y >= y0 && y < y1 {
+                if px != 0 { inside += 1; }
+            } else {
+                assert_eq!(px, 0, "panel-local fractal spilled at ({x},{y})");
+            }
+        }
+    }
+    assert!(inside > 50, "clipped fractal drew nothing inside: {inside}");
+    assert_eq!(frame.len(), width * 684);
 }
 
 #[test]

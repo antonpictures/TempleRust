@@ -140,7 +140,11 @@ fn god_bits_ins(num_bits: usize, n: u64) {
     }
 }
 
-fn god_tick() {
+/// Fold one nibble of hardware time into the God-RNG FIFO (TempleOS
+/// HolySpirit `GodBitsIns(rdtsc >> GOD_BAD_BITS)`). Called by Babel while
+/// the continuous Bible-word layer is living; `god ins` can still inject
+/// reproducible entropy explicitly.
+pub fn god_tick() {
     god_bits_ins(4, llama::rdtsc() >> GOD_BAD_BITS);
 }
 
@@ -165,6 +169,9 @@ fn god_fold() -> u64 {
 /// Public view of the folded god bits: deterministic per boot, different
 /// each boot. Used to seed the poker deck (same seed -> same deck).
 pub fn god_seed() -> u64 { god_fold() }
+
+/// Public god word by index (wraps): the babel strip ticker reads these.
+pub fn god_word_at(i: usize) -> &'static str { WORDS[i % WORDS.len()] }
 
 /// GodWord(bits=17): bounded vocabulary index from the folded bits.
 fn god_word() -> usize {

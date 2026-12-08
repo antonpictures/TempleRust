@@ -85,7 +85,7 @@ struct Fly {
 }
 
 static mut F: Fly = Fly {
-    on: false,
+    on: true, // the fly lives from boot
     x: 400,
     y: 300,
     tx: 400,
@@ -517,42 +517,46 @@ fn wp_push(x: i32, y: i32) -> bool {
 }
 
 fn draw_fly_shape(x: i32, y: i32, wing: i32, c_body: u8, c_wing: u8, c_eye: u8) {
-    // body 7x5
-    let mut dy = -2i32;
-    while dy <= 2 {
-        let mut dx = -3i32;
-        while dx <= 3 {
+    // Body 13x9 at 2x: the old 7x5 fly was a 2px dot on a 1280-wide canvas,
+    // invisible unless you knew where to look. Erase uses the same shape
+    // extents (see erase_footprint bounds).
+    let mut dy = -4i32;
+    while dy <= 4 {
+        let mut dx = -6i32;
+        while dx <= 6 {
             console::plot((x + dx) as isize, (y + dy) as isize, c_body);
             dx += 1;
         }
         dy += 1;
     }
     // head
-    let mut dy2 = -2i32;
-    while dy2 <= 2 {
-        let mut dx2 = 4i32;
-        while dx2 <= 6 {
+    let mut dy2 = -4i32;
+    while dy2 <= 4 {
+        let mut dx2 = 7i32;
+        while dx2 <= 12 {
             console::plot((x + dx2) as isize, (y + dy2) as isize, c_body);
             dx2 += 1;
         }
         dy2 += 1;
     }
     // wings (big)
-    let wy = wing * 6;
+    let wy = wing * 12;
     let mut wy0 = 0i32;
     while wy0 != wy + wing {
-        let yy = y - 3 + wy0;
-        let mut dx = -2i32;
-        while dx <= 2 {
-            console::plot((x + dx - 2) as isize, yy as isize, c_wing);
-            console::plot((x + dx + 1) as isize, (y + 3 - wy0) as isize, c_wing);
+        let yy = y - 6 + wy0;
+        let mut dx = -4i32;
+        while dx <= 4 {
+            console::plot((x + dx - 4) as isize, yy as isize, c_wing);
+            console::plot((x + dx + 2) as isize, (y + 6 - wy0) as isize, c_wing);
             dx += 1;
         }
         wy0 += wing;
     }
     // eye
-    console::plot((x + 5) as isize, (y - 1) as isize, c_eye);
-    console::plot((x + 5) as isize, y as isize, c_eye);
+    console::plot((x + 10) as isize, (y - 2) as isize, c_eye);
+    console::plot((x + 10) as isize, (y - 1) as isize, c_eye);
+    console::plot((x + 10) as isize, y as isize, c_eye);
+    console::plot((x + 10) as isize, (y + 1) as isize, c_eye);
 }
 
 pub fn erase_footprint() {
@@ -561,10 +565,10 @@ pub fn erase_footprint() {
         // erase a bounding box around last fly
         let x = F.last_x;
         let y = F.last_y;
-        let mut dy = -10i32;
-        while dy <= 10 {
-            let mut dx = -8i32;
-            while dx <= 10 {
+        let mut dy = -18i32;
+        while dy <= 18 {
+            let mut dx = -14i32;
+            while dx <= 16 {
                 console::plot((x + dx) as isize, (y + dy) as isize, 0);
                 dx += 1;
             }

@@ -626,23 +626,72 @@ pub fn legend_compact(p: &Poker) -> &'static str {
     }
 }
 
+/// Render just the five cards. `frame=0` preserves the original static
+/// output; positive frames add a per-card moving scanline + shimmer inside
+/// each card. Rank/suit, holds, winning, phase and card state are unchanged.
+/// Rank/suit glyphs are drawn after shimmer so animation never hides them.
+pub fn render_cards(p: &Poker, c: &mut impl PokerCanvas, compact: bool, frame: u32) {
+    let (cw, chh, cy, x0, gap) = if compact {
+        (COMPACT_CARD_W, COMPACT_CARD_H, COMPACT_CARD_Y, COMPACT_CARD_X0, COMPACT_CARD_GAP)
+    } else {
+        (CARD_W, CARD_H, CARD_Y, CARD_X0, CARD_GAP)
+    };
+    let card_x = |i: usize| x0 + i as i32 * (cw + gap);
+    let shimmer_col = |i: usize| if (frame as usize + i) % 2 == 0 { 15 } else { 8 };
+
+    if p.phase == Phase::Betting {
+        // Nothing was dealt: the hand array is the 2S placeholder. Show five
+        // card backs instead of fake cards.
+        let inset = if compact { 6 } else { 8 };
+        for i in 0..N_CARDS {
+            let x = card_x(i);
+            c.fill(x - 1, cy - 1, cw + 2, chh + 2, 0);
+            c.rect(x, cy, cw, chh, 9);
+            c.rect(x + inset, cy + inset, cw - 2 * inset, chh - 2 * inset, 1);
+            if frame > 0 && cw - 2 * inset - 2 > 0 {
+                let room = (chh - 2 * inset - 2).max(1);
+                let scan = inset + 1 + (frame as i32 + i as i32 * 7).rem_euclid(room);
+                c.fill(x + inset + 1, cy + scan, cw - 2 * inset - 2, 1, shimmer_col(i));
+            }
+        }
+    } else {
+        let (rank_dy, suit_dy) = if compact { (18, 54) } else { (30, 80) };
+        for i in 0..N_CARDS {
+            let x = card_x(i);
+            let card = p.hand[i];
+            // Half the deck is red (hearts and diamonds): the outline carries the
+            // suit colour, except when held (YELLOW) or winning (LIGHT_GREEN)
+            // must stand out. Rank and suit glyphs use the same suit colour.
+            let suit_col = if card.is_red() { 12 } else { 7 };
+            let outline = if p.winning[i] { 10 } else if p.held[i] { 14 } else { suit_col };
+            c.fill(x - 1, cy - 1, cw + 2, chh + 2, 0);
+            c.rect(x, cy, cw, chh, outline);
+            if frame > 0 && cw > 4 {
+                let room = (chh - 4).max(1);
+                let scan = 1 + (frame as i32 + i as i32 * 7).rem_euclid(room);
+                c.fill(x + 1, cy + scan, cw - 2, 1, shimmer_col(i));
+            }
+            let r = [card.rank_char()];
+            let s = [card.suit_char()];
+            if let Ok(t) = core::str::from_utf8(&r) { c.text(x + cw / 2 - 8, cy + rank_dy, t, suit_col); }
+            if let Ok(t) = core::str::from_utf8(&s) { c.text(x + cw / 2 - 8, cy + suit_dy, t, suit_col); }
+        }
+    }
+}
+
 /// Draw the whole poker body. `compact` is the BODY_ALL centre-panel layout
 /// (64x96 cards at y400 inside x432..840); otherwise the full table.
 /// Card outline: held = YELLOW, winning = LIGHT_GREEN, else the suit colour
 /// (red suits LIGHT_RED, black LIGHT_GRAY); glyphs use the same suit colour.
 /// Each element fills only its own region first.
 pub fn render_layout(p: &Poker, c: &mut impl PokerCanvas, compact: bool) {
-    let (cw, chh, cy, x0, gap) = if compact {
-        (COMPACT_CARD_W, COMPACT_CARD_H, COMPACT_CARD_Y, COMPACT_CARD_X0, COMPACT_CARD_GAP)
-    } else {
-        (CARD_W, CARD_H, CARD_Y, CARD_X0, CARD_GAP)
-    };
     let left = if compact { CENTER_X0 + 8 } else { 24 };
-    let card_x = |i: usize| x0 + i as i32 * (cw + gap);
 
     // Info row.
     if compact {
-        c.fill(CENTER_X0, BAND_Y0, CENTER_W, BAND_Y1 - BAND_Y0, 0);
+        // No panel fill: in babel mode the fractal and drawing underneath
+        // must stay visible. Only each element's own line/cell is filled
+        // before it redraws, so old glyphs never ghost.
         let mut b = [0u8; 48];
         let mut n = 0usize;
         push_str(&mut b, &mut n, "CR ");
@@ -657,37 +706,13 @@ pub fn render_layout(p: &Poker, c: &mut impl PokerCanvas, compact: bool) {
         c.text(24, STATUS_Y, info_line(p).as_str(), if p.win > 0 { 10 } else { 14 });
     }
 
+    render_cards(p, c, compact, 0);
     if p.phase == Phase::Betting {
-        // Nothing was dealt: the hand array is the 2S placeholder. Show five
-        // card backs and the only useful prompt instead of fake cards.
-        let inset = if compact { 6 } else { 8 };
-        for i in 0..N_CARDS {
-            let x = card_x(i);
-            c.fill(x - 1, cy - 1, cw + 2, chh + 2, 0);
-            c.rect(x, cy, cw, chh, 9);
-            c.rect(x + inset, cy + inset, cw - 2 * inset, chh - 2 * inset, 1);
-        }
+        // Bible table + title inside the poker panel (rewritten by Babel).
         let pd_x = if compact { CENTER_X0 + CENTER_W / 2 - 80 } else { 552 };
-        let pd_y = if compact { cy + 40 } else { cy + 62 };
-        c.fill(pd_x - 8, pd_y - 8, 176, 20, 0);
-        c.text(pd_x, pd_y, "PRESS DEAL", 15);
-    } else {
-        let (rank_dy, suit_dy) = if compact { (18, 54) } else { (30, 80) };
-        for i in 0..N_CARDS {
-            let x = card_x(i);
-            let card = p.hand[i];
-            // Half the deck is red (hearts and diamonds): the outline carries the
-            // suit colour, except when held (YELLOW) or winning (LIGHT_GREEN)
-            // must stand out. Rank and suit glyphs use the same suit colour.
-            let suit_col = if card.is_red() { 12 } else { 7 };
-            let outline = if p.winning[i] { 10 } else if p.held[i] { 14 } else { suit_col };
-            c.fill(x - 1, cy - 1, cw + 2, chh + 2, 0);
-            c.rect(x, cy, cw, chh, outline);
-            let r = [card.rank_char()];
-            let s = [card.suit_char()];
-            if let Ok(t) = core::str::from_utf8(&r) { c.text(x + cw / 2 - 8, cy + rank_dy, t, suit_col); }
-            if let Ok(t) = core::str::from_utf8(&s) { c.text(x + cw / 2 - 8, cy + suit_dy, t, suit_col); }
-        }
+        let pd_y = if compact { COMPACT_CARD_Y + 40 } else { CARD_Y + 62 };
+        c.fill(pd_x - 8, pd_y - 8, 240, 20, 0);
+        c.text(pd_x, pd_y, "TOWER OF BABEL", 15);
     }
 
     if !compact {

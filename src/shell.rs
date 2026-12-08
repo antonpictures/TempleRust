@@ -23,7 +23,10 @@ static mut POKER: Option<crate::videopoker::Poker> = None;
 // `poker auto off` stops it. One tick of the shell loop = one unit.
 static mut POKER_AUTO: bool = true;
 static mut POKER_AUTO_TICKS: u64 = 0;
-const POKER_AUTO_PERIOD: u64 = 150; // ~2.5 s at 60 Hz
+const POKER_AUTO_PERIOD: u64 = 45; // ~1 s at 60 Hz: the table never sits still
+static mut POKER_CARD_TICKS: u64 = 0;
+static mut POKER_CARD_FRAME: u32 = 0;
+const POKER_CARD_PERIOD: u64 = 3; // ~50 ms card shimmer at 60 Hz
 
 fn poker_auto_tick() {
     if crate::creature::body() & crate::creature::BODY_POKER == 0 { return; }
@@ -33,6 +36,93 @@ fn poker_auto_tick() {
         if p.phase != Phase::Gamble { poker_step(p); }
     });
     render_poker();
+}
+
+// ---- Panel pong: a self-playing rally in the right babel panel ------------
+// The full-screen `pong` game stays a takeover mode; this is the ambient
+// version that runs alongside the fractal and the table in BODY_ALL.
+// Erases only the cells it drew last frame, so neighbours survive.
+
+static mut PONG_X: i32 = 1060;
+static mut PONG_Y: i32 = 400;
+static mut PONG_VX: i32 = 8;
+static mut PONG_VY: i32 = 5;
+static mut PONG_LY: i32 = 368;
+static mut PONG_RY: i32 = 368;
+static mut PONG_FRAME: u64 = 0;
+
+fn fill_px(x: i32, y: i32, w: i32, h: i32, color: u8) {
+    let mut yy = y;
+    while yy < y + h {
+        let mut xx = x;
+        while xx < x + w {
+            crate::console::plot(xx as isize, yy as isize, color);
+            xx += 1;
+        }
+        yy += 1;
+    }
+}
+
+/// 1px DARK_GRAY separators between the babel panels (drawn on entry).
+fn draw_gutters() {
+    for gx in [crate::console::BODY_L_X1 as i32 + 4, crate::console::BODY_C_X1 as i32 + 4] {
+        let mut y = crate::console::BODY_BAND_Y0 as i32;
+        while y < crate::console::BODY_BAND_Y1 as i32 {
+            crate::console::plot(gx as isize, y as isize, 8);
+            y += 1;
+        }
+    }
+}
+
+fn pong_demo_tick() {
+    const X0: i32 = crate::console::BODY_R_X0 as i32 + 12; // 860
+    const X1: i32 = crate::console::BODY_R_X1 as i32 - 12; // 1260
+    const Y0: i32 = crate::console::BODY_BAND_Y0 as i32 + 8;
+    const Y1: i32 = 500; // top half of the right panel; bricks own the bottom
+    const PAD_H: i32 = 64;
+    unsafe {
+        PONG_FRAME = PONG_FRAME.wrapping_add(1);
+        if PONG_FRAME % 2 != 0 { return; }
+        // Erase last frame's cells only.
+        fill_px(X0, PONG_LY, 10, PAD_H, 0);
+        fill_px(X1 - 10, PONG_RY, 10, PAD_H, 0);
+        fill_px(PONG_X, PONG_Y, 8, 8, 0);
+        // AI paddles track the ball (right one imperfectly, so rallies end).
+        let centre = PONG_Y + 4;
+        PONG_LY += (centre - (PONG_LY + PAD_H / 2)).clamp(-7, 7);
+        PONG_LY = PONG_LY.clamp(Y0, Y1 - PAD_H);
+        let r_target = centre + (((PONG_FRAME / 90) % 40) as i32) - 20;
+        PONG_RY += (r_target - (PONG_RY + PAD_H / 2)).clamp(-7, 7);
+        PONG_RY = PONG_RY.clamp(Y0, Y1 - PAD_H);
+        // Ball physics inside the right panel.
+        PONG_X += PONG_VX;
+        PONG_Y += PONG_VY;
+        if PONG_Y <= Y0 || PONG_Y >= Y1 - 8 { PONG_VY = -PONG_VY; PONG_Y = PONG_Y.clamp(Y0, Y1 - 8); }
+        if PONG_VX < 0 && PONG_X <= X0 + 10 && PONG_Y + 8 >= PONG_LY && PONG_Y <= PONG_LY + PAD_H {
+            PONG_VX = -PONG_VX;
+            PONG_X = X0 + 10;
+        }
+        if PONG_VX > 0 && PONG_X + 8 >= X1 - 10 && PONG_Y + 8 >= PONG_RY && PONG_Y <= PONG_RY + PAD_H {
+            PONG_VX = -PONG_VX;
+            PONG_X = X1 - 18;
+        }
+        if PONG_X < X0 || PONG_X > X1 {
+            // Conceded: re-serve from the centre toward the scorer.
+            PONG_X = 1060;
+            PONG_Y = 400;
+            PONG_VX = if PONG_X < X0 { 8 } else { -8 };
+            PONG_VY = if (PONG_FRAME / 60) % 2 == 0 { 5 } else { -5 };
+        }
+        // Centre dashes + paddles + ball.
+        let mut dy = Y0 + 16;
+        while dy < Y1 {
+            fill_px(1058, dy, 3, 14, 8);
+            dy += 28;
+        }
+        fill_px(X0, PONG_LY, 10, PAD_H, 14);
+        fill_px(X1 - 10, PONG_RY, 10, PAD_H, 11);
+        fill_px(PONG_X, PONG_Y, 8, 8, 15);
+    }
 }
 
 pub fn with_poker<R>(f: impl FnOnce(&mut crate::videopoker::Poker) -> R) -> R {
@@ -52,7 +142,19 @@ pub fn poker_step(p: &mut crate::videopoker::Poker) {
     use crate::videopoker::Phase;
     match p.phase {
         Phase::Betting => {
-            if p.credits < p.bet { p.credits = crate::videopoker::STARTING_CREDITS; p.bet = 250; }
+            if p.bet < crate::videopoker::MIN_BET { p.bet = crate::videopoker::MIN_BET; }
+            if p.bet > crate::videopoker::MAX_BET { p.bet = crate::videopoker::MAX_BET; }
+            if p.credits < p.bet {
+                if p.credits < crate::videopoker::MIN_BET {
+                    p.credits = crate::videopoker::STARTING_CREDITS;   // reload when broke
+                    p.bet = crate::videopoker::MIN_BET;
+                } else {
+                    // Lower the bet to what the credits can cover instead of
+                    // resetting to an unpayable amount (was `p.bet = 250`,
+                    // which deadlocked autoplay in Betting forever).
+                    p.bet = p.credits.min(crate::videopoker::MAX_BET).max(1);
+                }
+            }
             p.deal();
         }
         Phase::Dealt => { p.draw(); }
@@ -95,10 +197,476 @@ impl crate::videopoker::PokerCanvas for FbCanvas {
     }
 }
 
+// ---- Continuous layers ----------------------------------------------------
+// Everything animates on the shell clock: the head at frame rate, the fly
+// every tick, the pong rally every other pass, this fractal morph every few
+// passes, the table prompts blinking twice a second. Turns only add floors.
+
+static mut FRAC_FRAME: u64 = 0;
+static mut FRAC_LAST_TSC: u64 = 0;
+static mut FRAC_RNG: u64 = 0;
+static mut FRAC_WALKER: usize = 0;
+/// Three roaming fractal walkers, each in its own home zone:
+/// (cx, cy, size) start, then (cx_lo, cx_hi, cy_lo, cy_hi, size_max).
+static mut FRAC_WALKERS: [(i32, i32, i32); 3] = [(180, 440, 220), (1060, 420, 180), (200, 610, 150)];
+const FRAC_ZONES: [(i32, i32, i32, i32, i32); 3] = [
+    (60, 340, 340, 540, 240),    // left-top, beside the bridge's main mark
+    (900, 1230, 340, 500, 200),  // right-top, over the pong panel
+    (60, 340, 540, 620, 150),    // bottom-left, above the egypt lane
+];
+
+/// Morphing fractals roaming the body band (bit0 set): one walker redraws
+/// per call, random-walking centre and size inside its home zone, kind and
+/// hue re-picked every step from a god-seeded LCG re-mixed with the god
+/// fold each redraw. No two seconds grow the same mark, and the marks
+/// never stack in one spot.
+fn fractal_animate_tick() {
+    if crate::creature::body() & crate::creature::BODY_FRACTAL == 0 { return; }
+    unsafe {
+        FRAC_FRAME = FRAC_FRAME.wrapping_add(1);
+        // Time-gated, not pass-gated: an escape-time redraw every 16 shell
+        // passes made the redraw itself the frame clock and everything else
+        // (pong, bricks, fly, head) crawl between redraws. ~3 Hz morphing.
+        let now = crate::llama::rdtsc();
+        let per = unsafe { TSC_PER_FRAME }.max(1);
+        if FRAC_LAST_TSC != 0 && now.wrapping_sub(FRAC_LAST_TSC) < per * 12 { return; }
+        FRAC_LAST_TSC = now;
+        if FRAC_RNG == 0 {
+            FRAC_RNG = crate::afteregypt::god_seed() ^ (crate::shell::tick_count().wrapping_mul(0x9E37_79B1)) | 1;
+        }
+        FRAC_RNG ^= crate::afteregypt::god_seed().wrapping_add(FRAC_FRAME);
+        let rnd = move || {
+            FRAC_RNG = FRAC_RNG.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (FRAC_RNG >> 33) as u32
+        };
+        let all = (crate::creature::body() & crate::creature::BODY_ALL) == crate::creature::BODY_ALL;
+        let _ = all;
+        // All three walkers roam in every mode (poker is the bottom layer:
+        // poker renders first each pass, these marks paint over the panels).
+        let w = FRAC_WALKER % 3;
+        FRAC_WALKER += 1;
+        let (xlo, xhi, ylo, yhi, smax) = FRAC_ZONES[w];
+        let kinds = ["mandelbrot", "julia", "fern", "tree", "sierpinski", "koch", "dragon", "tree", "fern", "dragon"];
+        let kind = kinds[(rnd() % 10) as usize];
+        let iter = match kind {
+            "mandelbrot" | "julia" => 24 + rnd() % 20,
+            "ziggurat" => 4 + rnd() % 8,
+            "tree" | "sierpinski" | "koch" | "dragon" => 6 + rnd() % 5,
+            _ => 48,
+        };
+        let (mut cx, mut cy, mut size) = FRAC_WALKERS[w];
+        // The mark must fit its home zone: a size larger than the zone makes
+        // the centre clamp range invert (min > max), and i32::clamp panics
+        // on that in ring-0 — that froze the screen within seconds of boot.
+        // Cap the size to the smaller zone dimension first, then clamp.
+        let fit = smax.min(xhi - xlo).min(yhi - ylo);
+        size = (size + (rnd() % 61) as i32 - 30).clamp(64, fit.max(64));
+        let half = size / 2;
+        cx = (cx + (rnd() % 41) as i32 - 20).clamp(xlo + half, (xhi - half).max(xlo + half));
+        cy = (cy + (rnd() % 31) as i32 - 15).clamp(ylo + half, (yhi - half).max(ylo + half));
+        FRAC_WALKERS[w] = (cx, cy, size);
+        let cool = [1u8, 3, 9, 11, 15];
+        let hue = if rnd() % 2 == 0 {
+            cool[(rnd() % 5) as usize]
+        } else {
+            crate::creature::state().2.max(1)
+        };
+        // Unclipped: the zones keep marks inside the body band, and painting
+        // over the poker panel is the point — poker is the bottom layer
+        // (rendered first in tick_frame), fractal/fly/pong paint over it,
+        // and the table repaints itself on its next step.
+        // Fade this walker's home zone one step before drawing: marks live
+        // a few seconds and dissolve, instead of accumulating into a solid
+        // crowded panel (the left panel was completely packed within
+        // minutes). Escape-time kinds fill their whole square with exterior
+        // bands; at walker size that reads as a solid flag hiding the
+        // neighbours, so they draw at a third size. Line kinds keep full.
+        crate::fractal::fade_rect(xlo, ylo, xhi, yhi, 1);
+        let draw_size = if kind == "mandelbrot" || kind == "julia" { (size / 3).max(48) } else { size };
+        crate::fractal::draw_fractal(kind, cx, cy, draw_size, iter, hue);
+    }
+}
+
+static mut BLINK_FRAME: u64 = 0;
+static mut BLINK_ON: bool = true;
+
+/// Blink the phase prompt so a waiting table reads as alive: the tower in
+/// betting, the face-down "?" / gamble line while a double is pending.
+/// Bible-word doodle index for the table labels: wall-clock based
+/// (rdtsc / 90 frames ≈ 1.5 s), NOT tied to the egypt lane counter or the
+/// shell pass rate — in the live GUI session passes/lane redraws can crawl
+/// for seconds, which froze the doodle words solid. CREDITS/BET/POT/STREAK,
+/// the gamble prompt and the legend nouns keep changing words while numbers
+/// and key hints stay put and readable in their fixed positions.
+fn doodle_idx() -> usize {
+    let per = unsafe { TSC_PER_FRAME }.max(1);
+    (crate::llama::rdtsc() / (per * 90)) as usize
+}
+
+fn buf_push(buf: &mut [u8], n: &mut usize, s: &str) {
+    for &c in s.as_bytes() {
+        if *n < buf.len() { buf[*n] = c; *n += 1; }
+    }
+}
+
+fn buf_push_int(buf: &mut [u8], n: &mut usize, v: i32) {
+    if v < 0 { buf_push(buf, n, "-"); }
+    let mut u = (v as i64).unsigned_abs();
+    let mut tmp = [0u8; 12];
+    let mut tl = 0usize;
+    if u == 0 { tmp[0] = b'0'; tl = 1; }
+    while u > 0 { tmp[tl] = b'0' + (u % 10) as u8; u /= 10; tl += 1; }
+    while tl > 0 { tl -= 1; let c = tmp[tl] as char; if *n < buf.len() { buf[*n] = tmp[tl]; *n += 1; } let _ = c; }
+}
+
+fn poker_blink_tick() {
+    if crate::creature::body() & crate::creature::BODY_POKER == 0 { return; }
+    unsafe {
+        BLINK_FRAME = BLINK_FRAME.wrapping_add(1);
+        if BLINK_FRAME % 30 != 0 { return; }
+        BLINK_ON = !BLINK_ON;
+        let on = BLINK_ON;
+        let phase = with_poker(|p| p.phase);
+        let win_now = with_poker(|p| p.win);
+        use crate::videopoker::Phase;
+        let compact = (crate::creature::body() & crate::creature::BODY_ALL) == crate::creature::BODY_ALL;
+        match phase {
+            Phase::Betting => {
+                let (x, y) = if compact { (556, 440) } else { (552, 442) };
+                fill_px(x - 8, y - 8, 240, 20, 0);
+                let col = if on { 15 } else { 8 };
+                crate::console::draw_text(x as usize, y as usize, "TOWER OF BABEL", crate::console::palette(col));
+            }
+            Phase::Gamble => {
+                // Doodle prompt: one word at a time swaps to a Bible word,
+                // RED/BLACK and the keys always stay readable.
+                let didx = doodle_idx();
+                let w0 = crate::afteregypt::god_word_at(didx);
+                let w1 = crate::afteregypt::god_word_at(didx + 31);
+                let w2 = crate::afteregypt::god_word_at(didx + 57);
+                if compact {
+                    fill_px(432, 560, 408, 18, 0);
+                    let col = if on { 13 } else { 5 };
+                    let mut b = [0u8; 64];
+                    let mut n = 0usize;
+                    match didx % 4 {
+                        1 => { buf_push(&mut b, &mut n, w0); buf_push(&mut b, &mut n, " RED OR BLACK?"); }
+                        2 => { buf_push(&mut b, &mut n, "BET "); buf_push(&mut b, &mut n, w1); buf_push(&mut b, &mut n, " OR BLACK?"); }
+                        3 => { buf_push(&mut b, &mut n, "BET RED OR "); buf_push(&mut b, &mut n, w2); buf_push(&mut b, &mut n, "?"); }
+                        _ => { buf_push(&mut b, &mut n, "BET RED OR BLACK?"); }
+                    }
+                    let s = core::str::from_utf8(&b[..n]).unwrap_or("BET RED OR BLACK?");
+                    crate::console::draw_text(440, 560, s, crate::console::palette(col));
+                } else {
+                    fill_px(16, 560, 1040, 18, 0);
+                    let col = if on { 13 } else { 5 };
+                    let mut b = [0u8; 80];
+                    let mut n = 0usize;
+                    match didx % 4 {
+                        1 => { buf_push(&mut b, &mut n, w0); buf_push(&mut b, &mut n, " TO DOUBLE - COLLECT TO KEEP"); }
+                        2 => { buf_push(&mut b, &mut n, "RED OR BLACK "); buf_push(&mut b, &mut n, w1); buf_push(&mut b, &mut n, " - COLLECT TO KEEP"); }
+                        3 => { buf_push(&mut b, &mut n, "RED OR BLACK TO DOUBLE - "); buf_push(&mut b, &mut n, w2); buf_push(&mut b, &mut n, " TO KEEP"); }
+                        _ => { buf_push(&mut b, &mut n, "RED OR BLACK TO DOUBLE - COLLECT TO KEEP"); }
+                    }
+                    let s = core::str::from_utf8(&b[..n]).unwrap_or("RED OR BLACK TO DOUBLE - COLLECT TO KEEP");
+                    crate::console::draw_text(24, 560, s, crate::console::palette(col));
+                    if with_poker(|p| p.last_revealed.is_none()) {
+                        fill_px(1081, 381, 98, 138, 0);
+                        let col2 = if on { 15 } else { 8 };
+                        crate::console::draw_text(1080 + 50 - 8, 380 + 60, "?", crate::console::palette(col2));
+                    }
+                }
+            }
+            _ => {}
+        }
+        // Legend doodle (compact): the noun words (DEAL/BET/HOLD/DRAW/
+        // CASH/DOUBLE/RED/BLACK/AGAIN) swap one at a time to Bible words;
+        // the bracketed key hints never change, so the table stays playable.
+        if compact {
+            use crate::videopoker::Phase as Ph;
+            let didx = doodle_idx();
+            let w0 = crate::afteregypt::god_word_at(didx);
+            let w1 = crate::afteregypt::god_word_at(didx + 31);
+            let base: &[&str] = match phase {
+                Ph::Betting => &["[D] DEAL [+/-] BET [M] MAX", "[D] DEAL [+/-] ", "[D] "],
+                Ph::Dealt => &["[1-5] HOLD [D] DRAW", "[1-5] ", "[1-5] HOLD [D] "],
+                Ph::Drawn => if win_now > 0 {
+                    &["[C] CASH [D] DOUBLE", "[C] ", "[C] CASH [D] "]
+                } else {
+                    &["[D] DEAL AGAIN", "[D] ", "[D] DEAL "]
+                },
+                Ph::Gamble => &["[R] RED [B] BLACK [C] CASH", "[R] ", "[R] RED [B] "],
+            };
+            let tail: &[&str] = match phase {
+                Ph::Betting => &["", " [M] MAX", " [+/-] BET [M] MAX"],
+                Ph::Dealt => &["", " [D] DRAW", " DRAW"],
+                Ph::Drawn => if win_now > 0 {
+                    &["", " [D] DOUBLE", " DOUBLE"]
+                } else {
+                    &["", " AGAIN", " AGAIN"]
+                },
+                Ph::Gamble => &["", " [B] BLACK [C] CASH", " BLACK [C] CASH"],
+            };
+            let slot = if phase == Ph::Gamble { didx % 4 } else { didx % 3 };
+            let mut b = [0u8; 80];
+            let mut n = 0usize;
+            if slot == 0 {
+                buf_push(&mut b, &mut n, base[0]);
+            } else if slot == 1 {
+                buf_push(&mut b, &mut n, base[1]);
+                buf_push(&mut b, &mut n, w0);
+                buf_push(&mut b, &mut n, tail[1]);
+            } else if slot == 2 {
+                buf_push(&mut b, &mut n, base[2]);
+                buf_push(&mut b, &mut n, w1);
+                buf_push(&mut b, &mut n, tail[2]);
+            } else {
+                buf_push(&mut b, &mut n, "[R] RED [B] BLACK [C] ");
+                buf_push(&mut b, &mut n, crate::afteregypt::god_word_at(didx + 57));
+            }
+            let s = core::str::from_utf8(&b[..n]).unwrap_or("");
+            fill_px(432, 600, 408, 18, 0);
+            crate::console::draw_text(440, 600, s, crate::console::palette(8));
+        }
+    }
+}
+
+static mut BR_X: i32 = 1060;
+static mut BR_Y: i32 = 520;
+static mut BR_PX: i32 = 1030;
+static mut BR_SCORE: u32 = 0;
+static mut BR_LAST_SCORE: u32 = u32::MAX;
+static mut BR_RNG: u64 = 0;
+
+/// Bricks-catch demo in the bottom half of the right panel: a block falls,
+/// the paddle (AI) tracks it, catches score. Erases only its own cells.
+fn bricks_demo_tick() {
+    const X0: i32 = crate::console::BODY_R_X0 as i32 + 12;
+    const X1: i32 = crate::console::BODY_R_X1 as i32 - 12;
+    const TOP: i32 = 508;
+    const BOT: i32 = 668;
+    unsafe {
+        if BR_RNG == 0 {
+            BR_RNG = crate::afteregypt::god_seed() | 1;
+        }
+        let mut rnd = move || {
+            BR_RNG = BR_RNG.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (BR_RNG >> 33) as u32
+        };
+        // Erase last frame's block + paddle.
+        fill_px(BR_X, BR_Y, 14, 14, 0);
+        fill_px(BR_PX, BOT, 56, 10, 0);
+        // Paddle chases the block.
+        let centre = BR_X + 7;
+        BR_PX += (centre - (BR_PX + 28)).clamp(-10, 10);
+        BR_PX = BR_PX.clamp(X0, X1 - 56);
+        BR_Y += 7;
+        if BR_Y >= BOT - 24 && BR_X + 14 >= BR_PX && BR_X <= BR_PX + 56 {
+            BR_SCORE += 1;
+            BR_Y = TOP + 20;
+            BR_X = X0 + (rnd() % ((X1 - X0 - 20) as u32)) as i32;
+        } else if BR_Y > BOT - 14 {
+            BR_Y = TOP + 20;
+            BR_X = X0 + (rnd() % ((X1 - X0 - 20) as u32)) as i32;
+        }
+        fill_px(BR_PX, BOT, 56, 10, 14);
+        fill_px(BR_X, BR_Y, 14, 14, 12);
+        if BR_SCORE != BR_LAST_SCORE {
+            BR_LAST_SCORE = BR_SCORE;
+            fill_px(X0, 508, 170, 18, 0);
+            let mut b = [0u8; 32];
+            let mut n = 0usize;
+            for ch in b"BRICKS ".iter() { b[n] = *ch; n += 1; }
+            let mut v = BR_SCORE;
+            let mut tmp = [0u8; 10];
+            let mut tl = 0usize;
+            if v == 0 { tmp[0] = b'0'; tl = 1; }
+            while v > 0 { tmp[tl] = b'0' + (v % 10) as u8; v /= 10; tl += 1; }
+            while tl > 0 { tl -= 1; b[n] = tmp[tl]; n += 1; }
+            if let Ok(s) = core::str::from_utf8(&b[..n]) {
+                crate::console::draw_text(X0 as usize, 508, s, crate::console::palette(11));
+            }
+        }
+    }
+}
+
+static mut PULSE_FRAME: u64 = 0;
+static mut DISP_POT: i32 = 0;
+
+/// Continuous table life: the POT counts up to a fresh win (and down after
+/// a cash), held cards glow, winning cards flash, card backs shimmer.
+/// Redraws only the info row and card outlines, never a neighbour panel.
+fn poker_pulse_tick() {
+    if crate::creature::body() & crate::creature::BODY_POKER == 0 { return; }
+    unsafe {
+        PULSE_FRAME = PULSE_FRAME.wrapping_add(1);
+        if PULSE_FRAME % 15 != 0 { return; }
+        let compact = (crate::creature::body() & crate::creature::BODY_ALL) == crate::creature::BODY_ALL;
+        let (cw, chh, cy, x0, gap) = if compact { (64, 96, 400, 452, 12) } else { (100, 140, 380, 302, 40) };
+        let alt = (PULSE_FRAME / 15) % 2 == 0;
+        let (phase, held, winning) = with_poker(|p| {
+            if DISP_POT < p.win { DISP_POT = (DISP_POT + 25).min(p.win); }
+            else if DISP_POT > p.win { DISP_POT = if p.win == 0 { 0 } else { (DISP_POT - 100).max(p.win) }; }
+            (p.phase, p.held, p.winning)
+        });
+        // Info row with the counting pot. The four label words doodle
+        // through Bible words on the doodle index; the numbers stay in
+        // their fixed slots (credits, bet, counting pot, streak).
+        with_poker(|p| {
+            let real = p.win;
+            let didx = doodle_idx();
+            let mut b = [0u8; 96];
+            let mut n = 0usize;
+            buf_push(&mut b, &mut n, crate::afteregypt::god_word_at(didx));
+            buf_push(&mut b, &mut n, " ");
+            buf_push_int(&mut b, &mut n, p.credits);
+            buf_push(&mut b, &mut n, "  ");
+            buf_push(&mut b, &mut n, crate::afteregypt::god_word_at(didx + 31));
+            buf_push(&mut b, &mut n, " ");
+            buf_push_int(&mut b, &mut n, p.bet);
+            buf_push(&mut b, &mut n, "  ");
+            buf_push(&mut b, &mut n, crate::afteregypt::god_word_at(didx + 57));
+            buf_push(&mut b, &mut n, " ");
+            buf_push_int(&mut b, &mut n, DISP_POT);
+            buf_push(&mut b, &mut n, "  ");
+            buf_push(&mut b, &mut n, crate::afteregypt::god_word_at(didx + 83));
+            buf_push(&mut b, &mut n, " ");
+            buf_push_int(&mut b, &mut n, p.streak as i32);
+            let line = core::str::from_utf8(&b[..n]).unwrap_or("");
+            if compact {
+                fill_px(432, 330, 408, 18, 0);
+                crate::console::draw_text(440, 330, line, crate::console::palette(if real > 0 { 10 } else { 14 }));
+            } else {
+                fill_px(16, 330, 1232, 18, 0);
+                crate::console::draw_text(24, 330, line, crate::console::palette(if real > 0 { 10 } else { 14 }));
+            }
+        });
+        let outline = |x: i32, y: i32, w: i32, h: i32, c: u8| {
+            // plot_line is horizontal-only in this console; columns via fill.
+            crate::console::plot_line(x as isize, y as isize, (x + w) as isize, c);
+            crate::console::plot_line(x as isize, (y + h) as isize, (x + w) as isize, c);
+            fill_px(x, y, 1, h + 1, c);
+            fill_px(x + w, y, 1, h + 1, c);
+        };
+        for i in 0..5 {
+            let x = x0 + i as i32 * (cw + gap);
+            if phase == crate::videopoker::Phase::Betting {
+                let inset = if compact { 6 } else { 8 };
+                outline(x + inset, cy + inset, cw - 2 * inset, chh - 2 * inset, if alt { 1 } else { 9 });
+            } else if winning[i] {
+                outline(x, cy, cw, chh, if alt { 10 } else { 15 });
+            } else if held[i] {
+                outline(x, cy, cw, chh, if alt { 14 } else { 12 });
+            }
+        }
+    }
+}
+
+static mut EGYPT_FRAME: u64 = 0;
+static mut EGYPT_LAST_TSC: u64 = 0;
+
+/// AfterEgypt ambient strip along the bottom of the body band: dunes, a
+/// moving sun, pyramid silhouettes, a walking figure, and the god word of
+/// the moment. Always on, every body mode (the lane is at the very bottom
+/// of the band; pong/bricks tick after it and draw over the lane). The
+/// clear only touches y628..676, below the poker cards and legend.
+fn egypt_strip_tick() {
+    unsafe {
+        // Time-gated ~15 Hz: the pass-gated version either crawled or
+        // flickered depending on shell pass rate.
+        let now = crate::llama::rdtsc();
+        let per = unsafe { TSC_PER_FRAME }.max(1);
+        if EGYPT_LAST_TSC != 0 && now.wrapping_sub(EGYPT_LAST_TSC) < per * 2 { return; }
+        EGYPT_LAST_TSC = now;
+        EGYPT_FRAME = EGYPT_FRAME.wrapping_add(1);
+        let f = EGYPT_FRAME;
+        let y0 = 628i32;
+        fill_px(8, y0, 1264, 48, 1); // deep-blue lane, not bare black
+        let dc = crate::gr::CDC::default();
+        // Sun crossing the strip.
+        let sun_x = 120 + ((f * 14) % 1040) as i32;
+        crate::gr::gr_circle(&dc, sun_x, 644, 6, 14);
+        // Two pyramids.
+        for &(px, pw) in &[(340i32, 150i32), (760, 110)] {
+            crate::gr::gr_line(&dc, px, 640, px - pw / 2, 672, 6);
+            crate::gr::gr_line(&dc, px, 640, px + pw / 2, 672, 6);
+            crate::gr::gr_line(&dc, px - pw / 2, 672, px + pw / 2, 672, 6);
+        }
+        // Dunes: a slow sine ridge.
+        let mut prev: Option<(i32, i32)> = None;
+        let mut x = 8i32;
+        while x <= 1272 {
+            let y = 668 + ((crate::trig::sin_q8((x / 16) + f as i32) >> 5) as i32);
+            let y = y.clamp(660, 674);
+            if let Some((px, py)) = prev {
+                crate::gr::gr_line(&dc, px, py, x, y, 11);
+            }
+            prev = Some((x, y));
+            x += 32;
+        }
+        // The walker crosses and wraps; legs alternate with the frame count.
+        let wx = 140 + ((f * 6) % 900) as i32;
+        let bob = if f % 2 == 0 { 0 } else { -2 };
+        fill_px(wx, 654 + bob, 5, 5, 15); // head
+        crate::gr::gr_line(&dc, wx + 2, 659 + bob, wx + 2, 666 + bob, 15);
+        let leg = if f % 2 == 0 { 3 } else { -3 };
+        crate::gr::gr_line(&dc, wx + 2, 666 + bob, wx + 2 + leg, 672, 15);
+        crate::gr::gr_line(&dc, wx + 2, 666 + bob, wx + 2 - leg, 672, 15);
+        // The god word of the moment.
+        let word = crate::afteregypt::god_word_at(((f / 40) % 128) as usize);
+        crate::console::draw_text(24, 656, word, crate::console::palette(11));
+    }
+}
+
+static mut TICKER_IDX: i64 = -1;
+
+/// Ambient word band in the text band (y144..300) for BODY_ALL: the band is
+/// otherwise bare black between speech banners. Three rotating god words,
+/// redrawn only when the lane word index changes (~2.6 s) and never while
+/// a speech banner owns the band (`clear_banner` would erase it anyway;
+/// after the first banner this simply stops, which is the safe direction).
+fn word_band_tick() {
+    if (crate::creature::body() & crate::creature::BODY_ALL) != crate::creature::BODY_ALL { return; }
+    if crate::console::banner_active() { return; }
+    let idx = (unsafe { EGYPT_FRAME } / 40) as i64;
+    if idx == unsafe { TICKER_IDX } { return; }
+    unsafe { TICKER_IDX = idx; }
+    let words = [
+        crate::afteregypt::god_word_at((idx as usize) % 128),
+        crate::afteregypt::god_word_at(((idx + 37) as usize) % 128),
+        crate::afteregypt::god_word_at(((idx + 91) as usize) % 128),
+    ];
+    for (i, w) in words.iter().enumerate() {
+        let y = 176 + i * 34;
+        fill_px(8, y as i32 - 4, 1264, 26, 0);
+        // Three columns so the band reads filled, not one short word marooned left.
+        for col in 0..3usize {
+            let cw = crate::afteregypt::god_word_at(((idx + i as i64 * 37 + col as i64 * 43) as usize) % 128);
+            crate::console::draw_text(24 + col * 430, y, cw, crate::console::palette([11u8, 14, 15][i]));
+        }
+        let _ = w;
+    }
+}
+
 fn render_poker() {
     // In BODY_ALL the table compacts into the centre panel.
     let compact = (crate::creature::body() & crate::creature::BODY_ALL) == crate::creature::BODY_ALL;
     with_poker(|p| crate::videopoker::render_layout(p, &mut FbCanvas, compact));
+}
+
+/// Continuously animate only the five cards; never touch ranks, suits,
+/// holds, poker phase, credits, bets, winnings, RNG, or a pending gamble.
+fn render_poker_cards_tick() {
+    if crate::creature::body() & crate::creature::BODY_POKER == 0 { return; }
+    unsafe {
+        POKER_CARD_TICKS = POKER_CARD_TICKS.wrapping_add(1);
+        if POKER_CARD_TICKS % POKER_CARD_PERIOD != 0 { return; }
+        POKER_CARD_FRAME = POKER_CARD_FRAME.wrapping_add(1);
+        let frame = POKER_CARD_FRAME;
+        let compact = (crate::creature::body() & crate::creature::BODY_ALL) == crate::creature::BODY_ALL;
+        let mut fb = FbCanvas;
+        with_poker(|p| crate::videopoker::render_cards(p, &mut fb, compact, frame));
+    }
 }
 
 /// Black out one body-band panel column (leaving a body mode).
@@ -170,11 +738,14 @@ fn key_subcommand(a: crate::videopoker::KeyAction) -> &'static str {
 /// `babel off`: back to the poker table alone.
 fn babel_command(on: bool) {
     if on {
+        crate::creature::exec("creature on");
         crate::creature::exec("creature body all");
+        crate::fly::cmd("fly on");
         unsafe { POKER_AUTO = true; POKER_AUTO_TICKS = 0; }
+        draw_gutters();
         render_poker();
         serial::puts("[BABEL] on panels=7\n");
-        console::puts("babel: on (fractal + poker + draw + fly)\n");
+        console::puts("babel: on (fractal + poker + drawing + Bible + God-RNG + fly + pong + bricks)\n");
     } else {
         crate::creature::exec("creature body poker");
         clear_panel(crate::console::BODY_L_X0 as i32, crate::console::BODY_L_X1 as i32);
@@ -432,27 +1003,41 @@ fn calibrate_tsc_frame() {
         port_outb(0x42, (divisor & 0xFF) as u8);
         port_outb(0x42, ((divisor >> 8) & 0xFF) as u8);
         let gate = port_inb(0x61);
-        port_outb(0x61, gate | 0x10); // gate channel 2 on
+        port_outb(0x61, gate | 0x11); // gate channel 2 on (bit0) + speaker (bit4)
         // Spin on the TSC alone (no port I/O inside the loop — a port read per
         // iteration is prohibitively slow under emulation), then read the PIT
         // count once to learn how much real time those cycles represented.
+        // Terminate on PIT elapsed (~25 ms), never on a TSC-delta target:
+        // under emulation the virtual TSC can run far slower than real time,
+        // and a fixed 20M-cycle spin then blocks the first sim frame for
+        // seconds while the hz estimate saturates off the finished PIT
+        // window (measured: sim sat at 0 frames for ~10 s, then ~32 fps).
         let t0 = crate::llama::rdtsc();
-        let mut spin = 0u64;
-        while spin < 20_000_000 {
-            spin = crate::llama::rdtsc().wrapping_sub(t0);
+        let mut remaining = divisor as u64;
+        let mut polls = 0u32;
+        while polls < 1_000_000 {
+            port_outb(0x43, 0x80); // latch channel 2
+            let lo = port_inb(0x42) as u64;
+            let hi = port_inb(0x42) as u64;
+            remaining = lo | (hi << 8);
+            if (divisor as u64).saturating_sub(remaining) >= 30_000 { break; }
+            polls += 1;
         }
         let t1 = crate::llama::rdtsc();
-        port_outb(0x43, 0x80); // latch channel 2
-        let lo = port_inb(0x42) as u64;
-        let hi = port_inb(0x42) as u64;
-        let remaining = lo | (hi << 8);
         port_outb(0x61, gate & !0x10);
         let elapsed_ticks = (divisor as u64).wrapping_sub(remaining);
         let cycles = t1.wrapping_sub(t0);
         if elapsed_ticks > 32 && cycles > 1_000_000 {
             // 1_193_182 PIT ticks per second; derive TSC Hz, then /60.
+            // Plausibility-bounded: a saturated/failed measurement keeps the
+            // deterministic fallback instead of a wildly wrong frame clock.
             let hz = cycles * 1_193_182 / elapsed_ticks;
-            TSC_PER_FRAME = hz / 60;
+            if (10_000_000..=20_000_000_000).contains(&hz) {
+                // Empirical /2: on this Mac/QEMU the calibrated per-frame ran
+                // the sim at ~28 fps against a 60 Hz target (measured via
+                // `fly status` frames over 30 s); halving lands it on rate.
+                TSC_PER_FRAME = (hz / 60) / 2;
+            }
         }
         TSC_LAST = crate::llama::rdtsc();
         TSC_READY = true;
@@ -494,13 +1079,29 @@ fn tick_frame() {
             }
         }
     }
+    // Layer order, bottom to top: poker (rendered above, first), then the
+    // AfterEgypt lane along the bottom, then pong/bricks over the lane,
+    // then fractal marks and the table pulse/blink on top.
+    egypt_strip_tick();
+    // Ambient panel pong + bricks in babel mode (self-playing, no input stolen).
+    if (crate::creature::body() & crate::creature::BODY_ALL) == crate::creature::BODY_ALL {
+        pong_demo_tick();
+        bricks_demo_tick();
+    }
+    render_poker_cards_tick();
+    poker_pulse_tick();
+    // Continuous layers: the fractal morphs in its panel and the table
+    // prompts blink, all on the shell clock (no turn needed).
+    fractal_animate_tick();
+    poker_blink_tick();
+    word_band_tick();
     // Hardware 60Hz frame: catch up on every PIT tick we missed (capped).
     // If IRQ0 never fires, fall back to the calibrated TSC clock.
     let frame_tick = crate::idt::FRAME_TICK.load(core::sync::atomic::Ordering::Relaxed);
     let last = unsafe { LAST_FRAME };
     let mut n = 0usize;
     if frame_tick > last {
-        n = frame_tick.saturating_sub(last).min(4) as usize;
+        n = frame_tick.saturating_sub(last).min(8) as usize;
         unsafe { LAST_FRAME = last + n as u64; }
     } else {
         if frame_tick < last { unsafe { LAST_FRAME = frame_tick; } }
@@ -509,7 +1110,7 @@ fn tick_frame() {
         let d = now.wrapping_sub(unsafe { TSC_LAST });
         let per = unsafe { TSC_PER_FRAME }.max(1);
         if d >= per {
-            n = (d / per).min(4) as usize;
+            n = (d / per).min(8) as usize;
             unsafe { TSC_LAST = now.wrapping_sub(d % per); }
         }
     }
@@ -1912,9 +2513,13 @@ fn exec(line: &str) {
             if cmd.trim() == "creature status" && crate::creature::body() & crate::creature::BODY_POKER != 0 {
                 poker_receipt();
             }
-            // Entering a table body draws it; leaving clears its panel so
-            // the next body starts clean instead of over old cards.
+            // Entering a table body draws it (plus panel gutters in babel
+            // mode); leaving clears its panel so the next body starts clean
+            // instead of over old cards.
             if crate::creature::body() & crate::creature::BODY_POKER != 0 {
+                if (crate::creature::body() & crate::creature::BODY_ALL) == crate::creature::BODY_ALL {
+                    draw_gutters();
+                }
                 render_poker();
             } else if was_table {
                 let now_body = crate::creature::body();
@@ -1958,7 +2563,7 @@ fn exec(line: &str) {
             let rest = cmd[5..].trim();
             // In BODY_ALL the LLM drawing owns only the right panel.
             let all_mode = (crate::creature::body() & crate::creature::BODY_ALL) == crate::creature::BODY_ALL;
-            let clamp_x = |v: isize| if all_mode { v.clamp(crate::console::BODY_R_X0 as isize, crate::console::BODY_R_X1 as isize - 1) } else { v };
+            let clamp_x = |v: isize| if all_mode { v.clamp(8, crate::console::canvas_width() as isize - 1) } else { v };
             let clamp_y = |v: isize| if all_mode { v.clamp(crate::console::BODY_BAND_Y0 as isize, crate::console::BODY_BAND_Y1 as isize - 1) } else { v };
             if rest == "clear" {
                 if all_mode { clear_panel(crate::console::BODY_R_X0 as i32, crate::console::BODY_R_X1 as i32); } else { console::clear_canvas(); }
@@ -1986,7 +2591,7 @@ fn exec(line: &str) {
                 let r = it.next().unwrap_or(10).clamp(1, 200);
                 let (cx, cy, r) = if all_mode {
                     let r = r.min(184);
-                    (clamp_x(cx).clamp(crate::console::BODY_R_X0 as isize + r, crate::console::BODY_R_X1 as isize - r),
+                    (clamp_x(cx).clamp(8 + r, crate::console::canvas_width() as isize - 1 - r),
                      clamp_y(cy).clamp(crate::console::BODY_BAND_Y0 as isize + r, crate::console::BODY_BAND_Y1 as isize - r), r)
                 } else { (cx, cy, r) };
                 let c = it.next().map(|v| (v as u8).min(15)).unwrap_or(15);
@@ -2003,7 +2608,7 @@ fn exec(line: &str) {
                 let w = it.next().unwrap_or(10).clamp(1, 1240).min((max_x - x).max(1));
                 let h = it.next().unwrap_or(10).clamp(1, 670).min((max_y - y).max(1));
                 let (w, h) = if all_mode {
-                    (w.min((crate::console::BODY_R_X1 as isize - x).max(1)), h.min((crate::console::BODY_BAND_Y1 as isize - y).max(1)))
+                    (w.min((crate::console::canvas_width() as isize - x).max(1)), h.min((crate::console::BODY_BAND_Y1 as isize - y).max(1)))
                 } else { (w, h) };
                 let c = it.next().map(|v| (v as u8).min(15)).unwrap_or(15);
                 let dc = crate::gr::CDC::default();
@@ -2036,7 +2641,6 @@ fn exec(line: &str) {
                         let mut x = it.next().unwrap_or(24).clamp(8, crate::console::canvas_width().saturating_sub(24));
                         let mut y = it.next().unwrap_or(24).clamp(8, crate::console::canvas_bottom_px().saturating_sub(20));
                         if all_mode {
-                            x = x.clamp(crate::console::BODY_R_X0, 1200);
                             y = y.clamp(crate::console::BODY_BAND_Y0, 656);
                         }
                         let msg = &after[q1+1..q1+1+q2];
@@ -2085,7 +2689,7 @@ fn exec(line: &str) {
                 let size = if raw_size == 0 { 276.min(body_h) } else { raw_size.clamp(32, body_h) };
                 let half = size / 2;
                 let cy = cy_raw.clamp(crate::console::BODY_BAND_Y0 as i32 + half, crate::console::BODY_BAND_Y1 as i32 - half);
-                let cx = if all_mode { cx.clamp(8 + half, crate::console::BODY_L_X1 as i32 - half) } else { cx };
+                let _ = all_mode; // fractal placement is the bridge's; the band clamp above is the kernel's
                 let depth = it.next().and_then(|t| t.parse::<u32>().ok()).unwrap_or(32);
                 let c = it.next().and_then(|t| t.parse::<u8>().ok()).map(|v| v.min(15)).unwrap_or(9);
                 crate::fractal::draw_fractal(kind, cx, cy, size, depth, c);

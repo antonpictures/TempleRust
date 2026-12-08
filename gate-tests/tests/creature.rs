@@ -165,6 +165,8 @@ fn different_kinds_render_different_scenes() {
     let mut hashes = Vec::new();
     for kind in ["face", "tunnel", "reef", "mandala"] {
         let _g = fresh(kind);
+        // Single-scene mode: BODY_ALL would cycle face for these 60 ticks.
+        creature::exec("creature body fractal");
         run(60);
         hashes.push(console::BLIT_HASH.load(Ordering::Relaxed));
     }
@@ -284,33 +286,25 @@ fn wander_stays_on_screen() {
 }
 
 #[test]
-fn body_all_renders_head_only() {
-    // Even with a full-screen scene kind, BODY_ALL renders only the face in
-    // the head band, so fractal/poker/draw layers below survive untouched.
-    let _g = fresh("reef");
-    assert!(creature::exec("creature body all"));
+fn body_all_scenes_stay_in_the_head_band() {
+    // In BODY_ALL the creature cycles face/tunnel/reef/mandala, but its
+    // blits are clipped to the head band (console y <= 144): the black
+    // backbuffer can never erase the fractal/poker/draw panels below.
+    let _g = fresh("face");
     assert_eq!(creature::body(), creature::BODY_ALL);
     console::BLIT_MAX_Y.store(0, Ordering::Relaxed);
-    run(120);
+    run(2400);
     let max_y = console::BLIT_MAX_Y.load(Ordering::Relaxed);
-    // The stub records framebuffer coords: creature canvas row r lands at
-    // console row r+8, so the head band (console y 8..136, text band from
-    // 144) allows blits down to 144. The face bottom is creature row 128
-    // (mouth at cy+43+7 with cy<=78), i.e. console 136.
-    assert!(max_y <= 144, "all-mode blits reached y={} (text band starts 144)", max_y);
+    assert!(max_y <= 144, "all-mode scene blits reached y={} (text band starts 144)", max_y);
     assert!(max_y > 0, "the head must still blit");
-    // Contrast: the same kind without ALL paints into the body band.
-    creature::exec("creature body fractal");
-    console::BLIT_MAX_Y.store(0, Ordering::Relaxed);
-    run(120);
-    assert!(console::BLIT_MAX_Y.load(Ordering::Relaxed) > 136, "reef scene should reach the body band");
+    assert_eq!(creature::body(), creature::BODY_ALL, "cycling must not change the body");
 }
 
 #[test]
-fn body_is_its_own_field_defaulting_to_poker() {
+fn body_is_its_own_field_defaulting_to_all() {
     let _g = fresh("face");
     // `fresh()` resets, so this is the true boot default.
-    assert_eq!(creature::body(), creature::BODY_POKER, "poker is the default body");
+    assert_eq!(creature::body(), creature::BODY_ALL, "everything is on by default");
     assert!(creature::exec("creature body fractal"));
     assert_eq!(creature::body(), creature::BODY_FRACTAL);
     assert!(creature::exec("creature body draw"));
@@ -417,12 +411,14 @@ fn motion_and_hear_steer_the_scenes() {
     // Tunnel speed follows room motion.
     let quiet = {
         let _g = fresh("tunnel");
+        creature::exec("creature body fractal");
         jit::SCRATCH2.store(0, Ordering::Relaxed);
         run(20);
         console::BLIT_HASH.load(Ordering::Relaxed)
     };
     let busy = {
         let _g = fresh("tunnel");
+        creature::exec("creature body fractal");
         jit::SCRATCH2.store(90, Ordering::Relaxed);
         run(20);
         console::BLIT_HASH.load(Ordering::Relaxed)
@@ -432,12 +428,14 @@ fn motion_and_hear_steer_the_scenes() {
     // Reef growth follows HEAR.
     let hush = {
         let _g = fresh("reef");
+        creature::exec("creature body fractal");
         jit::SCRATCH5.store(0, Ordering::Relaxed);
         run(30);
         console::BLIT_HASH.load(Ordering::Relaxed)
     };
     let loud = {
         let _g = fresh("reef");
+        creature::exec("creature body fractal");
         jit::SCRATCH5.store(90, Ordering::Relaxed);
         run(30);
         console::BLIT_HASH.load(Ordering::Relaxed)

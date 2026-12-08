@@ -52,6 +52,7 @@ mod fly;
 mod paint;
 mod creature;
 mod time_diag;
+mod templeos;
 
 use bootloader_api::config::{BootloaderConfig, Mapping};
 use bootloader_api::{entry_point, BootInfo};

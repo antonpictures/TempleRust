@@ -966,7 +966,15 @@ fn wav_duration_ms(wav: &[u8]) -> i64 {
 /// afplay needs exact u32s). None in test mode / on endpoint failure /
 /// invalid wav — callers fall back. Shared by speak() and the
 /// pre-synthesized back-channel cues.
+/// LFM3 TTS disabled by the owner (TEMPLE_TTS_MODEL=off, set by the
+/// launcher): speech falls back to the offline Samantha voice instead of
+/// loading lfm3-omni into Ollama. Unset = historical behaviour.
+fn tts_disabled() -> bool {
+    env::var("TEMPLE_TTS_MODEL").map(|v| v == "off").unwrap_or(false)
+}
+
 fn synth_speech_wav(text: &str) -> Option<Vec<u8>> {
+    if tts_disabled() { return None; }
     if env::var("TEMPLE_TEST_MODE").map(|v| v == "1").unwrap_or(false) { return None; }
     let spoken = naturalize(text);
     let payload = format!(r#"{{"model":"lfm3-omni:latest","input":{},"voice":"female-american-english"}}"#, json_quote(&spoken));
@@ -2035,7 +2043,7 @@ struct FractalState {
     phase: u32,
 }
 
-const FRACTAL_KINDS: [&str; 7] = ["mandelbrot", "julia", "fern", "tree", "sierpinski", "koch", "dragon"];
+const FRACTAL_KINDS: [&str; 8] = ["mandelbrot", "julia", "fern", "tree", "sierpinski", "koch", "dragon", "ziggurat"];
 
 /// Body band on the 1264x684 canvas (mirrors console::BODY_BAND_*): the
 /// fractal is the creature's body, below the text band, never the head.
@@ -2081,11 +2089,14 @@ fn fractal_hash(seed: u32, reply: &str) -> u32 {
 }
 
 fn evolve_fractal(st: &mut FractalState, reply: &str) {
-    st.seed = fractal_hash(st.seed, reply);
+    // Entropy from the wall clock, not just the reply: the same sentence
+    // must not regrow the sameMark every turn.
+    st.seed = fractal_hash(st.seed ^ (now_millis() as u32) ^ (st.turns.wrapping_mul(2654435761)), reply);
     st.turns += 1;
     st.phase = st.phase.wrapping_add(1);
     if st.turns % 6 == 0 {
-        st.kind = (st.kind + 1) % FRACTAL_KINDS.len();
+        let step = 1 + ((st.seed >> 19) % 3) as usize;
+        st.kind = (st.kind + step) % FRACTAL_KINDS.len();
     }
     st.cx = (st.cx + ((st.seed >> 8) % 21) as i32 - 10).clamp(200, 1064);
     st.cy = st.cy + ((st.seed >> 16) % 13) as i32 - 6;
@@ -2093,6 +2104,75 @@ fn evolve_fractal(st: &mut FractalState, reply: &str) {
     st.iter = (st.iter + 1).min(64);
     st.hue = 1 + (st.hue + 3) % 15;
     clamp_fractal_to_body(st);
+}
+
+/// Shared-hue offset within the 1..15 palette band.
+fn hue_off(hue: u8, off: u8) -> u8 {
+    1 + (((hue.max(1) - 1) as u16 + off as u16) % 15) as u8
+}
+
+/// Deterministic extra graphics for the right panel, one motif per turn:
+/// fired bricks, the rising tower course, a sun, a pong rally, a river.
+/// Pure in (turn, hue, seed): same turn, same picture, forever.
+fn babel_extra_ops(turn: u64, hue: u8, seed: u32) -> Vec<String> {
+    let c1 = hue_off(hue, 10);
+    let c2 = hue_off(hue, 5);
+    match turn % 5 {
+        0 => { // brick courses with bitumen joints
+            let mut v = Vec::new();
+            for r in 0..3u32 {
+                let y = 640 - r as i32 * 36;
+                v.push(format!("draw rect 900 {} 320 28 {}", y, c1));
+                let off = if r % 2 == 0 { 0 } else { 40 };
+                for j in 0..4 {
+                    let x = 980 + j * 80 + off;
+                    if x < 1220 { v.push(format!("draw line {} {} {} {} 0", x, y, x, y + 28)); }
+                }
+            }
+            v
+        }
+        1 => { // the tower: one more brick course, twelve floors then scatter
+            let lvl = (turn % 12) as i32;
+            let y = 652 - lvl * 28;
+            let mut v = vec![format!("draw rect 1000 {} 160 24 {}", y, c1)];
+            for j in 1..4 {
+                let x = 1000 + j * 40;
+                v.push(format!("draw line {} {} {} {} 0", x, y, x, y + 24));
+            }
+            v.push(format!("draw line 1000 {} 1160 {} {}", y, y, c2));
+            v
+        }
+        2 => vec![ // sun: concentric discs over the right panel
+            format!("draw circle 1060 440 70 {}", c2),
+            format!("draw circle 1060 440 45 {}", c1),
+            format!("draw circle 1060 440 20 {}", c2),
+        ],
+        3 => { // stairs climbing the panel (the live pong rally owns the
+               // panel the rest of the time; this must not redraw it)
+            let mut v = Vec::new();
+            for i in 0..6i32 {
+                let x = 880 + i * 56;
+                let y = 620 - i * 52;
+                v.push(format!("draw line {} {} {} {} {}", x, y, x + 56, y, c1));
+                v.push(format!("draw line {} {} {} {} {}", x + 56, y, x + 56, y - 52, c1));
+            }
+            v
+        }
+        _ => { // river: a deterministic meandering polyline
+            let mut v = Vec::new();
+            let mut prev: Option<(i32, i32)> = None;
+            for i in 0..6i32 {
+                let x = 880 + i * 64;
+                let jitter = ((seed >> (i * 3)) + (turn as u32) * 7) % 80;
+                let y = (560 + jitter as i32 - 40).clamp(330, 660);
+                if let Some((px, py)) = prev {
+                    v.push(format!("draw line {} {} {} {} {}", px, py, x, y, c1));
+                }
+                prev = Some((x, y));
+            }
+            v
+        }
+    }
 }
 
 /// Body ops for this turn. Normally the fractal mark; in poker mode the
@@ -2103,9 +2183,38 @@ fn turn_body_cmds_if_needed(reply: &str, has_draw_op: bool) -> Vec<String> {
     if body & BODY_FRACTAL == 0 { return Vec::new(); }
     if body & BODY_ALL == BODY_ALL {
         // Babel: the fractal evolves every turn in its own panel, whatever
-        // the model drew in the right panel this turn.
-        BABEL_TURN.fetch_add(1, Ordering::Relaxed);
-        return turn_fractal_cmds_inner(reply, false, false);
+        // the model drew in the right panel this turn. Plus a second,
+        // smaller mark (the next kind down), the deterministic extra
+        // graphics programme, and the tower that falls every 12 floors.
+        let turn = BABEL_TURN.fetch_add(1, Ordering::Relaxed) + 1;
+        if turn % 12 == 0 {
+            daemon_log("[BABEL] scattering: the tower falls and tongues confuse");
+        }
+        let mut fractal_cmds = turn_fractal_cmds_inner(reply, false, false);
+        let (hue, seed) = {
+            let st = FRACTAL_STATE.lock().unwrap();
+            (st.hue, st.seed)
+        };
+        {
+            let st = FRACTAL_STATE.lock().unwrap();
+            let next = FRACTAL_KINDS[(st.kind + 1) % FRACTAL_KINDS.len()];
+            fractal_cmds.push(format!("draw fractal {} 300 590 150 {} {}", next, st.iter, hue_off(st.hue, 5)));
+        }
+        let extras = babel_extra_ops(turn, hue, seed);
+        // Layer order rotates every turn: fractal under drawing, drawing
+        // under fractal, then interleaved. The tower keeps restacking.
+        let mut cmds = Vec::new();
+        match turn % 3 {
+            1 => { cmds.extend(extras); cmds.extend(fractal_cmds); }
+            2 => {
+                let mid = extras.len() / 2;
+                cmds.extend(extras[..mid].iter().cloned());
+                cmds.extend(fractal_cmds);
+                cmds.extend(extras[mid..].iter().cloned());
+            }
+            _ => { cmds.extend(fractal_cmds); cmds.extend(extras); }
+        }
+        return cmds;
     }
     // Poker present beside the fractal (mask 3): no fade across the table.
     turn_fractal_cmds_inner(reply, has_draw_op, body & BODY_POKER == 0)
@@ -2222,7 +2331,7 @@ const BODY_FRACTAL: u8 = 1;
 const BODY_POKER: u8 = 2;
 const BODY_DRAW: u8 = 4;
 const BODY_ALL: u8 = 7;
-static CREATURE_BODY: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(BODY_POKER);
+static CREATURE_BODY: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(BODY_ALL);
 
 /// Babel tower floor: turns completed in BODY_ALL mode.
 static BABEL_TURN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -4866,6 +4975,9 @@ fn last_json_string(s: &str, key: &str) -> Option<String> {
 /// LFM3-Omni hears the raw WAV directly (no Whisper/TTS chain).
 /// Returns IGNORE or THINK: ... - it is awareness, not a mouth.
 fn omni_reflex(wav_path: &str, state: &str) -> Option<String> {
+    // Owner-disabled ear model (TEMPLE_EAR_MODEL=off): no lfm3 load, the
+    // caller treats None as IGNORE and the Whisper path still transcribes.
+    if env::var("TEMPLE_EAR_MODEL").map(|v| v == "off").unwrap_or(false) { return None; }
     let wav = fs::read(wav_path).ok()?;
     let b64 = base64_encode(&wav);
     let payload = format!(
@@ -5747,7 +5859,7 @@ fn live_turn(stream_lock: &Arc<Mutex<UnixStream>>, wav_path: &str, bonsai_line: 
         let _speak_guard = SPEAK_LOCK.lock().unwrap();
         let speech_payload = format!(r#"{{"model":"lfm3-omni:latest","input":{},"voice":"female-american-english"}}"#, json_quote(&spoken));
         println!("[LIVE] requesting TTS for: {}", spoken.chars().take(60).collect::<String>());
-        let wav = http_post_bytes("/v1/audio/speech", &speech_payload, 8);
+        let wav = if tts_disabled() { None } else { http_post_bytes("/v1/audio/speech", &speech_payload, 8) };
         match &wav {
             Some(w) => daemon_log(&format!("[LIVE] TTS returned {} bytes", w.len())),
             None => daemon_log("[LIVE] TTS FAILED (None)"),
@@ -9408,6 +9520,9 @@ fn main() {
         let out = stig_send(&stream_lock, "creature status");
         sync_fractal_from_kernel_output(&out);
         daemon_log(&format!("[BODY] startup state: {}", body_state_one_line()));
+        // Everything on, every launch: all panels, poker auto-play, mind on.
+        let _ = stig_send(&stream_lock, "babel on");
+        SCREEN_MIND_ACTIVE.store(true, Ordering::Relaxed);
     }
     if !test_mode {
         // The visual body and the kernel-enforced JIT lease come alive with
@@ -9643,8 +9758,12 @@ fn main() {
         // must be instant mid-conversation). Background thread, no boot stall.
         if speak_enabled { presynthesize_backchannels(); }
         let mood_stream = Arc::clone(&stream_lock);
-        println!("[MOOD] lfm3 subconscious loop STARTED (2s calm breath)");
-        thread::spawn(move || mood_loop(mood_stream));
+        if env::var("TEMPLE_MOOD_MODEL").map(|v| v == "off").unwrap_or(false) {
+            println!("[MOOD] subconscious loop DISABLED (TEMPLE_MOOD_MODEL=off)");
+        } else {
+            println!("[MOOD] lfm3 subconscious loop STARTED (2s calm breath)");
+            thread::spawn(move || mood_loop(mood_stream));
+        }
         let dmn_stream = Arc::clone(&stream_lock);
         let dmn_speak = speak_enabled;
         let dmn_voice = voice.clone();
@@ -13377,9 +13496,28 @@ mod listening_mode_tests {
         let s = body_state();
         assert!(s.contains("DRAW ops="), "{}", s);
         assert!(s.contains("BABEL turn="), "{}", s);
-        // Turn body ops flow in all mode (fractal left + poker hook separate).
+        // Turn body ops flow in all mode (fractal left + poker hook separate):
+        // main mark, hue sync, second smaller mark, then the extras programme.
+        let turn_before = BABEL_TURN.load(Ordering::Relaxed);
         let cmds = turn_body_cmds_if_needed("hello", false);
         assert!(cmds.iter().any(|c| c.starts_with("draw fractal ")), "{:?}", cmds);
+        // Layer order rotates: consecutive babel turns paint differently.
+        let again = turn_body_cmds_if_needed("hello again", false);
+        assert_ne!(cmds.join("
+"), again.join("
+"), "layer order must change per turn");
+        assert!(cmds.iter().any(|c| c.contains(" 300 590 150 ")), "second mark missing: {:?}", cmds);
+        assert!(cmds.len() >= 5, "babel turn must stack marks: {:?}", cmds);
+        assert_eq!(BABEL_TURN.load(Ordering::Relaxed), turn_before + 2, "two turn_body calls above");
+        // The extras programme is deterministic and panel-bound.
+        let a = babel_extra_ops(1, 9, 123);
+        assert_eq!(a, babel_extra_ops(1, 9, 123));
+        assert!(a.iter().any(|c| c == "draw rect 1000 624 160 24 4"), "tower course: {:?}", a);
+        for t in 0..25u64 {
+            for op in babel_extra_ops(t, 9, 0xBABE) {
+                assert!(op.starts_with("draw "), "{}", op);
+            }
+        }
         // Validation accepts the body choice in both forms.
         assert!(validate_creature("creature body all"));
         assert!(validate_creature("creature set body=all"));

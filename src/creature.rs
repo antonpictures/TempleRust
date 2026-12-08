@@ -93,7 +93,7 @@ static mut C: Creature = Creature {
     dirty: [0; 4],
     has_dirty: false,
     anchor: 4, // top default (tc): head band, centred in the right 30%
-    body: BODY_POKER, // poker table is the default body
+    body: BODY_ALL, // everything on at boot: fractal + poker + draw
 };
 
 fn reset_bounds() {
@@ -259,14 +259,18 @@ pub fn talking() -> bool {
     talk_active(crate::shell::tick_count(), unsafe { TALK_UNTIL })
 }
 
-fn scene_face(phase: u16) {
+fn scene_face(phase: u16, head: bool) {
     let hue = unsafe { C.hue };
     let anchor = unsafe { C.anchor };
     // One-third face, anchored in a corner: a presence at the edge of the
     // screen, leaving the middle for drawings. Wander stays in the box.
     let (wx, wy) = wander(phase);
-    let (cx, cy) = anchor_centre(anchor, wx, wy);
-    let ex = 29i32;
+    let (cx, mut cy) = anchor_centre(anchor, wx, wy);
+    // Head band (BODY_ALL): a head-sized face. Eyes r30 at +/-46, mouth at
+    // +58 with cy lifted to 58 — the whole face (18..127) fits the band,
+    // instead of two small sockets floating in black at the corner.
+    let (ex, eye_r, pup_r, pup2_r, mouth_dy, mouth_h) =
+        if head { cy = cy.min(58); (46i32, 30i32, 11i32, 5i32, 58i32, 11i32) } else { (29, 19, 7, 3, 43, 7) };
     let ey = 0i32;
     let blink = unsafe { C.mood } == 3 || (phase % 180) < 8;
     let gx = unsafe { C.gaze[0] } as i32;
@@ -276,21 +280,21 @@ fn scene_face(phase: u16) {
     let hx = gx / 3;
     let hy = gy / 3;
     let (left_c, right_c, iris_c, mouth_c) = face_colours(hue, phase);
-    circle(cx - ex + hx, cy + ey + hy, 19, left_c);
-    circle(cx + ex + hx, cy + ey + hy, 19, right_c);
+    circle(cx - ex + hx, cy + ey + hy, eye_r, left_c);
+    circle(cx + ex + hx, cy + ey + hy, eye_r, right_c);
     if blink {
-        line(cx - ex - 18 + hx, cy + ey + hy, cx - ex + 18 + hx, cy + ey + hy, left_c);
-        line(cx + ex - 18 + hx, cy + ey + hy, cx + ex + 18 + hx, cy + ey + hy, right_c);
+        line(cx - ex - (eye_r - 1) + hx, cy + ey + hy, cx - ex + (eye_r - 1) + hx, cy + ey + hy, left_c);
+        line(cx + ex - (eye_r - 1) + hx, cy + ey + hy, cx + ex + (eye_r - 1) + hx, cy + ey + hy, right_c);
     } else {
         let (sx, sy) = saccade(phase);
         // Pupil travel scaled to the tiny sockets (r=19, pupil r=7):
         // gaze/6 + saccade keeps the pupil inside the outline.
         let px = gx / 6 + sx;
         let py = gy / 6 + sy;
-        fill_circle(cx - ex + px, cy + ey + py, 7, iris_c);
-        fill_circle(cx + ex + px, cy + ey + py, 7, iris_c);
-        fill_circle(cx - ex + px, cy + ey + py, 3, 15);
-        fill_circle(cx + ex + px, cy + ey + py, 3, 15);
+        fill_circle(cx - ex + px, cy + ey + py, pup_r, iris_c);
+        fill_circle(cx + ex + px, cy + ey + py, pup_r, iris_c);
+        fill_circle(cx - ex + px, cy + ey + py, pup2_r, 15);
+        fill_circle(cx + ex + px, cy + ey + py, pup2_r, 15);
     }
     // Mouth: while talking (explicit window, or the 3s reply-active
     // fallback) it opens and closes on a synthetic envelope — honest
@@ -306,7 +310,8 @@ fn scene_face(phase: u16) {
     } else {
         ((15 + hear * 35 / 100).min(50), 7, false)
     };
-    let my = cy + 43;
+    let (mw, mh) = if head { (mw * 3 / 2, mouth_h) } else { (mw, mh) };
+    let my = cy + mouth_dy;
     if filled {
         fill_rect(cx - mw, my, mw * 2, mh, mouth_c);
     } else {
@@ -314,23 +319,53 @@ fn scene_face(phase: u16) {
     }
 }
 
-fn scene_tunnel(phase: u16) {
+fn scene_tunnel(phase: u16, head: bool) {
     // Motion from the room speeds the tunnel up; `speed` is the director's base.
+    // In head-only (BODY_ALL) rendering the scene is remapped into the head
+    // band (rows < 128): a full-canvas tunnel centred at H/2 would be clipped
+    // to a few faint arcs and the band would sit black for its whole window.
     let speed = (unsafe { C.speed } + unsafe { C.motion }.max(0) / 8).max(1) as u32;
     let cx = (W / 2) as i32;
-    let cy = (H / 2) as i32;
+    let cy = if head { 64 } else { (H / 2) as i32 };
     let mut ring = 0u32;
     while ring < 16 {
         let age = (phase as u32 * speed + ring * 56) % 896;
-        let r = 30 + (age * age / 320) as i32;
-        if r < 640 {
+        let r = if head { 8 + (age as i32) / 8 } else { 30 + (age * age / 320) as i32 };
+        if r < if head { 124 } else { 640 } {
             let c = 1 + ((ring + phase as u32 / 8) % 14) as u8;
             // The ring centre drifts so the tunnel twists instead of pulsing.
-            let ox = (sin_q8((ring * 16) as i32) * (age as i32 / 24)) >> 8;
-            let oy = (cos_q8((ring * 16) as i32) * (age as i32 / 24)) >> 8;
+            let drift = if head { 64 } else { 24 };
+            let ox = (sin_q8((ring * 16) as i32) * (age as i32 / drift)) >> 8;
+            let oy = (cos_q8((ring * 16) as i32) * (age as i32 / drift)) >> 8;
             circle(cx + ox, cy + oy, r, c);
         }
         ring += 1;
+    }
+}
+
+/// Twinkling starfield for the head band in BODY_ALL: fixed positions,
+/// colours cycling with phase, so the band is never bare black behind the
+/// cycling scenes. Cheap LCG, no trig.
+fn head_sky(phase: u16) {
+    let mut s: u32 = 0x51AB_3C9D;
+    let mut i = 0u32;
+    while i < 340 {
+        s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+        let x = ((s >> 8) % 1263) as i32;
+        s = s.wrapping_mul(22695477).wrapping_add(1);
+        let y = ((s >> 8) % 122) as i32;
+        // Mostly bright (8..15), every fifth dim: 2x2 star blocks that
+        // actually read against black, twinkling with phase.
+        let c = if i % 5 == 0 {
+            (1 + (((s >> 16) + i + (phase as u32) / 8) % 7)) as u8
+        } else {
+            (8 + (((s >> 16) + i + (phase as u32) / 8) % 8)) as u8
+        };
+        put(x, y, c);
+        put(x + 1, y, c);
+        put(x, y + 1, c);
+        put(x + 1, y + 1, c);
+        i += 1;
     }
 }
 
@@ -344,21 +379,25 @@ fn branch(x: i32, y: i32, angle: i32, len: i32, depth: u8, hue: u8) {
     branch(x + dx, y + dy, angle - spread, len * 3 / 4, depth - 1, (hue % 14) + 1);
 }
 
-fn scene_reef(phase: u16) {
+fn scene_reef(phase: u16, head: bool) {
     let growth = unsafe { C.growth }.max(1) as i32;
     // A louder room grows the reef faster, exactly as the brief asks.
     let hear = unsafe { C.hear }.max(0) as i32;
     let depth = (3 + (phase as i32 / 120) % 2 + growth / 4 + hear / 40).clamp(3, 6) as u8;
     let hue = unsafe { C.hue }.max(1);
     let breathe = (phase as i32 % 64) / 8;
-    branch((W / 2) as i32, H as i32 - 12, 192 + breathe, 150 + breathe * 6, depth, hue);
-    branch((W / 4) as i32, H as i32 - 12, 200 - breathe, 110 + breathe * 4, depth.saturating_sub(1), (hue % 13) + 2);
-    branch((3 * W / 4) as i32, H as i32 - 12, 184 + breathe, 110 + breathe * 4, depth.saturating_sub(1), (hue % 11) + 3);
+    // Head-only: rooted at the bottom of the head band, shorter trunks, so
+    // the whole reef grows inside rows < 128 instead of below the clip.
+    let root_y = if head { 124 } else { H as i32 - 12 };
+    let (main_len, side_len) = if head { (92 + breathe * 3, 68 + breathe * 3) } else { (150 + breathe * 6, 110 + breathe * 4) };
+    branch((W / 2) as i32, root_y, 192 + breathe, main_len, depth, hue);
+    branch((W / 4) as i32, root_y, 200 - breathe, side_len, depth.saturating_sub(1), (hue % 13) + 2);
+    branch((3 * W / 4) as i32, root_y, 184 + breathe, side_len, depth.saturating_sub(1), (hue % 11) + 3);
 }
 
-fn scene_mandala(phase: u16) {
+fn scene_mandala(phase: u16, head: bool) {
     let cx = (W / 2) as i32;
-    let cy = (H / 2) as i32;
+    let cy = if head { 64 } else { (H / 2) as i32 };
     let petals = 12i32;
     let hue = unsafe { C.hue }.max(1);
     let spin = (phase as i32 * (2 + unsafe { C.motion }.max(0) as i32 / 16)) % 256;
@@ -368,10 +407,10 @@ fn scene_mandala(phase: u16) {
         let mut k = 0i32;
         while k < 22 {
             let a = base + k * 10;
-            let r = 70 + ((k * 20) + (phase as i32 % 80)) % 300;
+            let r = if head { 14 + ((k * 7) + (phase as i32 % 48)) % 52 } else { 70 + ((k * 20) + (phase as i32 % 80)) % 300 };
             let x = cx + (cos_q8(a) * r >> 8);
             let y = cy + (sin_q8(a) * r >> 8);
-            fill_circle(x, y, 6, ((p + k) as u8 % 14) + 1);
+            fill_circle(x, y, if head { 4 } else { 6 }, ((p + k) as u8 % 14) + 1);
             k += 1;
         }
         p += 1;
@@ -408,12 +447,22 @@ fn erase_old() {
 /// pixels are actually cleared on screen, then remember the new rectangle.
 fn blit_union() {
     unsafe {
+        // In BODY_ALL the creature may cycle full-canvas scenes, but its
+        // black-backed backbuffer must never blit over the body panels:
+        // only the head-band slice (creature rows < 128 = console y < 136)
+        // reaches the screen. The panels redraw themselves continuously.
+        let head_only = (C.body & BODY_ALL) == BODY_ALL;
         let [nx0, ny0, nx1, ny1] = BOUNDS;
         if nx0 >= nx1 || ny0 >= ny1 {
             // Nothing drawn: still clear the old rect if there was one.
             if !C.has_dirty { return; }
             let [x0, y0, x1, y1] = C.dirty;
-            blit_rect(x0, y0, x1, y1);
+            if head_only {
+                let y1 = y1.min(128);
+                if y0 < y1 { blit_rect(x0, y0, x1, y1); }
+            } else {
+                blit_rect(x0, y0, x1, y1);
+            }
             C.has_dirty = false;
             return;
         }
@@ -423,7 +472,12 @@ fn blit_union() {
         } else {
             (nx0, ny0, nx1, ny1)
         };
-        blit_rect(x0, y0, x1, y1);
+        if head_only {
+            let y1 = y1.min(128);
+            if y0 < y1 { blit_rect(x0, y0, x1, y1); }
+        } else {
+            blit_rect(x0, y0, x1, y1);
+        }
         C.dirty = [nx0, ny0, nx1, ny1];
         C.has_dirty = true;
     }
@@ -452,7 +506,21 @@ pub fn tick() {
     unsafe {
         if !C.on { return; }
         C.phase = C.phase.wrapping_add(1);
-        let every = if C.kind == KIND_FACE || C.kind == KIND_TUNNEL || (C.body & BODY_ALL) == BODY_ALL { EVERY_SMALL } else { EVERY_FULL };
+        // The scene that will actually render this tick (all-mode cycles):
+        // its rate follows the scene, not the body flag. Reef/mandala repaint
+        // the whole backbuffer and are built for EVERY_FULL; running them at
+        // EVERY_SMALL pegged the CPU and blacked the screen for 10 s windows.
+        let scene_kind = if (C.body & BODY_ALL) == BODY_ALL {
+            match (C.phase / 360) % 4 {
+                1 => KIND_TUNNEL,
+                2 => KIND_REEF,
+                3 => KIND_MANDALA,
+                _ => KIND_FACE,
+            }
+        } else {
+            C.kind
+        };
+        let every = if scene_kind == KIND_FACE || scene_kind == KIND_TUNNEL { EVERY_SMALL } else { EVERY_FULL };
         if C.phase % every != 0 { return; }
 
         // Live senses, read directly by the kernel: the body reacts to the
@@ -498,17 +566,21 @@ pub fn tick() {
         reset_bounds();
         // Face: the head only. When an external body (poker table, LLM
         // drawing) owns the body band, the head's blits stay in the head
-        // band and can never erase it. In BODY_ALL every layer runs at
-        // once, so the head is always just the face.
-        if (C.body & BODY_ALL) == BODY_ALL {
-            scene_face(C.phase);
-        } else {
-            match C.kind {
-                KIND_TUNNEL => scene_tunnel(C.phase),
-                KIND_REEF => scene_reef(C.phase),
-                KIND_MANDALA => scene_mandala(C.phase),
-                _ => scene_face(C.phase),
-            }
+        // band and can never erase it. In BODY_ALL every scene takes its
+        // turn on top of the panels, cycling face -> tunnel -> reef ->
+        // mandala every ~10 s: the whole tower, all layers, all the time.
+        let head_only = (C.body & BODY_ALL) == BODY_ALL;
+        // Sky only behind the wide scenes (tunnel/reef/mandala): their
+        // bounds already span the band. Behind the face it would pin the
+        // blit rect to full width every frame, masking the wander-union
+        // the regression test relies on (and the enlarged face fills its
+        // corner on its own).
+        if head_only && scene_kind != KIND_FACE { head_sky(C.phase); }
+        match scene_kind {
+            KIND_TUNNEL => scene_tunnel(C.phase, head_only),
+            KIND_REEF => scene_reef(C.phase, head_only),
+            KIND_MANDALA => scene_mandala(C.phase, head_only),
+            _ => scene_face(C.phase, head_only),
         }
         blit_union();
     }
@@ -539,7 +611,7 @@ pub fn reset() {
         C.hear = 0;
         C.motion = 0;
         C.anchor = 4;
-        C.body = BODY_POKER;
+        C.body = BODY_ALL;
         TALK_UNTIL = 0;
         TALK_SEED = 0;
     }
