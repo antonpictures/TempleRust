@@ -334,8 +334,15 @@ fn gamble_phase_shows_prompt() {
     }
     assert!(p.start_gamble());
     let r = render_to(&p);
-    assert!(r.texts.iter().any(|t| t.2 == "BET RED OR BLACK?"),
-        "gamble phase must show the red/black prompt: {:?}", r.texts.iter().map(|t| &t.2).collect::<Vec<_>>());
+    assert!(r.texts.iter().any(|t| t.2 == "RED OR BLACK TO DOUBLE - COLLECT TO KEEP"),
+        "the 90s machine's wording: {:?}", r.texts.iter().map(|t| &t.2).collect::<Vec<_>>());
+    assert!(r.texts.iter().any(|t| t.2 == "?"), "face-down card before the guess");
+    // After the guess the card is revealed and stays visible on the cards.
+    p.gamble(true);
+    let r2 = render_to(&p);
+    assert_eq!(p.phase, Phase::Drawn, "one double round returns to the cards");
+    assert!(!r2.texts.iter().any(|t| t.2 == "?"), "revealed card replaces the face-down one");
+    assert!(r2.texts.iter().any(|t| t.2.starts_with("LAST ")), "the revealed card is labelled");
 }
 
 #[test]

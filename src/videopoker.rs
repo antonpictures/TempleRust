@@ -581,16 +581,21 @@ pub fn render(p: &Poker, c: &mut impl PokerCanvas) {
         }
     }
 
-    // Right column: revealed gamble card, or the LAST label.
+    // Right column: the double-up card. Face-down while the choice is
+    // pending, face-up once revealed (and it stays visible afterwards,
+    // like the 90s machine).
     c.fill(SIDE_X - 10, CARD_Y - 1, CARD_W + 22, CARD_H + 2, 0);
-    if p.phase == Phase::Gamble {
-        if let Some(card) = p.last_revealed {
-            let col = if card.is_red() { 12 } else { 7 };
-            let r = [card.rank_char()];
-            let s = [card.suit_char()];
-            c.rect(SIDE_X, CARD_Y, CARD_W, CARD_H, 15);
-            if let Ok(t) = core::str::from_utf8(&r) { c.text(SIDE_X + CARD_W / 2 - 8, CARD_Y + 30, t, col); }
-            if let Ok(t) = core::str::from_utf8(&s) { c.text(SIDE_X + CARD_W / 2 - 8, CARD_Y + 80, t, col); }
+    if p.phase == Phase::Gamble || p.last_revealed.is_some() {
+        c.rect(SIDE_X, CARD_Y, CARD_W, CARD_H, 15);
+        match p.last_revealed {
+            Some(card) => {
+                let col = if card.is_red() { 12 } else { 7 };
+                let r = [card.rank_char()];
+                let s = [card.suit_char()];
+                if let Ok(t) = core::str::from_utf8(&r) { c.text(SIDE_X + CARD_W / 2 - 8, CARD_Y + 30, t, col); }
+                if let Ok(t) = core::str::from_utf8(&s) { c.text(SIDE_X + CARD_W / 2 - 8, CARD_Y + 80, t, col); }
+            }
+            None => c.text(SIDE_X + CARD_W / 2 - 8, CARD_Y + 60, "?", 15),
         }
     }
 
@@ -598,7 +603,8 @@ pub fn render(p: &Poker, c: &mut impl PokerCanvas) {
     c.fill(16, BOTTOM_Y, 1040, 18, 0);
     c.fill(SIDE_X, BOTTOM_Y, 176, 18, 0);
     if p.phase == Phase::Gamble {
-        c.text(24, BOTTOM_Y, "BET RED OR BLACK?", 13);
+        // The 1990s machine's wording: doubling is optional, keeping is one key.
+        c.text(24, BOTTOM_Y, "RED OR BLACK TO DOUBLE - COLLECT TO KEEP", 13);
     } else {
         let col = if p.win > 0 { 10 } else { 15 };
         c.text(24, BOTTOM_Y, p.rank.name(), col);
