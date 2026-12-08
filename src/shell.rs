@@ -109,6 +109,27 @@ fn clear_table_band() {
     }
 }
 
+/// Execute one single-key table action (shared by the exec key path and the
+/// space-bar path in `run`, where a trimmed space would otherwise vanish).
+fn poker_key_command(key: u8) {
+    let action = with_poker(|p| crate::videopoker::key_action(key, p));
+    match action {
+        Some(crate::videopoker::KeyAction::Leave) => {
+            crate::creature::exec("creature body fractal");
+            clear_table_band();
+            console::puts("poker: left the table\n");
+        }
+        Some(crate::videopoker::KeyAction::Hold(i)) => {
+            let mut b = [0u8; 8];
+            b[..5].copy_from_slice(b"hold ");
+            b[5] = b'1' + i as u8;
+            if let Ok(t) = core::str::from_utf8(&b[..6]) { poker_command(t); }
+        }
+        Some(a) => poker_command(key_subcommand(a)),
+        None => { console::puts("poker: key not available in this phase\n"); }
+    }
+}
+
 /// One-key action -> the equivalent long-form poker subcommand.
 fn key_subcommand(a: crate::videopoker::KeyAction) -> &'static str {
     use crate::videopoker::KeyAction as K;
@@ -231,6 +252,12 @@ pub fn run() -> ! {
         prompt();
         let len = read_line(&mut buf, &mut overflow);
         let line = core::str::from_utf8(&buf[..len]).unwrap_or("");
+        // Space is the table's next-step key, but exec() receives a trimmed
+        // line where a lone space has already vanished: catch it here.
+        if line == " " && crate::creature::body() == crate::creature::BODY_POKER {
+            poker_key_command(b' ');
+            continue;
+        }
         exec(line.trim());
     }
 }
@@ -274,6 +301,23 @@ fn read_line(buf: &mut [u8; MAX], overflow: &mut bool) -> usize {
                 continue;
             }
             if len == 0 && ch == b'@' { proto = true; proto_overflow = false; proto_buf[0] = ch; proto_len = 1; continue; }
+            // Arcade buttons act on the keypress, not on Enter: at an empty
+            // prompt with the poker body up, space and `d` (the next-step
+            // keys), r/b during the double, and 1-5 while dealt fire at once
+            // instead of sitting invisible in the line buffer. Other letters
+            // stay ordinary one-letter commands (Enter), so typed commands
+            // starting with c/g/m/q still work at this prompt.
+            if len == 0 && crate::creature::body() == crate::creature::BODY_POKER {
+                let instant = ch == b' ' || ch == b'd' || ch == b'D'
+                    || (matches!(ch, b'r' | b'R' | b'b' | b'B')
+                        && with_poker(|p| p.phase == crate::videopoker::Phase::Gamble))
+                    || (matches!(ch, b'1'..=b'5')
+                        && with_poker(|p| p.phase == crate::videopoker::Phase::Dealt));
+                if instant {
+                    poker_key_command(ch);
+                    continue;
+                }
+            }
             // Paint mode consumes arrows/space; spaces at a non-empty prompt
             // still belong to typed shell commands such as `paint off`.
             if crate::paint::active() && crate::paint::key(ch, len == 0) { continue; }
@@ -679,23 +723,7 @@ fn exec(line: &str) {
     // Single-key table controls while the poker body is on. Long forms
     // (`poker hold 3`, `poker gamble red`) keep working.
     if line.len() == 1 && crate::creature::body() == crate::creature::BODY_POKER {
-        let key = line.as_bytes()[0];
-        let action = with_poker(|p| crate::videopoker::key_action(key, p));
-        match action {
-            Some(crate::videopoker::KeyAction::Leave) => {
-                crate::creature::exec("creature body fractal");
-                clear_table_band();
-                console::puts("poker: left the table\n");
-            }
-            Some(crate::videopoker::KeyAction::Hold(i)) => {
-                let mut b = [0u8; 8];
-                b[..5].copy_from_slice(b"hold ");
-                b[5] = b'1' + i as u8;
-                if let Ok(t) = core::str::from_utf8(&b[..6]) { poker_command(t); }
-            }
-            Some(a) => poker_command(key_subcommand(a)),
-            None => { console::puts("poker: key not available in this phase\n"); }
-        }
+        poker_key_command(line.as_bytes()[0]);
         return;
     }
     // Quiet sensory scratch update (no JIT hex/ret spam on background ticks).
@@ -1832,22 +1860,22 @@ fn exec(line: &str) {
             }
         }
         cmd if cmd.starts_with("creature") => {
-            let was_poker = crate::creature::body() == crate::creature::BODY_POKER;
+            let was_table = matches!(crate::creature::body(), crate::creature::BODY_POKER | crate::creature::BODY_ALL);
             if !crate::creature::exec(cmd) {
                 console::puts("creature: unknown command\n");
             } else {
                 console::puts("creature: ok\n");
             }
-            // Status while the table is the body also reports the table, so
-            // the bridge can validate poker ops against a real phase.
-            if cmd.trim() == "creature status" && crate::creature::body() == crate::creature::BODY_POKER {
+            // Status while the table is up also reports the table, so the
+            // bridge can validate poker ops against a real phase.
+            if cmd.trim() == "creature status" && matches!(crate::creature::body(), crate::creature::BODY_POKER | crate::creature::BODY_ALL) {
                 poker_receipt();
             }
-            // Entering poker draws the table; leaving erases it so the next
+            // Entering a table body draws it; leaving erases it so the next
             // body starts clean instead of over old cards.
-            if crate::creature::body() == crate::creature::BODY_POKER {
+            if matches!(crate::creature::body(), crate::creature::BODY_POKER | crate::creature::BODY_ALL) {
                 render_poker();
-            } else if was_poker {
+            } else if was_table {
                 clear_table_band();
             }
         }

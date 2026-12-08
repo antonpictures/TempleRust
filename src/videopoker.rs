@@ -5,13 +5,17 @@
 //! Move to `src/videopoker.rs`, add `mod videopoker;` to src/main.rs.
 //! Wiring brief is in the conversation / templerust-ring0-games.md.
 
-pub const STARTING_CREDITS: i32 = 1000;
-pub const MAX_BET: i32 = 1000;
-pub const MIN_BET: i32 = 10;
+pub const STARTING_CREDITS: i32 = 20;
+pub const MAX_BET: i32 = 20;
+pub const MIN_BET: i32 = 5;
 pub const MAX_GAMBLE_ATTEMPTS: u8 = 5;
 pub const N_CARDS: usize = 5;
-pub const DECK_LEN: usize = 52;
+pub const DECK_LEN: usize = 53;
 pub const HIST_LEN: usize = 12;
+/// The single joker/wild card in the deck (American Poker II).
+pub const JOKER: Card = Card { suit: 4, value: 0 };
+pub const WILD: Card = Card { suit: 4, value: 0 };
+pub const JOKER_CARD: Card = Card { suit: 4, value: 0 };
 
 /// One gamble-history row (HistoryLog.tsx): outcome 0 = cashed out, 1 = lost.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -28,14 +32,19 @@ pub struct HistoryItem {
 pub struct Card { pub suit: u8, pub value: u8 }
 
 impl Card {
-    pub fn is_red(self) -> bool { self.suit == 1 || self.suit == 2 }
+    pub fn is_joker(self) -> bool { self.suit >= 4 || self.value < 2 || self.value > 14 }
+    pub fn is_red(self) -> bool { !self.is_joker() && (self.suit == 1 || self.suit == 2) }
     pub fn rank_char(self) -> u8 {
+        if self.is_joker() { return b'N'; }
         match self.value {
             14 => b'A', 13 => b'K', 12 => b'Q', 11 => b'J', 10 => b'T',
             v => b'0' + v,
         }
     }
-    pub fn suit_char(self) -> u8 { [b'S', b'H', b'D', b'C'][self.suit as usize] }
+    pub fn suit_char(self) -> u8 {
+        if self.is_joker() { return b'*'; }
+        [b'S', b'H', b'D', b'C'][self.suit as usize]
+    }
 }
 
 /// Deterministic LCG: same seed -> same deck -> same game, forever.
@@ -53,7 +62,7 @@ impl Rng {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum HandRank {
-    RoyalFlush, StraightFlush, Four, FullHouse, Flush, Straight,
+    FiveOfAKind, RoyalFlush, StraightFlush, Four, FullHouse, Flush, Straight,
     Three, TwoPair, JacksOrBetter, None,
 }
 
@@ -61,20 +70,22 @@ impl HandRank {
     /// Pay table from the React app (multiplied by the bet).
     pub fn payout(self) -> i32 {
         match self {
-            HandRank::RoyalFlush => 800,
-            HandRank::StraightFlush => 50,
-            HandRank::Four => 25,
-            HandRank::FullHouse => 9,
-            HandRank::Flush => 6,
-            HandRank::Straight => 4,
-            HandRank::Three => 3,
-            HandRank::TwoPair => 2,
+            HandRank::FiveOfAKind => 3000,
+            HandRank::RoyalFlush => 1500,
+            HandRank::StraightFlush => 400,
+            HandRank::Four => 200,
+            HandRank::FullHouse => 60,
+            HandRank::Flush => 45,
+            HandRank::Straight => 35,
+            HandRank::Three => 25,
+            HandRank::TwoPair => 15,
             HandRank::JacksOrBetter => 1,
             HandRank::None => 0,
         }
     }
     pub fn name(self) -> &'static str {
         match self {
+            HandRank::FiveOfAKind => "FIVE OF A KIND",
             HandRank::RoyalFlush => "ROYAL FLUSH",
             HandRank::StraightFlush => "STRAIGHT FLUSH",
             HandRank::Four => "FOUR OF A KIND",
@@ -120,7 +131,7 @@ impl Poker {
     pub fn new(seed: u64) -> Self {
         let mut p = Poker {
             credits: STARTING_CREDITS,
-            bet: 250,
+            bet: 5,
             hand: [Card { suit: 0, value: 2 }; N_CARDS],
             held: [false; N_CARDS],
             winning: [false; N_CARDS],
@@ -150,6 +161,10 @@ impl Poker {
                 i += 1;
             }
         }
+        // One joker (wild) in the deck, per American Poker II.
+        self.deck[i] = Card { suit: 4, value: 0 };
+        i += 1;
+        let _ = i;
         self.deck_pos = 0;
     }
 
@@ -288,7 +303,7 @@ impl Poker {
     /// wants to show a new hand every LLM turn.
     pub fn auto_turn(&mut self) {
         match self.phase {
-            Phase::Betting => { if self.credits < self.bet { self.credits = STARTING_CREDITS; self.bet = 250; } self.deal(); }
+            Phase::Betting => { if self.credits < self.bet { self.credits = STARTING_CREDITS; self.bet = 5; } self.deal(); }
             Phase::Dealt => { self.draw(); }
             Phase::Drawn | Phase::Gamble => { self.cash_out(); }
         }
@@ -315,10 +330,13 @@ impl Poker {
     }
 }
 
-/// Rank a 5-card hand.
-pub fn evaluate(hand: &[Card; N_CARDS]) -> HandRank {
+fn is_joker_card(c: Card) -> bool { c.is_joker() }
+
+/// Rank a 5-card hand with no wild cards.
+fn evaluate_plain(hand: &[Card; N_CARDS]) -> HandRank {
     let mut counts = [0u8; 15];
-    for c in hand { counts[c.value as usize] += 1; }
+    for c in hand { if !is_joker_card(*c) { counts[c.value as usize] += 1; } }
+    // Flush: all non-joker? For plain, all cards same suit.
     let flush = hand.iter().all(|c| c.suit == hand[0].suit);
     let mut vs: [u8; N_CARDS] = [0; N_CARDS];
     for i in 0..N_CARDS { vs[i] = hand[i].value; }
@@ -350,6 +368,38 @@ pub fn evaluate(hand: &[Card; N_CARDS]) -> HandRank {
     HandRank::None
 }
 
+fn rank_score(r: HandRank) -> i32 { r.payout() }
+
+/// Rank a 5-card hand (handles the single joker as a wild).
+pub fn evaluate(hand: &[Card; N_CARDS]) -> HandRank {
+    let joker_idx = hand.iter().position(|c| is_joker_card(*c));
+    let Some(idx) = joker_idx else { return evaluate_plain(hand); };
+    // Replace the joker with every possible card and keep the best rank.
+    let mut best = HandRank::None;
+    for suit in 0..4u8 {
+        for value in 2..=14u8 {
+            let mut h = *hand;
+            h[idx] = Card { suit, value };
+            let r = evaluate_plain(&h);
+            if rank_score(r) > rank_score(best) { best = r; }
+        }
+    }
+    // Also allow five of a kind: handled by replacement matching existing rank.
+    // But five of a kind needs 4 same + joker; replacement candidate equal to
+    // that rank yields four->? Actually evaluate_plain counts 4 of a rank as Four,
+    // not Five. Need special-case: if any rank has 4 copies among non-jokers,
+    // the joker makes five of a kind.
+    let mut counts = [0u8; 15];
+    for (i, c) in hand.iter().enumerate() {
+        if i == idx { continue; }
+        counts[c.value as usize] += 1;
+    }
+    if counts.iter().any(|&n| n == 4) { 
+        if HandRank::FiveOfAKind.payout() > best.payout() { best = HandRank::FiveOfAKind; }
+    }
+    best
+}
+
 /// Faithful port of the React `autoHoldStrategy`: keep exactly the winning
 /// cards of a made hand, otherwise discard everything.
 pub fn auto_hold_faithful(hand: &[Card; N_CARDS]) -> [bool; N_CARDS] {
@@ -361,7 +411,7 @@ pub fn auto_hold_faithful(hand: &[Card; N_CARDS]) -> [bool; N_CARDS] {
 pub fn winning_cards(hand: &[Card; N_CARDS], rank: HandRank) -> [bool; N_CARDS] {
     let mut w = [false; N_CARDS];
     match rank {
-        HandRank::RoyalFlush | HandRank::StraightFlush | HandRank::Flush | HandRank::Straight => {
+        HandRank::FiveOfAKind | HandRank::RoyalFlush | HandRank::StraightFlush | HandRank::Flush | HandRank::Straight => {
             w = [true; N_CARDS];
         }
         HandRank::Four | HandRank::FullHouse | HandRank::Three
@@ -383,6 +433,9 @@ pub fn winning_cards(hand: &[Card; N_CARDS], rank: HandRank) -> [bool; N_CARDS] 
         }
         HandRank::None => {}
     }
+    if rank != HandRank::None {
+        for i in 0..N_CARDS { if hand[i].is_joker() { w[i] = true; } }
+    }
     w
 }
 
@@ -392,7 +445,10 @@ pub fn winning_cards(hand: &[Card; N_CARDS], rank: HandRank) -> [bool; N_CARDS] 
 pub fn auto_hold_smart(hand: &[Card; N_CARDS]) -> [bool; N_CARDS] {
     let mut held = [false; N_CARDS];
     let mut counts = [0u8; 15];
-    for c in hand { counts[c.value as usize] += 1; }
+    for c in hand { if !c.is_joker() { counts[c.value as usize] += 1; } }
+
+    // Always keep the joker.
+    for i in 0..N_CARDS { if hand[i].is_joker() { held[i] = true; } }
 
     // Keep any value that appears 2+ times.
     for i in 0..N_CARDS { if counts[hand[i].value as usize] >= 2 { held[i] = true; } }
@@ -521,7 +577,7 @@ pub enum KeyAction {
 
 pub fn key_action(key: u8, p: &Poker) -> Option<KeyAction> {
     match key {
-        b'd' | b'D' => Some(match p.phase {
+        b'd' | b'D' | b' ' => Some(match p.phase {
             Phase::Betting => KeyAction::Deal,
             Phase::Dealt => KeyAction::Draw,
             // After a win `d` doubles (the next step); after a loss it deals
@@ -634,7 +690,7 @@ mod tests {
     fn royal_flush_is_top() {
         let h = [card(0,10), card(0,11), card(0,12), card(0,13), card(0,14)];
         assert_eq!(evaluate(&h), HandRank::RoyalFlush);
-        assert_eq!(evaluate(&h).payout(), 800);
+        assert_eq!(evaluate(&h).payout(), 1500);
     }
 
     #[test]

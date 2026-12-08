@@ -146,10 +146,10 @@ fn betting_shows_card_backs_not_the_placeholder_hand() {
 #[test]
 fn info_row_shows_money() {
     let mut p = Poker::new(5);
-    assert_eq!(info_line(&p).as_str(), "CREDITS 1000  BET 250  POT 0  STREAK 0");
+    assert_eq!(info_line(&p).as_str(), "CREDITS 20  BET 5  POT 0  STREAK 0");
     p.win = 500;
     p.streak = 2;
-    assert_eq!(info_line(&p).as_str(), "CREDITS 1000  BET 250  POT 500  STREAK 2");
+    assert_eq!(info_line(&p).as_str(), "CREDITS 20  BET 5  POT 500  STREAK 2");
     // The row is on screen in every phase.
     for _ in 0..5 {
         p.auto_turn();
@@ -164,6 +164,7 @@ fn key_action_table_per_phase() {
     let mut p = Poker::new(5);
     // Betting
     assert_eq!(key_action(b'd', &p), Some(KeyAction::Deal));
+    assert_eq!(key_action(b' ', &p), Some(KeyAction::Deal), "space deals");
     assert_eq!(key_action(b'+', &p), Some(KeyAction::BetUp));
     assert_eq!(key_action(b'-', &p), Some(KeyAction::BetDown));
     assert_eq!(key_action(b'm', &p), Some(KeyAction::BetMax));
@@ -175,16 +176,19 @@ fn key_action_table_per_phase() {
     // Dealt
     p.deal();
     assert_eq!(key_action(b'd', &p), Some(KeyAction::Draw));
+    assert_eq!(key_action(b' ', &p), Some(KeyAction::Draw), "space draws");
     assert_eq!(key_action(b'3', &p), Some(KeyAction::Hold(2)));
     assert_eq!(key_action(b'g', &p), None, "no double before the draw");
     p.draw();
-    // Drawn, no win: d deals again.
+    // Drawn, no win: d (and space) deal again.
     p.win = 0;
     assert_eq!(key_action(b'd', &p), Some(KeyAction::DealAgain));
+    assert_eq!(key_action(b' ', &p), Some(KeyAction::DealAgain));
     assert_eq!(key_action(b'1', &p), None, "holds end with the draw");
     // Drawn with a win: d doubles (the next step) and g is the alias.
     p.win = 100;
     assert_eq!(key_action(b'd', &p), Some(KeyAction::Double));
+    assert_eq!(key_action(b' ', &p), Some(KeyAction::Double), "space doubles on a win");
     assert_eq!(key_action(b'g', &p), Some(KeyAction::Double));
     assert_eq!(key_action(b'c', &p), Some(KeyAction::Cash));
     // Gamble
@@ -200,7 +204,7 @@ fn key_action_table_per_phase() {
 #[test]
 fn legend_shows_only_pressable_keys() {
     let mut p = Poker::new(5);
-    assert_eq!(legend(&p).as_str(), "[D] DEAL   [-] BET DOWN   [+] BET UP   [M] MAX");
+    assert_eq!(legend(&p).as_str(), "[D] DEAL   [+] BET UP   [M] MAX");
     // At the bet limit the bet keys disappear from the legend.
     p.bet = MAX_BET.min(p.credits);
     let l = legend(&p);
@@ -279,7 +283,7 @@ fn bet_never_exceeds_credits() {
         for _ in 0..20 { p.bet_up(); p.bet_max(); }
         assert!(p.bet <= p.credits, "bet {} > credits {}", p.bet, p.credits);
         p.bet_max();
-        assert_eq!(p.bet, 300, "max bet is min(MAX_BET, credits)");
+        assert_eq!(p.bet, 20, "max bet is min(MAX_BET, credits)");
         for _ in 0..20 { p.bet_down(); }
         assert_eq!(p.bet, MIN_BET);
     }
@@ -391,6 +395,9 @@ fn shell_and_bridge_wiring_present() {
     for needle in [
         "fn poker_command(",
         "poker_step(p)",
+        "poker_key_command(b' ')",
+        "poker_key_command(ch)",
+        "ch == b' ' || ch == b'd' || ch == b'D'",
         "\"gamble red\" => { p.gamble(true); }",
         "\"gamble black\" => { p.gamble(false); }",
         "crate::videopoker::render",

@@ -8,6 +8,8 @@
 use std::sync::Mutex;
 
 pub mod console {
+    pub const BODY_BAND_Y0: usize = 308;
+    pub const BODY_BAND_Y1: usize = 676;
     /// Host-controlled pixel value: tests change the view between ticks.
     pub static PIX: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
     pub fn peek(_x: isize, _y: isize) -> u8 { PIX.load(core::sync::atomic::Ordering::Relaxed) }
@@ -35,6 +37,11 @@ pub mod idt {
 }
 pub mod shell {
     pub fn sim_frames() -> u64 { 0 }
+}
+pub mod creature {
+    pub const BODY_ALL: u8 = 3;
+    /// Gate tests never run in all mode.
+    pub fn body() -> u8 { 0 }
 }
 
 #[path = "../../src/fly.rs"]

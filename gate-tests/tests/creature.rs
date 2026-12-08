@@ -13,9 +13,12 @@ pub mod console {
     pub static BLIT_CALLS: AtomicU32 = AtomicU32::new(0);
     pub static BLIT_PIXELS: AtomicU32 = AtomicU32::new(0);
     pub static BLIT_HASH: AtomicU32 = AtomicU32::new(0xFFFF_FFFF);
+    /// Lowest blitted row (y+h) since reset: proves head-only blits.
+    pub static BLIT_MAX_Y: AtomicU32 = AtomicU32::new(0);
     pub fn canvas_bottom_px() -> usize { 692 }
-    pub fn blit_rect(_x: usize, _y: usize, w: usize, h: usize, src: &[u8], stride: usize) {
+    pub fn blit_rect(_x: usize, y: usize, w: usize, h: usize, src: &[u8], stride: usize) {
         BLIT_CALLS.fetch_add(1, Ordering::Relaxed);
+        BLIT_MAX_Y.fetch_max((y + h) as u32, Ordering::Relaxed);
         let mut hash = BLIT_HASH.load(Ordering::Relaxed);
         for row in 0..h {
             for &b in &src[row * stride..row * stride + w] {
@@ -30,6 +33,7 @@ pub mod console {
         BLIT_CALLS.store(0, Ordering::Relaxed);
         BLIT_PIXELS.store(0, Ordering::Relaxed);
         BLIT_HASH.store(0xFFFF_FFFF, Ordering::Relaxed);
+        BLIT_MAX_Y.store(0, Ordering::Relaxed);
     }
 }
 
@@ -277,6 +281,29 @@ fn wander_stays_on_screen() {
         assert!(wx.abs() <= 20, "wander x {} out of range", wx);
         assert!(wy.abs() <= 6, "wander y {} out of range", wy);
     }
+}
+
+#[test]
+fn body_all_renders_head_only() {
+    // Even with a full-screen scene kind, BODY_ALL renders only the face in
+    // the head band, so fractal/poker/draw layers below survive untouched.
+    let _g = fresh("reef");
+    assert!(creature::exec("creature body all"));
+    assert_eq!(creature::body(), creature::BODY_ALL);
+    console::BLIT_MAX_Y.store(0, Ordering::Relaxed);
+    run(120);
+    let max_y = console::BLIT_MAX_Y.load(Ordering::Relaxed);
+    // The stub records framebuffer coords: creature canvas row r lands at
+    // console row r+8, so the head band (console y 8..136, text band from
+    // 144) allows blits down to 144. The face bottom is creature row 128
+    // (mouth at cy+43+7 with cy<=78), i.e. console 136.
+    assert!(max_y <= 144, "all-mode blits reached y={} (text band starts 144)", max_y);
+    assert!(max_y > 0, "the head must still blit");
+    // Contrast: the same kind without ALL paints into the body band.
+    creature::exec("creature body fractal");
+    console::BLIT_MAX_Y.store(0, Ordering::Relaxed);
+    run(120);
+    assert!(console::BLIT_MAX_Y.load(Ordering::Relaxed) > 136, "reef scene should reach the body band");
 }
 
 #[test]

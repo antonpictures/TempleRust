@@ -29,6 +29,9 @@ pub const KIND_MANDALA: u8 = 3;
 pub const BODY_FRACTAL: u8 = 0;
 pub const BODY_POKER: u8 = 1;
 pub const BODY_DRAW: u8 = 2;
+/// Everything at once: face in the head band, fractal left in the body
+/// band, poker table centred, LLM drawing anywhere, fly buzzing the body.
+pub const BODY_ALL: u8 = 3;
 
 // Face and tunnel redraw small regions, so they can animate at 30 Hz.
 // Reef and mandala repaint the whole body; 10 Hz is plenty for growth.
@@ -450,7 +453,7 @@ pub fn tick() {
     unsafe {
         if !C.on { return; }
         C.phase = C.phase.wrapping_add(1);
-        let every = if C.kind == KIND_FACE || C.kind == KIND_TUNNEL { EVERY_SMALL } else { EVERY_FULL };
+        let every = if C.kind == KIND_FACE || C.kind == KIND_TUNNEL || C.body == BODY_ALL { EVERY_SMALL } else { EVERY_FULL };
         if C.phase % every != 0 { return; }
 
         // Live senses, read directly by the kernel: the body reacts to the
@@ -494,14 +497,19 @@ pub fn tick() {
 
         erase_old();
         reset_bounds();
-        match C.kind {
-            KIND_TUNNEL => scene_tunnel(C.phase),
-            KIND_REEF => scene_reef(C.phase),
-            KIND_MANDALA => scene_mandala(C.phase),
-            // Face: the head only. When an external body (poker table, LLM
-            // drawing) owns the body band, the head's blits stay in the head
-            // band and can never erase it.
-            _ => scene_face(C.phase),
+        // Face: the head only. When an external body (poker table, LLM
+        // drawing) owns the body band, the head's blits stay in the head
+        // band and can never erase it. In BODY_ALL every layer runs at
+        // once, so the head is always just the face.
+        if C.body == BODY_ALL {
+            scene_face(C.phase);
+        } else {
+            match C.kind {
+                KIND_TUNNEL => scene_tunnel(C.phase),
+                KIND_REEF => scene_reef(C.phase),
+                KIND_MANDALA => scene_mandala(C.phase),
+                _ => scene_face(C.phase),
+            }
         }
         blit_union();
     }
@@ -548,7 +556,19 @@ pub fn settle() {
         if C.has_dirty {
             blit_rect(C.dirty[0], C.dirty[1], C.dirty[2], C.dirty[3]);
         }
-        core::ptr::write_bytes(core::ptr::addr_of_mut!(CANVAS).cast::<u8>(), 0, W * H);
+        // Head-only modes (face kind, or BODY_ALL) zero only the head band
+        // of the backbuffer: the body band belongs to other layers now.
+        let head_only = C.kind == KIND_FACE || C.body == BODY_ALL;
+        let base = core::ptr::addr_of_mut!(CANVAS).cast::<u8>();
+        if head_only {
+            let mut y = 0usize;
+            while y < 136.min(H) {
+                core::ptr::write_bytes(base.add(y * W), 0, W);
+                y += 1;
+            }
+        } else {
+            core::ptr::write_bytes(base, 0, W * H);
+        }
         C.has_dirty = false;
         C.dirty = [0; 4];
     }
@@ -596,6 +616,7 @@ fn body_name(b: u8) -> &'static str {
     match b {
         BODY_POKER => "poker",
         BODY_DRAW => "draw",
+        BODY_ALL => "all",
         _ => "fractal",
     }
 }
@@ -605,6 +626,7 @@ fn body_from(name: &str) -> Option<u8> {
         "fractal" => Some(BODY_FRACTAL),
         "poker" => Some(BODY_POKER),
         "draw" => Some(BODY_DRAW),
+        "all" => Some(BODY_ALL),
         _ => None,
     }
 }

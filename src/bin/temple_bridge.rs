@@ -2039,8 +2039,16 @@ const FRACTAL_KINDS: [&str; 7] = ["mandelbrot", "julia", "fern", "tree", "sierpi
 const BODY_BAND_Y0: i32 = 308;
 const BODY_BAND_Y1: i32 = 676;
 
-/// Keep the fractal's sampled square inside the body band.
+/// Keep the fractal's sampled square inside the body band. In BODY_ALL it
+/// takes the left column (x 8..296), beside the poker table.
 fn clamp_fractal_to_body(st: &mut FractalState) {
+    if creature_body_is_all() {
+        st.scale = st.scale.clamp(32, 272);
+        let half = st.scale / 2;
+        st.cx = st.cx.clamp(8 + half, 296 - half);
+        st.cy = st.cy.clamp(BODY_BAND_Y0 + half, BODY_BAND_Y1 - half);
+        return;
+    }
     st.scale = st.scale.clamp(32, BODY_BAND_Y1 - BODY_BAND_Y0);
     let half = st.scale / 2;
     st.cy = st.cy.clamp(BODY_BAND_Y0 + half, BODY_BAND_Y1 - half);
@@ -2197,8 +2205,13 @@ fn creature_body_name() -> &'static str {
     match CREATURE_BODY.load(Ordering::Relaxed) {
         1 => "poker",
         2 => "draw",
+        3 => "all",
         _ => "fractal",
     }
+}
+
+fn creature_body_is_all() -> bool {
+    CREATURE_BODY.load(Ordering::Relaxed) == 3
 }
 
 /// Kind name from a `[CREATURE] ... kind=<name>` receipt field.
@@ -2219,7 +2232,7 @@ fn parse_creature_body_name(line: &str) -> Option<u8> {
     let rest = &line[i..];
     let end = rest.find(|c: char| c.is_whitespace()).unwrap_or(rest.len());
     match &rest[..end] {
-        "fractal" => Some(0), "poker" => Some(1), "draw" => Some(2),
+        "fractal" => Some(0), "poker" => Some(1), "draw" => Some(2), "all" => Some(3),
         _ => None,
     }
 }
@@ -2748,7 +2761,7 @@ static PENDING_GAMBLE: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 /// awaiting the double-or-cash prompt: with a face present, ask out loud and
 /// wait for the typed answer; without one, let the reply hash pick.
 fn poker_turn_step(stream_lock: &Arc<Mutex<UnixStream>>, reply: &str, speak_enabled: bool) {
-    if !creature_body_is_poker() { return; }
+    if !creature_body_is_poker() && !creature_body_is_all() { return; }
     // The model may already have acted on the table this turn (body ops from
     // the reply are executed by the caller): auto-turn is only the fallback.
     if body_ops_in_reply(reply).iter().any(|o| o.starts_with("poker ")) {
@@ -6866,12 +6879,12 @@ fn validate_creature(line: &str) -> bool {
     let parts: Vec<&str> = line.split_whitespace().collect();
     match parts.as_slice() {
         ["creature", "on"] | ["creature", "off"] | ["creature", "status"] => true,
-        ["creature", "body", b] => matches!(*b, "fractal" | "poker" | "draw"),
+        ["creature", "body", b] => matches!(*b, "fractal" | "poker" | "draw" | "all"),
         ["creature", "set", rest @ ..] if !rest.is_empty() => rest.iter().all(|kv| {
             let Some((k, v)) = kv.split_once('=') else { return false };
             match k {
                 "kind" => matches!(v, "face" | "tunnel" | "reef" | "mandala"),
-                "body" => matches!(v, "fractal" | "poker" | "draw"),
+                "body" => matches!(v, "fractal" | "poker" | "draw" | "all"),
                 "hue" => v.parse::<u8>().map(|n| n <= 15).unwrap_or(false),
                 "mood" => matches!(v, "calm" | "curious" | "alert" | "drowsy"),
                 "growth" | "speed" => v.parse::<i16>().map(|n| (1..=12).contains(&n)).unwrap_or(false),
@@ -6942,7 +6955,7 @@ fn screen_mind_loop(stream_lock: Arc<Mutex<UnixStream>>) {
         last_goal = goal.clone();
         let hist: Vec<String> = history.iter().cloned().collect();
         let prompt = format!(
-            "You are the Bio Screen Creature growing on a 1264x684 canvas (x 8..1272, y 8..692, colors 0-15). Layout: head band y8..136 (your face, top), text band y144..300 (your spoken replies), body band y308..676 (your drawing ground - the fractal body lives there).\n{}\n             Canvas grid 25 (hex colors, rows separated by /): {}\n             Vitals: label={} motion={} light={} hue={} hear={} energy={} dwell_s={} absent_s={}\n             Goal: {}\nLast intent: {}\nYour last 10 ops:\n{}\n             Grow a coherent living form. The screen is your body. The canvas grid is what you look like right now. Edit the existing form by adding strokes. Never use `draw clear` unless the human explicitly asks to start over. Prefer one creature op to retune the living scene, then 0-3 small additive strokes. Output ONLY these lines, no prose:\n             LOOK: <what is on the screen now, at most 10 words>\n             INTENT: <at most 10 words>\n             OP: creature set kind=face|tunnel|reef|mandala hue=1..15 mood=calm|curious|alert|drowsy growth=1..8 speed=1..12\n             OP: creature body fractal|poker|draw (BODY is what fills the body band; current: {body})\n             OP: poker hold 1..5 | poker gamble red|black | poker next\n             OP: draw line x1 y1 x2 y2 c\n             OP: draw circle cx cy r c\n             OP: draw rect x y w h c  (w and h are WIDTH and HEIGHT, not corners)\n             OP: draw fill x y c | OP: draw pixel x y c | OP: draw text x y \"msg\" c\n             OP: fly target x y | OP: fly mood calm|curious|alert|drowsy\n             OP: draw clear only when the human explicitly asks to start over.",
+            "You are the Bio Screen Creature growing on a 1264x684 canvas (x 8..1272, y 8..692, colors 0-15). Layout: head band y8..136 (your face, top), text band y144..300 (your spoken replies), body band y308..676 (your drawing ground - the fractal body lives there).\n{}\n             Canvas grid 25 (hex colors, rows separated by /): {}\n             Vitals: label={} motion={} light={} hue={} hear={} energy={} dwell_s={} absent_s={}\n             Goal: {}\nLast intent: {}\nYour last 10 ops:\n{}\n             Grow a coherent living form. The screen is your body. The canvas grid is what you look like right now. Edit the existing form by adding strokes. Never use `draw clear` unless the human explicitly asks to start over. Prefer one creature op to retune the living scene, then 0-3 small additive strokes. Output ONLY these lines, no prose:\n             LOOK: <what is on the screen now, at most 10 words>\n             INTENT: <at most 10 words>\n             OP: creature set kind=face|tunnel|reef|mandala hue=1..15 mood=calm|curious|alert|drowsy growth=1..8 speed=1..12\n             OP: creature body fractal|poker|draw|all (BODY is what fills the body band; all = fractal left + poker centre + your drawing + the fly, everything at once; current: {body})\n             OP: poker hold 1..5 | poker gamble red|black | poker next\n             OP: draw line x1 y1 x2 y2 c\n             OP: draw circle cx cy r c\n             OP: draw rect x y w h c  (w and h are WIDTH and HEIGHT, not corners)\n             OP: draw fill x y c | OP: draw pixel x y c | OP: draw text x y \"msg\" c\n             OP: fly target x y | OP: fly mood calm|curious|alert|drowsy\n             OP: draw clear only when the human explicitly asks to start over.",
             SCREEN_MIND_BODY_SCHEMA,
              if grid.is_empty() { "(blank)".to_string() } else { grid.chars().take(1500).collect() },
             screen_mind_label(), motion, scratch[3], hue, hear, scratch[6],
@@ -13011,6 +13024,8 @@ mod listening_mode_tests {
         assert_eq!((kind, body, hue, phase), (Some(1), Some(0), Some(4), Some(0)));
         let (kind, body, hue, phase) = parse_creature_receipt("holy> ");
         assert_eq!((kind, body, hue, phase), (None, None, None, None));
+        let (_, body, _, _) = parse_creature_receipt("[CREATURE] on=1 kind=face body=all hue=4\r\n");
+        assert_eq!(body, Some(3), "body=all must parse");
         let (kind, body, hue, _) = parse_creature_receipt("[SAY] hue=9 phase=9 not a creature receipt");
         assert_eq!((kind, body, hue), (None, None, None), "non-creature lines must not sync");
         // Turn cmds carry the same hue to the head (fractal -> creature).
@@ -13285,6 +13300,25 @@ mod listening_mode_tests {
         assert_eq!(apply_fractal_op_to(&mut a, "fractal zoom in"),
                    apply_fractal_op_to(&mut b, "fractal zoom in"));
         assert_eq!(a.scale, b.scale);
+    }
+
+    #[test]
+    fn body_all_clamps_fractal_to_left_column() {
+        let prev = CREATURE_BODY.load(Ordering::Relaxed);
+        CREATURE_BODY.store(3, Ordering::Relaxed);
+        let mut st = FractalState { kind: 0, cx: 900, cy: 100, scale: 600, iter: 32, hue: 9, seed: 0, turns: 0, phase: 0 };
+        clamp_fractal_to_body(&mut st);
+        assert_eq!(st.scale, 272, "all-mode fractal fits the left column width");
+        assert!((144..=160).contains(&st.cx), "cx {} must centre the column", st.cx);
+        assert!(st.cx + st.scale / 2 <= 296, "fractal must not reach the poker cards at x302");
+        assert!(st.cy - st.scale / 2 >= BODY_BAND_Y0);
+        // Turn body ops flow in all mode (fractal left + poker hook separate).
+        let cmds = turn_body_cmds_if_needed("hello", false);
+        assert!(cmds.iter().any(|c| c.starts_with("draw fractal ")), "{:?}", cmds);
+        // Validation accepts the body choice in both forms.
+        assert!(validate_creature("creature body all"));
+        assert!(validate_creature("creature set body=all"));
+        CREATURE_BODY.store(prev, Ordering::Relaxed);
     }
 
     #[test]

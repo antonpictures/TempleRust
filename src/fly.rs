@@ -648,9 +648,23 @@ fn draw_ink_or_fly() {
     }
 }
 
+/// In BODY_ALL the fly buzzes the body band (over the fractal, the table
+/// and the drawing), never the head or the reply text.
+fn fly_clamp_to_body_all() {
+    unsafe {
+        if crate::creature::body() == crate::creature::BODY_ALL {
+            let lo = (crate::console::BODY_BAND_Y0 + 8) as i32;
+            let hi = (crate::console::BODY_BAND_Y1 - 8) as i32;
+            F.y = F.y.clamp(lo, hi);
+            F.ty = F.ty.clamp(lo, hi);
+        }
+    }
+}
+
 fn tick_once() {
     unsafe {
         if !F.on { return; }
+        fly_clamp_to_body_all();
         // Replies used to freeze the creature entirely. Motion now continues;
         // only ink deposition and footprint erase are suppressed while the
         // reply is on screen, with one cleanup erase when it ends.
@@ -773,6 +787,7 @@ pub fn tick_forced() {
     // Tick ignoring reply_active (for games)
     unsafe {
         if !F.on { return; }
+        fly_clamp_to_body_all();
         wp_advance();
         sample_hardware(true);
         // Sense, then update the inner variables (same path as tick_once).
